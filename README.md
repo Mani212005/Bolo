@@ -101,6 +101,8 @@ Grant the following permissions in **System Settings > Privacy & Security**:
 
 On Linux, `install.sh` configures your systemd user service, GNOME hotkeys, and XDG Desktop Portals for Wayland and X11. Access the web dashboard at `http://127.0.0.1:4525` or via `bolo settings`.
 
+The dashboard accepts browser requests only from its own localhost page, and its screenshot endpoint serves files only from Bolo's sessions directory.
+
 ---
 
 ## CLI Commands

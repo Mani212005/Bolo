@@ -125,7 +125,8 @@ class Daemon:
     def post(self, path, body):
         req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}{path}", json.dumps(body).encode(),
-            {"Content-Type": "application/json"},
+            # The dashboard answers a state change only from its own origin.
+            {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{self.port}"},
         )
         try:
             with urllib.request.urlopen(req, timeout=5) as r:

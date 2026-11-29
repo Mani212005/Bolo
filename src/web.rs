@@ -1,7 +1,9 @@
 //! Settings & History app backend: tiny HTTP server inside the daemon, bound to
-//! 127.0.0.1 only (single-user, localhost — no auth by design). Serves the
-//! SuperWhisper-style UI (src/ui/app.html) and a rich JSON/Audio API over the same
-//! state the daemon uses.
+//! 127.0.0.1 only (single-user, localhost, no auth by design). It answers only
+//! its own page: other sites' pages and DNS-rebound hosts are refused (see
+//! `request_allowed`), and screenshots come from the sessions dir only. Serves
+//! the SuperWhisper-style UI (src/ui/app.html) and a rich JSON/Audio API over
+//! the same state the daemon uses.
 
 use crate::config::{Config, PillConfig, PillStyle};
 use crate::config_edit::{ConfigDoc, MODELS};
@@ -27,6 +29,7 @@ pub enum WebResponse {
     Audio(Vec<u8>),
     Image(Vec<u8>),
     NotFound,
+    Forbidden,
 }
 
 fn percent_decode(input: &str) -> String {
@@ -82,7 +85,7 @@ pub fn serve(
         port.to_string(),
     );
     eprintln!("[web] settings & history dashboard on http://127.0.0.1:{port}");
-    for mut request in server.incoming_requests() {
+    for request in server.incoming_requests() {
         let config_path = config_path.clone();
         let shared = Arc::clone(&shared);
         let cfg = cfg.clone();
@@ -91,124 +94,168 @@ pub fn serve(
         let stt = Arc::clone(&stt);
         // Thread per request: mic-test and enhance block for seconds.
         std::thread::spawn(move || {
-            let method = request.method().as_str().to_string();
-            let url = request.url().to_string();
-            let mut body_bytes = Vec::new();
-            if let Some(len) = request.body_length() {
-                body_bytes.resize(len, 0);
-                let _ = request.as_reader().read_exact(&mut body_bytes);
-            } else {
-                let _ = request.as_reader().read_to_end(&mut body_bytes);
-            }
-            let body_str = String::from_utf8_lossy(&body_bytes).to_string();
-
-            let result = route(
-                &method,
-                &url,
-                &body_str,
-                &body_bytes,
+            handle(
+                request,
+                port,
                 &config_path,
                 &shared,
                 &cfg,
                 &start_tx,
                 &pipeline_tx,
                 &stt,
-            );
-
-            let response = match result {
-                Ok(WebResponse::Html(html)) => tiny_http::Response::from_string(html)
-                    .with_header(
-                        tiny_http::Header::from_bytes("Content-Type", "text/html; charset=utf-8")
-                            .unwrap(),
-                    )
-                    .with_header(
-                        tiny_http::Header::from_bytes(
-                            "Cache-Control",
-                            "no-store, no-cache, must-revalidate",
-                        )
-                        .unwrap(),
-                    )
-                    .with_header(tiny_http::Header::from_bytes("Pragma", "no-cache").unwrap()),
-                Ok(WebResponse::Json(v)) => tiny_http::Response::from_string(v.to_string())
-                    .with_header(
-                        tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap(),
-                    )
-                    .with_header(
-                        tiny_http::Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap(),
-                    )
-                    .with_header(
-                        tiny_http::Header::from_bytes(
-                            "Cache-Control",
-                            "no-store, no-cache, must-revalidate",
-                        )
-                        .unwrap(),
-                    )
-                    .with_header(tiny_http::Header::from_bytes("Pragma", "no-cache").unwrap()),
-                Ok(WebResponse::Text(t)) => tiny_http::Response::from_string(t)
-                    .with_header(
-                        tiny_http::Header::from_bytes("Content-Type", "text/plain; charset=utf-8")
-                            .unwrap(),
-                    )
-                    .with_header(
-                        tiny_http::Header::from_bytes(
-                            "Cache-Control",
-                            "no-store, no-cache, must-revalidate",
-                        )
-                        .unwrap(),
-                    )
-                    .with_header(tiny_http::Header::from_bytes("Pragma", "no-cache").unwrap()),
-                Ok(WebResponse::Audio(bytes)) => {
-                    let len = bytes.len();
-                    tiny_http::Response::from_data(bytes)
-                        .with_header(
-                            tiny_http::Header::from_bytes("Content-Type", "audio/wav").unwrap(),
-                        )
-                        .with_header(
-                            tiny_http::Header::from_bytes("Content-Length", len.to_string())
-                                .unwrap(),
-                        )
-                        .with_header(
-                            tiny_http::Header::from_bytes("Accept-Ranges", "bytes").unwrap(),
-                        )
-                        .with_header(
-                            tiny_http::Header::from_bytes("Access-Control-Allow-Origin", "*")
-                                .unwrap(),
-                        )
-                        .with_header(
-                            tiny_http::Header::from_bytes("Cache-Control", "public, max-age=86400")
-                                .unwrap(),
-                        )
-                }
-                Ok(WebResponse::Image(bytes)) => {
-                    let len = bytes.len();
-                    tiny_http::Response::from_data(bytes)
-                        .with_header(
-                            tiny_http::Header::from_bytes("Content-Type", "image/png").unwrap(),
-                        )
-                        .with_header(
-                            tiny_http::Header::from_bytes("Content-Length", len.to_string())
-                                .unwrap(),
-                        )
-                        .with_header(
-                            tiny_http::Header::from_bytes("Access-Control-Allow-Origin", "*")
-                                .unwrap(),
-                        )
-                        .with_header(
-                            tiny_http::Header::from_bytes("Cache-Control", "public, max-age=86400")
-                                .unwrap(),
-                        )
-                }
-                Ok(WebResponse::NotFound) => {
-                    tiny_http::Response::from_string("not found").with_status_code(404)
-                }
-                Err(e) => {
-                    eprintln!("[web] {method} {url} failed: {e:#}");
-                    tiny_http::Response::from_string(format!("{e:#}")).with_status_code(500)
-                }
-            };
-            let _ = request.respond(response);
+            )
         });
     }
+}
+
+/// Whether a request comes from the dashboard's own page (or a local tool). The
+/// Host must be our own address, which defeats DNS rebinding, and any Origin
+/// must be our own, so no other site's page gets an answer. A state-changing
+/// request must carry our Origin: browsers always send it on those.
+fn request_allowed(method: &str, host: Option<&str>, origin: Option<&str>, port: u16) -> bool {
+    let ours = |authority: &str| {
+        authority == format!("127.0.0.1:{port}")
+            || authority.eq_ignore_ascii_case(&format!("localhost:{port}"))
+    };
+    if !host.is_some_and(ours) {
+        return false;
+    }
+    match origin {
+        Some(origin) => origin.strip_prefix("http://").is_some_and(ours),
+        None => method == "GET" || method == "HEAD",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle(
+    mut request: tiny_http::Request,
+    port: u16,
+    config_path: &Path,
+    shared: &Arc<Mutex<Shared>>,
+    cfg: &Config,
+    start_tx: &Sender<()>,
+    pipeline_tx: &Sender<PipelineMsg>,
+    stt: &Arc<dyn SttProvider>,
+) {
+    let method = request.method().as_str().to_string();
+    let url = request.url().to_string();
+    let header = |name: &'static str| {
+        request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv(name))
+            .map(|h| h.value.as_str().to_string())
+    };
+    let allowed = request_allowed(
+        &method,
+        header("Host").as_deref(),
+        header("Origin").as_deref(),
+        port,
+    );
+
+    let result = if allowed {
+        let mut body_bytes = Vec::new();
+        if let Some(len) = request.body_length() {
+            body_bytes.resize(len, 0);
+            let _ = request.as_reader().read_exact(&mut body_bytes);
+        } else {
+            let _ = request.as_reader().read_to_end(&mut body_bytes);
+        }
+        let body_str = String::from_utf8_lossy(&body_bytes).to_string();
+        route(
+            &method,
+            &url,
+            &body_str,
+            &body_bytes,
+            config_path,
+            shared,
+            cfg,
+            start_tx,
+            pipeline_tx,
+            stt,
+        )
+    } else {
+        eprintln!("[web] refused {method} {url}: not from the dashboard's own origin");
+        Ok(WebResponse::Forbidden)
+    };
+
+    let response = match result {
+        Ok(WebResponse::Html(html)) => tiny_http::Response::from_string(html)
+            .with_header(
+                tiny_http::Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap(),
+            )
+            .with_header(
+                tiny_http::Header::from_bytes(
+                    "Cache-Control",
+                    "no-store, no-cache, must-revalidate",
+                )
+                .unwrap(),
+            )
+            .with_header(tiny_http::Header::from_bytes("Pragma", "no-cache").unwrap()),
+        Ok(WebResponse::Json(v)) => tiny_http::Response::from_string(v.to_string())
+            .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap())
+            .with_header(
+                tiny_http::Header::from_bytes(
+                    "Cache-Control",
+                    "no-store, no-cache, must-revalidate",
+                )
+                .unwrap(),
+            )
+            .with_header(tiny_http::Header::from_bytes("Pragma", "no-cache").unwrap()),
+        Ok(WebResponse::Text(t)) => tiny_http::Response::from_string(t)
+            .with_header(
+                tiny_http::Header::from_bytes("Content-Type", "text/plain; charset=utf-8").unwrap(),
+            )
+            .with_header(
+                tiny_http::Header::from_bytes(
+                    "Cache-Control",
+                    "no-store, no-cache, must-revalidate",
+                )
+                .unwrap(),
+            )
+            .with_header(tiny_http::Header::from_bytes("Pragma", "no-cache").unwrap()),
+        Ok(WebResponse::Audio(bytes)) => {
+            let len = bytes.len();
+            tiny_http::Response::from_data(bytes)
+                .with_header(tiny_http::Header::from_bytes("Content-Type", "audio/wav").unwrap())
+                .with_header(
+                    tiny_http::Header::from_bytes("Content-Length", len.to_string()).unwrap(),
+                )
+                .with_header(tiny_http::Header::from_bytes("Accept-Ranges", "bytes").unwrap())
+                .with_header(
+                    tiny_http::Header::from_bytes("Cache-Control", "public, max-age=86400")
+                        .unwrap(),
+                )
+        }
+        Ok(WebResponse::Image(bytes)) => {
+            let len = bytes.len();
+            tiny_http::Response::from_data(bytes)
+                .with_header(tiny_http::Header::from_bytes("Content-Type", "image/png").unwrap())
+                .with_header(
+                    tiny_http::Header::from_bytes("Content-Length", len.to_string()).unwrap(),
+                )
+                .with_header(
+                    tiny_http::Header::from_bytes("Cache-Control", "public, max-age=86400")
+                        .unwrap(),
+                )
+        }
+        Ok(WebResponse::NotFound) => {
+            tiny_http::Response::from_string("not found").with_status_code(404)
+        }
+        Ok(WebResponse::Forbidden) => {
+            tiny_http::Response::from_string("forbidden").with_status_code(403)
+        }
+        Err(e) => {
+            eprintln!("[web] {method} {url} failed: {e:#}");
+            tiny_http::Response::from_string(format!("{e:#}")).with_status_code(500)
+        }
+    };
+    // Other sites' pages may not even embed these (an <img> or <audio> leaks
+    // sizes and durations without reading the bytes).
+    let response = response.with_header(
+        tiny_http::Header::from_bytes("Cross-Origin-Resource-Policy", "same-origin").unwrap(),
+    );
+    let _ = request.respond(response);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -270,21 +317,11 @@ pub(crate) fn route(
                 .filter(|s| !s.is_empty())
                 .map(String::from)
         };
-        if let Some(raw_path) = img_path {
-            let decoded = percent_decode(&raw_path);
-            let path = PathBuf::from(decoded);
-            let sessions_dir = crate::userdata::sessions_dir();
-            let data_dir = crate::userdata::data_dir();
-            let temp_dir = std::env::temp_dir();
-            let is_allowed = path.starts_with(&sessions_dir)
-                || path.starts_with(&data_dir)
-                || path.starts_with("/tmp")
-                || path.starts_with("/private/tmp")
-                || path.starts_with(&temp_dir);
-            if is_allowed && path.exists() && path.is_file() {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    return Ok(WebResponse::Image(bytes));
-                }
+        if let Some(path) =
+            img_path.and_then(|raw| session_image(&crate::userdata::sessions_dir(), &raw))
+        {
+            if let Ok(bytes) = std::fs::read(&path) {
+                return Ok(WebResponse::Image(bytes));
             }
         }
         return Ok(WebResponse::NotFound);
@@ -516,6 +553,15 @@ pub(crate) fn route(
         ));
     }
     Ok(WebResponse::NotFound)
+}
+
+/// The screenshot a percent-encoded `path` names, if it is a regular file inside
+/// the sessions directory once symlinks and `..` are resolved. Everything else
+/// on disk is refused.
+fn session_image(sessions_dir: &Path, raw_path: &str) -> Option<PathBuf> {
+    let root = sessions_dir.canonicalize().ok()?;
+    let path = Path::new(&percent_decode(raw_path)).canonicalize().ok()?;
+    (path.starts_with(&root) && path.is_file()).then_some(path)
 }
 
 fn vocab_terms() -> Vec<String> {
@@ -762,58 +808,229 @@ mod tests {
         ));
     }
 
+    /// A fresh directory for one test, outside the real data dir.
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "bolo-web-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
-    fn test_image_route_serves_valid_image_and_rejects_unauthorized() {
+    fn test_image_route_refuses_files_outside_the_sessions_dir() {
         let (start_tx, _start_rx) = unbounded();
         let (pipeline_tx, _pipeline_rx) = unbounded();
         let stt: Arc<dyn SttProvider> = Arc::new(DummyStt);
         let shared = Arc::new(Mutex::new(Shared::default()));
         let cfg = Config::load(std::path::Path::new("config.toml")).unwrap();
-
-        // 1. Create a dummy image in temp dir
-        let temp_dir = std::env::temp_dir();
-        let test_img_path = temp_dir.join("bolo_test_context_image.png");
-        std::fs::write(&test_img_path, b"mock-png-data").unwrap();
-
-        // 2. Request image via route
-        let res = route(
-            "GET",
-            &format!("/api/image?path={}", test_img_path.to_string_lossy()),
-            "",
-            &[],
-            Path::new("config.toml"),
-            &shared,
-            &cfg,
-            &start_tx,
-            &pipeline_tx,
-            &stt,
-        )
-        .unwrap();
-
-        match res {
-            WebResponse::Image(bytes) => assert_eq!(bytes, b"mock-png-data"),
-            _ => panic!("Expected WebResponse::Image"),
+        for path in [
+            "/etc/passwd",
+            "/tmp/../etc/passwd",
+            "/etc/%2e%2e/etc/passwd",
+        ] {
+            let res = route(
+                "GET",
+                &format!("/api/image?path={path}"),
+                "",
+                &[],
+                Path::new("config.toml"),
+                &shared,
+                &cfg,
+                &start_tx,
+                &pipeline_tx,
+                &stt,
+            )
+            .unwrap();
+            assert!(matches!(res, WebResponse::NotFound), "{path} was served");
         }
+    }
 
-        // 3. Unauthorized path traversal check (e.g. /etc/passwd or /var/log)
-        let unauth_res = route(
+    #[test]
+    fn test_session_image_serves_only_regular_files_inside_the_sessions_dir() {
+        let root = scratch_dir("images");
+        let sessions = root.join("data/sessions");
+        let session = sessions.join("session_1");
+        std::fs::create_dir_all(&session).unwrap();
+        let shot = session.join("context-1.png");
+        std::fs::write(&shot, b"mock-png-data").unwrap();
+        let secret = root.join("secret.txt");
+        std::fs::write(&secret, b"secret").unwrap();
+        std::os::unix::fs::symlink(&secret, session.join("context-2.png")).unwrap();
+        let (s, r) = (sessions.display(), root.display());
+
+        // The dashboard's own request: the full path, percent-encoded.
+        let encoded = shot.to_string_lossy().replace('/', "%2F");
+        assert_eq!(
+            session_image(&sessions, &encoded),
+            Some(shot.canonicalize().unwrap())
+        );
+
+        for refused in [
+            format!("{s}/../../secret.txt"),
+            format!("{s}/%2e%2e/%2e%2e/secret.txt"),
+            format!("{s}/%2E%2E/%2E%2E/secret.txt"),
+            format!("/tmp/..{r}/secret.txt"),
+            format!("{s}/session_1/context-2.png"),
+            format!("{s}/session_1"),
+            format!("{s}/session_1/missing.png"),
+            secret.to_string_lossy().to_string(),
+        ] {
+            assert_eq!(
+                session_image(&sessions, &refused),
+                None,
+                "{refused} was served"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn test_only_the_dashboards_own_origin_is_answered() {
+        let ok = |m, h, o| request_allowed(m, h, o, 4525);
+        // The dashboard page itself, and local tools that send no Origin.
+        assert!(ok("GET", Some("127.0.0.1:4525"), None));
+        assert!(ok("GET", Some("localhost:4525"), None));
+        assert!(ok(
             "GET",
-            "/api/image?path=/etc/passwd",
-            "",
-            &[],
-            Path::new("config.toml"),
-            &shared,
-            &cfg,
-            &start_tx,
-            &pipeline_tx,
-            &stt,
-        )
-        .unwrap();
+            Some("LocalHost:4525"),
+            Some("http://localhost:4525")
+        ));
+        assert!(ok(
+            "POST",
+            Some("127.0.0.1:4525"),
+            Some("http://127.0.0.1:4525")
+        ));
+        assert!(ok(
+            "DELETE",
+            Some("127.0.0.1:4525"),
+            Some("http://localhost:4525")
+        ));
 
-        assert!(matches!(unauth_res, WebResponse::NotFound));
+        // DNS rebinding: the page's own host name arrives as the Host.
+        assert!(!ok("GET", Some("evil.example:4525"), None));
+        assert!(!ok("GET", Some("evil.example"), None));
+        assert!(!ok("GET", Some("127.0.0.1:4526"), None));
+        assert!(!ok("GET", Some("127.0.0.1"), None));
+        assert!(!ok("GET", None, None));
 
-        // Clean up
-        let _ = std::fs::remove_file(test_img_path);
+        // Another site's page, on any method.
+        for method in ["GET", "HEAD", "POST", "PUT", "DELETE"] {
+            for origin in [
+                "https://evil.example",
+                "null",
+                "http://127.0.0.1:3000",
+                "https://127.0.0.1:4525",
+                "http://127.0.0.1:4525.evil.example",
+            ] {
+                assert!(
+                    !ok(method, Some("127.0.0.1:4525"), Some(origin)),
+                    "{method} from {origin} was answered"
+                );
+            }
+        }
+        // A state change must say where it comes from.
+        for method in ["POST", "PUT", "DELETE"] {
+            assert!(!ok(method, Some("127.0.0.1:4525"), None));
+        }
+    }
+
+    /// Runs `handle` behind a real socket, like `serve` does.
+    fn spawn_dashboard(config_path: PathBuf) -> u16 {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        std::thread::spawn(move || {
+            let (start_tx, _start_rx) = unbounded();
+            let (pipeline_tx, _pipeline_rx) = unbounded();
+            let stt: Arc<dyn SttProvider> = Arc::new(DummyStt);
+            let shared = Arc::new(Mutex::new(Shared::default()));
+            let cfg = Config::load(&config_path).unwrap();
+            for request in server.incoming_requests() {
+                handle(
+                    request,
+                    port,
+                    &config_path,
+                    &shared,
+                    &cfg,
+                    &start_tx,
+                    &pipeline_tx,
+                    &stt,
+                );
+            }
+        });
+        port
+    }
+
+    /// Sends one raw HTTP request and returns the status line and headers.
+    fn raw_request(port: u16, request: &str) -> String {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        reply.split("\r\n\r\n").next().unwrap().to_string()
+    }
+
+    #[test]
+    fn test_dashboard_refuses_foreign_hosts_and_origins_and_never_allows_cors() {
+        let config_path = scratch_config("http");
+        let before = std::fs::read_to_string(&config_path).unwrap();
+        let port = spawn_dashboard(config_path.clone());
+        let get = |extra: &str| {
+            raw_request(
+                port,
+                &format!(
+                    "GET /api/image?path=/etc/passwd HTTP/1.1\r\n{extra}Connection: close\r\n\r\n"
+                ),
+            )
+        };
+        let post = |extra: &str| {
+            raw_request(
+                port,
+                &format!(
+                    "POST /api/config HTTP/1.1\r\n{extra}Content-Type: application/json\r\n\
+                     Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                ),
+            )
+        };
+        let host = format!("Host: 127.0.0.1:{port}\r\n");
+        let own = format!("{host}Origin: http://127.0.0.1:{port}\r\n");
+
+        assert!(get(&host).starts_with("HTTP/1.1 404"), "{}", get(&host));
+        let rebound = format!("Host: evil.example:{port}\r\n");
+        assert!(
+            get(&rebound).starts_with("HTTP/1.1 403"),
+            "{}",
+            get(&rebound)
+        );
+        let foreign = format!("{host}Origin: https://evil.example\r\n");
+        assert!(
+            get(&foreign).starts_with("HTTP/1.1 403"),
+            "{}",
+            get(&foreign)
+        );
+        assert!(
+            post(&foreign).starts_with("HTTP/1.1 403"),
+            "{}",
+            post(&foreign)
+        );
+        assert!(post(&host).starts_with("HTTP/1.1 403"), "{}", post(&host));
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), before);
+
+        let reply = post(&own);
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        let reply = reply.to_ascii_lowercase();
+        assert!(!reply.contains("access-control-allow-origin"), "{reply}");
+        assert!(
+            reply.contains("cross-origin-resource-policy: same-origin"),
+            "{reply}"
+        );
+        let _ = std::fs::remove_dir_all(config_path.parent().unwrap());
     }
 
     #[test]
@@ -840,16 +1057,7 @@ mod tests {
 
     /// A private copy of the shipped config, so a test never edits the repo's.
     fn scratch_config(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "bolo-web-test-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
+        let path = scratch_dir(tag).join("config.toml");
         std::fs::copy("config.toml", &path).unwrap();
         path
     }
