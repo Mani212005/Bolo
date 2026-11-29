@@ -245,7 +245,6 @@ pub(crate) mod tests {
     use super::super::SyncOptions;
     use super::*;
     use crate::config::LibraryConfig;
-    use crate::library::fixture::generate;
 
     pub(crate) fn scratch(tag: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -265,21 +264,13 @@ pub(crate) mod tests {
     /// Timestamps are shifted so the newest prompt is "just now".
     pub(crate) fn synthetic_library(tag: &str, n: usize) -> (Arc<Library>, std::path::PathBuf) {
         let root = scratch(tag);
-        let s = generate(42, n);
-        let shift = now_secs().saturating_sub(s.rows.last().unwrap().ts + 600);
-        let mut body = String::new();
-        for r in &s.rows {
-            body.push_str(&serde_json::json!({"id": format!("rec_{}", r.ts), "ts": r.ts + shift, "kind": "dictation", "text": r.text, "duration_s": 12.0}).to_string());
-            body.push('\n');
-        }
-        std::fs::write(root.join("history.jsonl"), body).unwrap();
-        std::fs::write(root.join("projects.md"), &s.projects_md).unwrap();
+        let routers = super::super::write_demo(&root, 42, n).unwrap();
         let cfg = LibraryConfig {
             enabled: true,
             registry: root.join("projects.md").to_string_lossy().to_string(),
             history: root.join("history.jsonl").to_string_lossy().to_string(),
             dir: root.join("lib").to_string_lossy().to_string(),
-            routers: s.routers.clone(),
+            routers,
             ..LibraryConfig::default()
         };
         let lib = Arc::new(Library::open(&cfg).unwrap());
@@ -392,6 +383,19 @@ pub(crate) mod tests {
         // search finds a word that is in the corpus
         let hits = get(&lib, "/search?q=checkout");
         assert!(!hits["hits"].as_array().unwrap().is_empty());
+        // every hit is about what was asked: no filler matches past the real ones
+        let hits = get(&lib, "/search?q=checkout%20totals");
+        let hits = hits["hits"].as_array().unwrap();
+        assert!(!hits.is_empty());
+        for h in hits {
+            let t = h["text"].as_str().unwrap().to_lowercase();
+            assert!(
+                t.contains("checkout") || t.contains("total"),
+                "unrelated hit: {t}"
+            );
+        }
+        let none = get(&lib, "/search?q=xylophone%20quartet%20rehearsal");
+        assert!(none["hits"].as_array().unwrap().is_empty());
         let gold = get(&lib, "/inbox?mode=gold");
         assert_eq!(gold["mode"], "gold");
         assert!(gold["total"].as_u64().unwrap() >= 20);

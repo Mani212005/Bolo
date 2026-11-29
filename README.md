@@ -123,6 +123,7 @@ bolo transcribe <file>   # Transcribe a local audio WAV file
 bolo events              # Print the live event stream (phase, mic level, outcome) as JSON lines
 bolo eval-format         # Score code detection on labeled cases (--jev compares Jev, --lists scores spoken lists)
 bolo split-preview       # Read text on stdin, print terminal paste pieces as JSON
+bolo library help        # Prompt library: enable, sync [--dry-run], eval, status, export-actions, demo
 ```
 
 ---
@@ -175,6 +176,73 @@ Bolo configuration files live in `~/.config/bolo/`:
 - **`~/.config/bolo/vocabulary.txt`**: Custom word prompts (names, brand terms, acronyms).
 - **`~/.config/bolo/enhance_prompt.txt`**: Prompt template for AI enhancement.
 - **`~/.env`**: Optional `GROQ_API_KEY=gsk_...` and `TYPESAFE_API_KEY=...` (or `OPENROUTER_API_KEY=sk-or-...`) for cloud transcription, LLaMA enhancement, and Jev formatting decisions.
+
+---
+
+## Prompt library
+
+Every dictation you make, sorted by project, kept on this Mac. It is **off by default** and
+nothing leaves the machine: there is no hosted model, no account and no network call (an
+optional local `ollama` on 127.0.0.1 is the only thing it will ever talk to).
+
+What it gives you, in the dashboard's **Library** tab:
+
+- **Projects**: one card per project with its activity over the last 12 weeks. Open one to
+  see its history in chapters of 7 to 10 prompts, each with a short summary made of your
+  own most central sentences (extractive: it never writes new text).
+- **Inbox**: where the library is unsure. *Check* shows one sentence at a time; answer from
+  the keyboard (`Enter` accept, `1`-`8` pick a project, `G` General, `N` Noise, `L` other,
+  `S` skip, `P` whole prompt, `Z` undo). *New projects* groups unsorted prompts that talk
+  about the same thing so you can name them. *Gold* has you label whole prompts, which is
+  what the library is measured against.
+- **Search** (`Cmd-K`): words and meaning, with filters `project:name`, `before:2026-03-01`,
+  `after:2026-01-01`, `is:decision`, `is:question`. Dictating into the search box is never
+  ingested as a prompt.
+- A prompt that talks about several projects is split into segments, each labelled on its
+  own. Click a coloured part of a prompt to relabel it, or select words to label just those.
+
+How it decides: project names (spoken and misheard variants), words typical of each
+project, similarity to prompts you labelled, and "same project as the one before"
+stickiness. Your answers are kept in an append-only log (`bolo library export-actions`);
+marking text **Noise** drops that text for good, **Forget** erases a whole prompt.
+
+Turn it on:
+
+```bash
+bolo library enable                     # sets enabled = true under [library]
+$EDITOR ~/.config/bolo/config.toml      # optional: registry = "/path/to/projects.md"
+bolo library sync --dry-run             # writes nothing; shows how it would sort your last 30 days
+bolo settings                           # open the Library tab; it starts the library process itself
+```
+
+```toml
+[library]
+enabled = true
+registry = "/path/to/projects.md"       # Firstmate's list: "- Name [active] - description" lines
+projects_root = "/path/to/projects"     # optional: one folder per project, README read for vocabulary
+routers = ["firstmate"]                 # registry names that are dispatchers, never a project
+embedder = "hash"                       # or "ollama" (see below)
+```
+
+Without a `registry` only projects you create in the tab exist. To try it first with invented
+data: `bolo library demo /tmp/bolo-demo` writes a made-up history and prints a `[library]` block;
+put it in a scratch file and run `bolo library sync --dry-run --config <file>`.
+
+The library runs as its own process (`bolo library serve`, started by the tab and gone after
+10 idle minutes), so a library fault cannot reach dictation. It talks to the dashboard over a
+private Unix socket and keeps its data in `~/.local/share/bolo/library` (mode 0700). It reads
+Bolo's `history.jsonl` and never changes it.
+
+Meaning-based search and similarity use a built-in hashing embedder by default (no download).
+For better ones install a small local model yourself (`ollama pull nomic-embed-text`, about
+0.3 GB) and set `embedder = "ollama"`. The library refuses model work below 2 GiB of free disk,
+waits while you are dictating, and only ever connects to 127.0.0.1.
+
+`bolo library eval` scores the labeller against the prompts you labelled in Gold mode
+(targets: 85% of text labelled right, 90% precision on what it accepts without asking, 75% of
+segments accepted without asking, 0.70 boundary F1 on multi-project prompts). `bolo library
+eval --synthetic` runs the same check on a generated corpus: it proves the plumbing and guards
+against regressions, it says nothing about your own accuracy.
 
 ---
 

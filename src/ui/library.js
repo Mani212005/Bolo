@@ -13,6 +13,7 @@
     status: null,
     overview: null,
     names: {},
+    hues: {},
     project: null,
     inboxMode: "low",
     days: 30,
@@ -22,6 +23,7 @@
     q: "",
     expanded: new Set(),
     armedNoise: false,
+    decided: 0,
     retry: null, poll: null, startedOnce: false,
   };
 
@@ -36,7 +38,7 @@
       else if (k === "dataset") Object.assign(el.dataset, v);
       else el.setAttribute(k, v === true ? "" : v);
     }
-    for (const kid of kids.flat()) {
+    for (const kid of kids.flat(Infinity)) {
       if (kid == null || kid === false) continue;
       el.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
     }
@@ -59,12 +61,17 @@
     }
   }
 
+  // Hues come from a project's place in the sorted list (golden angle), so neighbours
+  // never share a colour the way hashed names do, and a colour never changes when
+  // activity reorders the cards.
   function hue(label) {
     if (label === "general") return 215;
     if (label === "noise" || label === "unfiled") return -1;
+    const i = S.hues[label];
+    if (i !== undefined) return (i * 137.508 + 20) % 360;
     let x = 7;
     for (const c of label) x = (x * 31 + c.charCodeAt(0)) >>> 0;
-    return (x * 47) % 360;
+    return x % 360;
   }
   function color(label, a = 1) {
     const hh = hue(label);
@@ -194,6 +201,8 @@
     S.overview = r.data;
     S.names = {};
     for (const p of r.data.projects) S.names["project:" + p.id] = p.name;
+    S.hues = {};
+    r.data.projects.map((p) => "project:" + p.id).sort().forEach((l, i) => { S.hues[l] = i; });
     const badge = $("inboxBadge");
     badge.textContent = r.data.review_recent > 99 ? "99+" : String(r.data.review_recent);
     badge.hidden = !r.data.review_recent;
@@ -523,8 +532,9 @@
     const d = r.data;
     const bits = [opts.said || "Saved"];
     if (d.moved) bits.push(`${d.moved} other ${d.moved === 1 ? "segment" : "segments"} changed`);
-    if (d.note) bits.push(d.note);
-    toast(bits.join(". ") + ".", { undo: !opts.noUndo });
+    if (d.note) bits.push(d.note.replace(/\.$/, ""));
+    // text that was dropped does not come back, so there is nothing honest to undo
+    toast(bits.join(". ") + ".", { undo: !opts.noUndo && !d.note });
     return d;
   }
 
@@ -585,9 +595,9 @@
     const suggName = labelName(sugg);
     const ru = item.runner_up;
     return h("div", {},
-      h("div", { class: "progress" }, h("i", { style: `width:${S.total ? Math.round(((S.total - (S.queue.length - S.qi)) / S.total) * 100) : 0}%` })),
+      h("div", { class: "progress" }, h("i", { style: `width:${S.decided + S.total ? Math.round((S.decided / (S.decided + S.total)) * 100) : 0}%` })),
       h("div", { class: "card" },
-        h("div", { class: "row muted", style: "font-size:12px" }, `${S.qi + 1} of ${S.queue.length}${S.total > S.queue.length ? ` (${S.total} in all)` : ""}`, "·", fullFmt.format(D(item.ts))),
+        h("div", { class: "row muted", style: "font-size:12px" }, h("span", {}, `${S.qi + 1} of ${S.queue.length}${S.total > S.queue.length ? ` (${S.total} in all)` : ""}`), h("span", {}, "·"), h("span", {}, fullFmt.format(D(item.ts)))),
         h("div", { class: "quote" }, item.text),
         h("div", { class: "suggest" },
           sugg === "unfiled" ? h("span", { class: "why" }, "No guess for this one.") : [
@@ -616,6 +626,7 @@
     if (!d) return;
     S.queue.splice(S.qi, 1);
     S.total = Math.max(0, S.total - 1);
+    S.decided += 1;
     if (S.qi >= S.queue.length) S.qi = Math.max(0, S.queue.length - 1);
     loadOverview();
     renderInbox();
@@ -662,6 +673,10 @@
           const d = await act({ type: "assign_cluster", members, label, origin: "inbox" }, { said: `Moved ${members.length} to ${labelName(label)}` });
           if (d) { await loadOverview(); loadInbox(); }
         } }) }, "Add to existing…"),
+        h("button", { class: "btn", title: "Everyday talk, not about one project", onclick: async () => {
+          const d = await act({ type: "assign_cluster", members, label: "general", origin: "inbox" }, { said: `Marked ${members.length} as General` });
+          if (d) { await loadOverview(); loadInbox(); }
+        } }, "It is General"),
         h("button", { class: "btn", onclick: () => { S.clusters = S.clusters.filter((x) => x !== c); renderInbox(); } }, "Not now")));
   }
 

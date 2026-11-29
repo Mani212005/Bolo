@@ -766,6 +766,31 @@ pub fn dry_run(cfg: &LibraryConfig) -> anyhow::Result<SyncReport> {
     })
 }
 
+/// Writes an invented history (`history.jsonl`) and project list (`projects.md`) into
+/// `dir`, with the newest prompt a few minutes old. For trying the Library tab without
+/// your own data, and for the tests. Returns the routers the list uses.
+pub fn write_demo(dir: &std::path::Path, seed: u64, n: usize) -> anyhow::Result<Vec<String>> {
+    let s = fixture::generate(seed, n);
+    let newest = s.rows.iter().map(|r| r.ts).max().unwrap_or(0);
+    let shift = now_secs().saturating_sub(newest + 600);
+    let mut body = String::new();
+    for r in &s.rows {
+        let line = serde_json::json!({
+            "id": format!("rec_{}", r.ts),
+            "ts": r.ts + shift,
+            "kind": "dictation",
+            "text": r.text,
+            "duration_s": 12.0,
+        });
+        body.push_str(&line.to_string());
+        body.push('\n');
+    }
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("history.jsonl"), body)?;
+    std::fs::write(dir.join("projects.md"), &s.projects_md)?;
+    Ok(s.routers)
+}
+
 /// `bolo library eval --synthetic`: the labeller against a generated corpus with
 /// known labels. Needs no store and reads nothing of the owner's.
 pub fn eval_synthetic(seed: u64) -> eval::Report {

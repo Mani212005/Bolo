@@ -17,6 +17,8 @@ const USAGE: &str = "usage: bolo library <command>
                            mode (--synthetic: against a generated corpus instead)
   status                   what the library holds and where it stands
   export-actions           print everything you have decided, one JSON object per line
+  demo <dir>               write an invented history and project list into <dir> and print
+                           the [library] settings that use them (to try the tab safely)
   serve                    run the library process (the dashboard starts it for you)";
 
 pub fn run(args: &[String], config_path: &Path) -> anyhow::Result<()> {
@@ -31,6 +33,7 @@ pub fn run(args: &[String], config_path: &Path) -> anyhow::Result<()> {
         Some("enable") => set_enabled(config_path, true),
         Some("disable") => set_enabled(config_path, false),
         Some("serve") => serve(config_path),
+        Some("demo") => demo(rest.first().copied()),
         Some("sync") => {
             let cfg = Config::load(config_path)?;
             sync(&cfg, flag("--dry-run"))
@@ -184,6 +187,9 @@ fn eval(cfg: &Config, synthetic: bool, tune: bool) -> anyhow::Result<()> {
         );
         println!("Open the Library tab, choose Gold, and label some.");
     }
+    if !now.enough_gold {
+        return Ok(());
+    }
     print_eval("current weights", &now);
     if let Some(t) = tuned {
         println!();
@@ -229,5 +235,21 @@ fn export_actions(cfg: &Config) -> anyhow::Result<()> {
             serde_json::json!({ "id": a.id, "ts": a.ts, "origin": a.origin, "kind": a.kind, "body": a.body })
         );
     }
+    Ok(())
+}
+
+fn demo(dir: Option<&str>) -> anyhow::Result<()> {
+    let Some(dir) = dir else {
+        anyhow::bail!("usage: bolo library demo <dir>");
+    };
+    let dir = std::path::absolute(dir)?;
+    let routers = super::write_demo(&dir, 7, 400)?;
+    println!(
+        "Wrote {}/history.jsonl and projects.md (400 invented prompts, 12 invented projects).",
+        dir.display()
+    );
+    println!("To look around with them, put this in a config.toml (use --config <file> so your own is untouched):\n");
+    println!("[library]\nenabled = true\ndir = \"{}\"\nhistory = \"{}\"\nregistry = \"{}\"\nrouters = {:?}",
+        dir.join("library").display(), dir.join("history.jsonl").display(), dir.join("projects.md").display(), routers);
     Ok(())
 }

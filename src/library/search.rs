@@ -74,6 +74,39 @@ fn trigrams(s: &str) -> Vec<String> {
     out
 }
 
+/// The query's words of three letters or more.
+fn query_words(q: &str) -> Vec<String> {
+    text::tokenize(q)
+        .into_iter()
+        .map(|t| t.lower)
+        .filter(|w| w.chars().count() >= 3)
+        .collect()
+}
+
+/// A word counts as present if it appears in the sentence, or if at least 60% of its
+/// trigrams do (so a misheard "chekout" still finds "checkout", but "stockout" does not).
+/// The score is the share of query words present, weighted by how well.
+fn lexical_score(words: &[String], unit: &str) -> f32 {
+    if words.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    for w in words {
+        if unit.contains(w.as_str()) {
+            total += 1.0;
+            continue;
+        }
+        let chars: Vec<char> = w.chars().collect();
+        let tris: Vec<String> = chars.windows(3).map(|t| t.iter().collect()).collect();
+        let have = tris.iter().filter(|t| unit.contains(t.as_str())).count();
+        let cover = have as f32 / tris.len().max(1) as f32;
+        if cover >= 0.6 {
+            total += cover;
+        }
+    }
+    total / words.len() as f32
+}
+
 /// An FTS5 `MATCH` expression: every trigram of the query as its own quoted term,
 /// OR-ed, so a prompt matches by how many of them it shares.
 fn match_expr(q: &str) -> Option<String> {
@@ -91,7 +124,11 @@ fn match_expr(q: &str) -> Option<String> {
 }
 
 const POOL: usize = 200;
-const SEMANTIC_FLOOR: f32 = 0.22;
+/// A sentence matches by meaning only at or above this cosine. The built-in hash
+/// vectors score unrelated sentences near 0.2 (shared function words), a real model
+/// near 0.5, so each has its own floor.
+const SEMANTIC_FLOOR_HASH: f32 = 0.42;
+const SEMANTIC_FLOOR_MODEL: f32 = 0.62;
 
 impl Engine {
     pub fn search(
@@ -103,7 +140,7 @@ impl Engine {
     ) -> anyhow::Result<Vec<SearchHit>> {
         // (prompt idx, unit idx) -> (lexical score, semantic score)
         let mut scores: HashMap<(usize, usize), (f32, f32)> = HashMap::new();
-        let query_tris = trigrams(&q.text);
+        let words = query_words(&q.text);
         if let Some(expr) = match_expr(&q.text) {
             for (id, _) in store.fts_search(&expr, POOL)? {
                 let Some(pi) = self.prompt_index(&id) else {
@@ -112,15 +149,9 @@ impl Engine {
                 let p = &self.corpus.prompts[pi];
                 for (ui, sp) in p.spans.iter().enumerate() {
                     let unit = sp.slice(&p.row.text).to_lowercase();
-                    let have = query_tris
-                        .iter()
-                        .filter(|t| unit.contains(t.as_str()))
-                        .count();
-                    if have > 0 {
-                        let s = have as f32 / query_tris.len().max(1) as f32;
-                        if s >= 0.3 {
-                            scores.entry((pi, ui)).or_default().0 = s;
-                        }
+                    let score = lexical_score(&words, &unit);
+                    if score > 0.0 {
+                        scores.entry((pi, ui)).or_default().0 = score;
                     }
                 }
             }
@@ -130,12 +161,17 @@ impl Engine {
         } else {
             query_vector(&q.text)
         };
+        let floor = if self.vectors.starts_with("ollama") {
+            SEMANTIC_FLOOR_MODEL
+        } else {
+            SEMANTIC_FLOOR_HASH
+        };
         if qv.iter().any(|x| *x != 0.0) {
             let mut sem: Vec<((usize, usize), f32)> = Vec::new();
             for (pi, p) in self.corpus.prompts.iter().enumerate() {
                 for (ui, e) in p.emb.iter().enumerate() {
                     let c = dot(&qv, e);
-                    if c >= SEMANTIC_FLOOR {
+                    if c >= floor {
                         sem.push(((pi, ui), c));
                     }
                 }
@@ -321,6 +357,22 @@ mod tests {
         (86_400 * 30, "In Tidepool let's drop the legacy chart exporter instead of fixing it."),
         (86_400 * 40, "Tell him dinner is at eight tonight."),
     ];
+
+    #[test]
+    fn lexical_score_accepts_a_misheard_word_but_not_a_lookalike() {
+        let words = query_words("checkout totals");
+        assert_eq!(words, vec!["checkout", "totals"]);
+        assert_eq!(lexical_score(&words, "the checkout totals are wrong"), 1.0);
+        let typo = lexical_score(&query_words("chekout"), "fix the checkout flow");
+        assert!((0.6..1.0).contains(&typo), "{typo}");
+        assert_eq!(
+            lexical_score(&words, "write tests for the stockout catalog flow"),
+            0.0
+        );
+        assert_eq!(lexical_score(&[], "anything"), 0.0);
+        // one of two words present scores half
+        assert_eq!(lexical_score(&words, "only the totals matter"), 0.5);
+    }
 
     #[test]
     fn queries_parse_their_filters_and_keep_the_rest_as_text() {

@@ -1277,15 +1277,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// Like `raw_request`, with the body.
+    /// Like `raw_request`, with the body (de-chunked: tiny_http chunks big bodies, and a
+    /// chunk boundary can fall inside a multi-byte character).
     fn raw_full(port: u16, request: &str) -> (String, String) {
         use std::io::{Read, Write};
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream.write_all(request.as_bytes()).unwrap();
-        let mut reply = String::new();
-        stream.read_to_string(&mut reply).unwrap();
-        let (head, body) = reply.split_once("\r\n\r\n").unwrap_or((&reply, ""));
-        (head.to_string(), body.to_string())
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).unwrap();
+        let split = reply
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(reply.len());
+        let head = String::from_utf8_lossy(&reply[..split]).to_string();
+        let raw = reply.get(split + 4..).unwrap_or(&[]);
+        let body = if head.to_lowercase().contains("transfer-encoding: chunked") {
+            let mut out = Vec::new();
+            let mut rest = raw;
+            while let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") {
+                let size = usize::from_str_radix(String::from_utf8_lossy(&rest[..eol]).trim(), 16)
+                    .unwrap_or(0);
+                if size == 0 {
+                    break;
+                }
+                out.extend_from_slice(&rest[eol + 2..eol + 2 + size]);
+                rest = &rest[eol + 2 + size + 2..];
+            }
+            out
+        } else {
+            raw.to_vec()
+        };
+        (head, String::from_utf8_lossy(&body).to_string())
     }
 
     /// A dashboard whose `[library]` section is `library_toml`.
