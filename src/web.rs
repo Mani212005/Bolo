@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const APP_HTML: &str = include_str!("ui/app.html");
+const LIBRARY_HTML: &str = include_str!("ui/library.html");
+const LIBRARY_JS: &str = include_str!("ui/library.js");
 const HOTKEY_ACTIONS: [(&str, &str); 3] = [
     ("toggle", "Bolo toggle"),
     ("pause", "Bolo pause"),
@@ -24,6 +26,9 @@ const HOTKEY_ACTIONS: [(&str, &str); 3] = [
 
 pub enum WebResponse {
     Html(String),
+    Js(String),
+    /// The library process's own JSON answer, passed through with its status.
+    Library(u16, Vec<u8>),
     Json(Value),
     Text(String),
     Audio(Vec<u8>),
@@ -192,6 +197,28 @@ fn handle(
                 .unwrap(),
             )
             .with_header(tiny_http::Header::from_bytes("Pragma", "no-cache").unwrap()),
+        Ok(WebResponse::Js(js)) => tiny_http::Response::from_string(js)
+            .with_header(
+                tiny_http::Header::from_bytes("Content-Type", "text/javascript; charset=utf-8")
+                    .unwrap(),
+            )
+            .with_header(
+                tiny_http::Header::from_bytes(
+                    "Cache-Control",
+                    "no-store, no-cache, must-revalidate",
+                )
+                .unwrap(),
+            ),
+        Ok(WebResponse::Library(status, body)) => tiny_http::Response::from_data(body)
+            .with_status_code(status)
+            .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap())
+            .with_header(
+                tiny_http::Header::from_bytes(
+                    "Cache-Control",
+                    "no-store, no-cache, must-revalidate",
+                )
+                .unwrap(),
+            ),
         Ok(WebResponse::Json(v)) => tiny_http::Response::from_string(v.to_string())
             .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap())
             .with_header(
@@ -274,6 +301,22 @@ pub(crate) fn route(
     let (clean_path, query_str) = url.split_once('?').unwrap_or((url, ""));
     if (method == "GET" || method == "HEAD") && (clean_path == "/" || clean_path == "/index.html") {
         return Ok(WebResponse::Html(APP_HTML.to_string()));
+    }
+    if (method == "GET" || method == "HEAD") && clean_path == "/library" {
+        return Ok(WebResponse::Html(LIBRARY_HTML.to_string()));
+    }
+    if (method == "GET" || method == "HEAD") && clean_path == "/library.js" {
+        return Ok(WebResponse::Js(LIBRARY_JS.to_string()));
+    }
+    if let Some(rest) = clean_path.strip_prefix("/api/library/") {
+        return Ok(library_forward(
+            method,
+            rest,
+            query_str,
+            body_bytes,
+            config_path,
+            cfg,
+        ));
     }
     if method == "GET" && clean_path == "/api/state" {
         return Ok(WebResponse::Json(state(config_path, shared)?));
@@ -558,6 +601,77 @@ pub(crate) fn route(
 /// The screenshot a percent-encoded `path` names, if it is a regular file inside
 /// the sessions directory once symlinks and `..` are resolved. Everything else
 /// on disk is refused.
+/// What the daemon says about the library. The daemon never opens the library's
+/// store or runs a model: it forwards bytes to the library's own process over a
+/// 0600 Unix socket, with a short timeout, so a library fault cannot reach
+/// dictation. Only the routes the library defines are forwarded, GET and POST.
+fn library_forward(
+    method: &str,
+    rest: &str,
+    query: &str,
+    body: &[u8],
+    config_path: &Path,
+    cfg: &Config,
+) -> WebResponse {
+    use crate::library::{client, Paths};
+    let reply = |status: u16, v: Value| WebResponse::Library(status, v.to_string().into_bytes());
+    let name_ok = !rest.is_empty()
+        && rest.len() <= 100
+        && !rest.contains("..")
+        && !rest.contains("//")
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'));
+    let query_ok = query.len() <= 2000
+        && query
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.~%+=&:*,".contains(&b));
+    if !name_ok || !query_ok {
+        return reply(400, json!({ "error": "bad library path" }));
+    }
+    if method != "GET" && method != "POST" {
+        return reply(405, json!({ "error": "method not allowed" }));
+    }
+    if !cfg.library.enabled {
+        return reply(503, json!({ "state": "disabled" }));
+    }
+    let sock = Paths::from_config(&cfg.library).socket();
+    if method == "POST" && rest == "start" {
+        let started = client::request(&sock, "GET", "/status", b"", client::FORWARD_TIMEOUT)
+            .is_ok()
+            || client::start_process(config_path);
+        return reply(200, json!({ "started": started }));
+    }
+    // Syncing and measuring read the whole history, so they get longer than a click.
+    let timeout = if rest == "sync" || rest == "eval" {
+        std::time::Duration::from_secs(30)
+    } else {
+        client::FORWARD_TIMEOUT
+    };
+    let target = if query.is_empty() {
+        format!("/{rest}")
+    } else {
+        format!("/{rest}?{query}")
+    };
+    match client::request(&sock, method, &target, body, timeout) {
+        Ok((status, bytes)) => WebResponse::Library(status, bytes),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            // Not running: start it on the first request; the page retries.
+            client::start_process(config_path);
+            reply(503, json!({ "state": "starting" }))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            reply(413, json!({ "error": e.to_string() }))
+        }
+        Err(_) => reply(503, json!({ "state": "unavailable" })),
+    }
+}
+
 fn session_image(sessions_dir: &Path, raw_path: &str) -> Option<PathBuf> {
     let root = sessions_dir.canonicalize().ok()?;
     let path = Path::new(&percent_decode(raw_path)).canonicalize().ok()?;
@@ -1161,5 +1275,196 @@ mod tests {
         assert!(err.to_string().contains("unknown pill style"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Like `raw_request`, with the body.
+    fn raw_full(port: u16, request: &str) -> (String, String) {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        let (head, body) = reply.split_once("\r\n\r\n").unwrap_or((&reply, ""));
+        (head.to_string(), body.to_string())
+    }
+
+    /// A dashboard whose `[library]` section is `library_toml`.
+    fn library_dashboard(tag: &str, library_toml: &str) -> u16 {
+        let config_path = scratch_config(tag);
+        let mut text = std::fs::read_to_string(&config_path).unwrap();
+        text.push_str("\n[library]\n");
+        text.push_str(library_toml);
+        std::fs::write(&config_path, text).unwrap();
+        spawn_dashboard(config_path)
+    }
+
+    fn lib_get(port: u16, path: &str) -> (String, String) {
+        raw_full(
+            port,
+            &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+    }
+
+    fn lib_post(port: u16, path: &str, origin: Option<&str>, body: &str) -> (String, String) {
+        let origin = origin
+            .map(|o| format!("Origin: {o}\r\n"))
+            .unwrap_or_default();
+        raw_full(
+            port,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{origin}Content-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    }
+
+    #[test]
+    fn test_library_tab_says_disabled_until_turned_on_and_serves_its_page() {
+        let port = library_dashboard("lib-off", "enabled = false\n");
+        let (head, body) = lib_get(port, "/api/library/status");
+        assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["state"],
+            "disabled"
+        );
+        // the page and script are static and always served: the page explains how to turn it on
+        let (head, body) = lib_get(port, "/library");
+        assert!(
+            head.starts_with("HTTP/1.1 200") && head.contains("text/html"),
+            "{head}"
+        );
+        assert!(body.contains("<title>Bolo Library</title>"));
+        let (head, body) = lib_get(port, "/library.js");
+        assert!(
+            head.starts_with("HTTP/1.1 200") && head.contains("text/javascript"),
+            "{head}"
+        );
+        assert!(body.contains("/api/library/"));
+        // starting it while disabled does nothing
+        let own = format!("http://127.0.0.1:{port}");
+        let (head, _) = lib_post(port, "/api/library/start", Some(&own), "{}");
+        assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+    }
+
+    #[test]
+    fn test_library_not_running_answers_starting_and_never_blocks_the_dashboard() {
+        let root = std::env::temp_dir().join(format!("bl-web-none-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let port = library_dashboard(
+            "lib-down",
+            &format!("enabled = true\ndir = \"{}\"\n", root.join("lib").display()),
+        );
+        let started = std::time::Instant::now();
+        let (head, body) = lib_get(port, "/api/library/status");
+        assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["state"],
+            "starting"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // the rest of the dashboard is unaffected
+        let (head, _) = lib_get(port, "/api/state");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn test_library_requests_are_forwarded_and_guarded_like_the_rest_of_the_dashboard() {
+        let (lib_cfg, root) = crate::library::testkit::serve_synthetic("web", 90);
+        let port = library_dashboard(
+            "lib-on",
+            &format!(
+                "enabled = true\ndir = \"{}\"\nhistory = \"{}\"\nregistry = \"{}\"\nrouters = [\"firstmate\"]\n",
+                lib_cfg.dir, lib_cfg.history, lib_cfg.registry
+            ),
+        );
+        let own = format!("http://127.0.0.1:{port}");
+        // a GET reaches the library process and comes back with its own status and body
+        let (head, body) = lib_get(port, "/api/library/status");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}\n{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["prompts"], 90);
+        assert_eq!(v["state"], "ready");
+        assert!(
+            !head.to_lowercase().contains("access-control-allow"),
+            "no CORS: {head}"
+        );
+        assert!(head.contains("same-origin"), "{head}");
+        let (head, body) = lib_get(port, "/api/library/overview");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(serde_json::from_str::<Value>(&body).unwrap()["projects"].is_array());
+        // a library error status is passed through, not turned into a 200 or a 500
+        let (head, _) = lib_get(port, "/api/library/prompt/not-hex");
+        assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+        let (head, _) = lib_get(port, "/api/library/nothing-here");
+        assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+
+        // an owner action from the dashboard's own origin works...
+        let (head, body) = lib_post(
+            port,
+            "/api/library/action",
+            Some(&own),
+            r#"{"type":"create_project","name":"Dash Test","description":""}"#,
+        );
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}\n{body}");
+        // ...and from anywhere else it is refused before it reaches the library
+        for (origin, host) in [
+            (Some("http://evil.example"), format!("127.0.0.1:{port}")),
+            (None, format!("127.0.0.1:{port}")),
+            (Some(own.as_str()), format!("evil.example:{port}")),
+        ] {
+            let origin_line = origin
+                .map(|o| format!("Origin: {o}\r\n"))
+                .unwrap_or_default();
+            let body = r#"{"type":"create_project","name":"Evil","description":""}"#;
+            let (head, _) = raw_full(
+                port,
+                &format!(
+                    "POST /api/library/action HTTP/1.1\r\nHost: {host}\r\n{origin_line}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            assert!(
+                head.starts_with("HTTP/1.1 403"),
+                "{origin:?} {host}: {head}"
+            );
+        }
+        let (head, _) = raw_full(port, &format!("GET /api/library/status HTTP/1.1\r\nHost: evil.example:{port}\r\nConnection: close\r\n\r\n"));
+        assert!(head.starts_with("HTTP/1.1 403"), "DNS rebinding: {head}");
+        let (head, _) = raw_full(port, &format!("GET /api/library/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://evil.example\r\nConnection: close\r\n\r\n"));
+        assert!(
+            head.starts_with("HTTP/1.1 403"),
+            "foreign page reading: {head}"
+        );
+        // the evil project was never created
+        let (_, body) = lib_get(port, "/api/library/overview");
+        assert!(!body.contains("Evil") && body.contains("Dash Test"));
+
+        // only GET and POST, and only the library's own paths
+        let (head, _) = raw_full(port, &format!("DELETE /api/library/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {own}\r\nConnection: close\r\n\r\n"));
+        assert!(head.starts_with("HTTP/1.1 405"), "{head}");
+        for bad in [
+            "/api/library/../state",
+            "/api/library/a//b",
+            "/api/library/",
+            "/api/library/status%00",
+            "/api/library/a b",
+        ] {
+            let (head, _) = lib_get(port, bad);
+            assert!(
+                head.starts_with("HTTP/1.1 400") || head.starts_with("HTTP/1.1 404"),
+                "{bad}: {head}"
+            );
+        }
+        // a body over the limit is refused
+        let big = "x".repeat(1_100_000);
+        let (head, _) = lib_post(port, "/api/library/action", Some(&own), &big);
+        assert!(
+            head.starts_with("HTTP/1.1 413"),
+            "{}",
+            &head[..head.len().min(40)]
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

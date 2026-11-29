@@ -31,6 +31,8 @@ pub struct Config {
     pub formatting: FormattingConfig,
     #[serde(default)]
     pub pill: PillConfig,
+    #[serde(default)]
+    pub library: LibraryConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -271,6 +273,58 @@ impl ScreenshotResolution {
         match self {
             Self::Standard => crate::vision::shot::Budget::STANDARD,
             Self::High => crate::vision::shot::Budget::HIGH,
+        }
+    }
+}
+
+/// The prompt library (`bolo library`): off by default, local only. Paths are the
+/// owner's own and live only in their config, never in the code.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LibraryConfig {
+    /// Shows the Library tab and lets the dashboard start the library process.
+    pub enabled: bool,
+    /// Firstmate's `projects.md` (read only). Empty: only projects you create yourself.
+    pub registry: String,
+    /// Directory holding one folder per project, read only for README vocabulary. Empty: none.
+    pub projects_root: String,
+    /// Registry names that are routers (addressing them is no evidence), compared
+    /// ignoring case.
+    pub routers: Vec<String>,
+    /// Bolo history file to read. Empty: the daemon's own `history.jsonl`.
+    pub history: String,
+    /// Where the library keeps its store and socket. Empty: `<data dir>/library`.
+    pub dir: String,
+    /// `hash` (built in, no model) or `ollama` (nomic-embed-text on this machine;
+    /// falls back to `hash` until every sentence is embedded).
+    pub embedder: String,
+    /// Only this machine is accepted (127.0.0.1, ::1 or localhost); anything else is refused.
+    pub ollama_url: String,
+    /// The library process exits after this many idle minutes.
+    pub idle_minutes: u64,
+    /// A chapter closes at a session break once it holds this many prompts...
+    pub chapter_min: usize,
+    /// ...or at once at this many.
+    pub chapter_cap: usize,
+    /// A gap longer than this many minutes is a session break.
+    pub session_gap_minutes: u64,
+}
+
+impl Default for LibraryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            registry: String::new(),
+            projects_root: String::new(),
+            routers: vec!["firstmate".to_string()],
+            history: String::new(),
+            dir: String::new(),
+            embedder: "hash".to_string(),
+            ollama_url: "http://127.0.0.1:11434".to_string(),
+            idle_minutes: 10,
+            chapter_min: 7,
+            chapter_cap: 10,
+            session_gap_minutes: 60,
         }
     }
 }

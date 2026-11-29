@@ -16,7 +16,7 @@ pub fn data_dir() -> PathBuf {
 
 // ---- dictation history (jsonl, one {id, ts, kind, text, audio_id, duration_s} per line) ----
 
-fn history_path() -> PathBuf {
+pub fn history_path() -> PathBuf {
     data_dir().join("history.jsonl")
 }
 
@@ -171,6 +171,107 @@ pub fn read_history(max: usize) -> Vec<serde_json::Value> {
         .collect();
     let skip = all.len().saturating_sub(max);
     all.into_iter().skip(skip).collect()
+}
+
+/// What produced a history row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryKind {
+    Dictation,
+    Enhanced,
+    Uploaded,
+    /// A kind this build does not know; kept so readers never drop a row for it.
+    Other(String),
+}
+
+impl HistoryKind {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "dictation" => Self::Dictation,
+            "enhanced" => Self::Enhanced,
+            "uploaded" => Self::Uploaded,
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Dictation => "dictation",
+            Self::Enhanced => "enhanced",
+            Self::Uploaded => "uploaded",
+            Self::Other(s) => s,
+        }
+    }
+}
+
+/// One finished dictation as `history.jsonl` records it, typed. This is the one
+/// reader of the history format for code that needs more than the dashboard's
+/// loose JSON (the prompt library). It never invents ids: `bolo_id` is `None` for
+/// the old rows that have none, because an invented `hist_<ts>_<line>` shifts
+/// after any deletion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryRow {
+    /// 0-based line in the file (blank lines count).
+    pub line: usize,
+    pub bolo_id: Option<String>,
+    pub ts: u64,
+    pub kind: HistoryKind,
+    pub text: String,
+    pub duration_s: Option<f64>,
+    pub image_count: usize,
+}
+
+/// Parses `history.jsonl` text. Returns the usable rows and how many non-blank
+/// lines were skipped (bad JSON such as a half-written last line, no `ts`, or no
+/// text). Blank lines are neither rows nor skips.
+pub fn parse_history_rows(content: &str) -> (Vec<HistoryRow>, usize) {
+    let mut rows = Vec::new();
+    let mut skipped = 0;
+    for (line, raw) in content.lines().enumerate() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        match parse_history_row(line, raw) {
+            Some(row) => rows.push(row),
+            None => skipped += 1,
+        }
+    }
+    (rows, skipped)
+}
+
+fn parse_history_row(line: usize, raw: &str) -> Option<HistoryRow> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let ts = val.get("ts")?.as_u64()?;
+    let text = val.get("text")?.as_str()?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(HistoryRow {
+        line,
+        bolo_id: val
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        ts,
+        kind: HistoryKind::parse(
+            val.get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("dictation"),
+        ),
+        text: text.to_string(),
+        duration_s: val.get("duration_s").and_then(|v| v.as_f64()),
+        image_count: val
+            .get("images")
+            .and_then(|v| v.as_array())
+            .map_or(0, |a| a.len()),
+    })
+}
+
+/// Reads and parses a history file. A missing file is an `Err` (`NotFound`), so
+/// callers can tell "no history" from "history was removed".
+pub fn read_history_rows(path: &Path) -> std::io::Result<(Vec<HistoryRow>, usize)> {
+    let bytes = std::fs::read(path)?;
+    Ok(parse_history_rows(&String::from_utf8_lossy(&bytes)))
 }
 
 pub fn delete_history_item(id: &str) -> bool {
@@ -355,5 +456,68 @@ mod vocabulary_tests {
         assert_eq!(sanitize_vocabulary_term("---"), "");
         assert_eq!(sanitize_vocabulary_term("  PostgreSQL-  "), "PostgreSQL");
         assert_eq!(sanitize_vocabulary_term("Rust"), "Rust");
+    }
+}
+
+#[cfg(test)]
+mod history_row_tests {
+    use super::*;
+
+    #[test]
+    fn typed_rows_read_every_field_and_never_invent_ids() {
+        let content = concat!(
+            r#"{"id":"rec_1","ts":100,"kind":"dictation","text":"hello there","audio_id":"rec_1","duration_s":2.5,"images":["/a.png","/b.png"]}"#,
+            "\n",
+            r#"{"ts":200,"kind":"enhanced","text":"no id on this one","images":null}"#,
+            "\n",
+            r#"{"id":null,"ts":300,"text":"null id, no kind"}"#,
+            "\n",
+        );
+        let (rows, skipped) = parse_history_rows(content);
+        assert_eq!(skipped, 0);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].bolo_id.as_deref(), Some("rec_1"));
+        assert_eq!(rows[0].ts, 100);
+        assert_eq!(rows[0].kind, HistoryKind::Dictation);
+        assert_eq!(rows[0].duration_s, Some(2.5));
+        assert_eq!(rows[0].image_count, 2);
+        assert_eq!(rows[1].bolo_id, None);
+        assert_eq!(rows[1].kind, HistoryKind::Enhanced);
+        assert_eq!(rows[1].image_count, 0);
+        assert_eq!(rows[2].bolo_id, None);
+        assert_eq!(rows[2].kind, HistoryKind::Dictation);
+        assert_eq!(rows[2].line, 2);
+    }
+
+    #[test]
+    fn unusable_lines_are_counted_and_blank_lines_are_not() {
+        let content = concat!(
+            "\n",
+            r#"{"ts":1,"text":"fine"}"#,
+            "\n",
+            "{not json at all\n",
+            r#"{"text":"no ts"}"#,
+            "\n",
+            r#"{"ts":5}"#,
+            "\n",
+            r#"{"ts":6,"text":"   "}"#,
+            "\n",
+            r#"{"ts":7,"text":"half written"#, // truncated last line, no newline
+        );
+        let (rows, skipped) = parse_history_rows(content);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "fine");
+        assert_eq!(rows[0].line, 1);
+        assert_eq!(skipped, 5);
+    }
+
+    #[test]
+    fn unknown_kinds_survive_and_a_missing_file_is_an_error() {
+        let (rows, _) = parse_history_rows(r#"{"ts":1,"kind":"imported","text":"x"}"#);
+        assert_eq!(rows[0].kind, HistoryKind::Other("imported".into()));
+        assert_eq!(rows[0].kind.as_str(), "imported");
+        let missing = std::env::temp_dir().join("bolo-no-such-history-file.jsonl");
+        let err = read_history_rows(&missing).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 }

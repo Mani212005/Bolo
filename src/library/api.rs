@@ -1,0 +1,690 @@
+//! The library's JSON API. One function maps a request to a response; the socket
+//! server and the tests both call it. Every route is the thin edge of a `Library`
+//! or `Engine` method, so a screen is one call.
+
+use super::embed::{free_bytes, model_work_allowed, MIN_FREE_BYTES};
+use super::engine::{local_day, DAY};
+use super::owner::{ActionRequest, Origin};
+use super::search::parse_query;
+use super::types::PromptId;
+use super::{now_secs, Library};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+pub struct ApiResponse {
+    pub status: u16,
+    pub body: Value,
+}
+
+fn ok(body: Value) -> ApiResponse {
+    ApiResponse { status: 200, body }
+}
+
+fn err(status: u16, msg: impl std::fmt::Display) -> ApiResponse {
+    ApiResponse {
+        status,
+        body: json!({ "error": msg.to_string() }),
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let b = input.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                match (
+                    (b[i + 1] as char).to_digit(16),
+                    (b[i + 2] as char).to_digit(16),
+                ) {
+                    (Some(h), Some(l)) => {
+                        out.push((h * 16 + l) as u8);
+                        i += 2;
+                    }
+                    _ => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then(|| percent_decode(v))
+    })
+}
+
+fn query_num(query: &str, key: &str, default: usize) -> usize {
+    query_param(query, key)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+pub fn handle(lib: &Arc<Library>, method: &str, url: &str, body: &[u8]) -> ApiResponse {
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let path = path.trim_end_matches('/');
+    match route(lib, method, path, query, body) {
+        Ok(r) => r,
+        Err(e) => err(500, format!("{e:#}")),
+    }
+}
+
+fn route(
+    lib: &Arc<Library>,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+) -> anyhow::Result<ApiResponse> {
+    let now = now_secs();
+    let json_body = || -> Result<Value, ApiResponse> {
+        if body.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(body).map_err(|e| err(400, format!("bad JSON body: {e}")))
+    };
+    Ok(match (method, path) {
+        ("GET", "/status") => ok(status(lib)?),
+        ("POST", "/sync") => {
+            let v = match json_body() {
+                Ok(v) => v,
+                Err(r) => return Ok(r),
+            };
+            if v["dry_run"].as_bool() == Some(true) {
+                let report = super::dry_run(&lib.cfg)?;
+                ok(json!({ "dry_run": true, "report": report }))
+            } else {
+                let started = lib.start_sync();
+                ok(json!({ "started": started, "running": true }))
+            }
+        }
+        ("GET", "/overview") => {
+            let e = lib.engine();
+            ok(serde_json::to_value(e.overview(now, 30))?)
+        }
+        ("GET", p) if p.starts_with("/project/") => {
+            let id = percent_decode(&p["/project/".len()..]);
+            let e = lib.engine();
+            let seals = lib.with_store(|s| s.seals())?;
+            match e.project_story(&id, &seals, lib.chapter_rule(), now) {
+                Some(story) => ok(serde_json::to_value(story)?),
+                None => err(404, "no such project"),
+            }
+        }
+        ("GET", p) if p.starts_with("/prompt/") => {
+            let Some(id) = PromptId::parse(&p["/prompt/".len()..]) else {
+                return Ok(err(400, "bad prompt id"));
+            };
+            match lib.engine().prompt_view(&id) {
+                Some(v) => ok(serde_json::to_value(v)?),
+                None => err(404, "no such prompt"),
+            }
+        }
+        ("GET", "/inbox") => {
+            let e = lib.engine();
+            let limit = query_num(query, "limit", 60).clamp(1, 200);
+            match query_param(query, "mode").as_deref().unwrap_or("low") {
+                "candidates" => {
+                    let thr = if e.vectors.starts_with("ollama") {
+                        0.6
+                    } else {
+                        0.45
+                    };
+                    ok(
+                        json!({ "mode": "candidates", "clusters": e.candidate_clusters(thr, limit), "missing": e.missing_projects() }),
+                    )
+                }
+                "gold" => {
+                    let sample = lib.gold_sample()?;
+                    let items = e.gold_items(&sample);
+                    let done = items.iter().filter(|i| i.done).count();
+                    let todo: Vec<_> = items.iter().filter(|i| !i.done).take(limit).collect();
+                    ok(json!({ "mode": "gold", "total": items.len(), "done": done, "items": todo }))
+                }
+                _ => {
+                    let days = query_num(query, "days", 30) as u64;
+                    let items = e.low_confidence(now, days, limit);
+                    let total = e.low_confidence(now, days, usize::MAX).len();
+                    ok(json!({ "mode": "low", "days": days, "total": total, "items": items }))
+                }
+            }
+        }
+        ("POST", "/action") => {
+            let v = match json_body() {
+                Ok(v) => v,
+                Err(r) => return Ok(r),
+            };
+            let origin = Origin::parse(v["origin"].as_str().unwrap_or("inbox"));
+            let req: ActionRequest = match serde_json::from_value(v) {
+                Ok(r) => r,
+                Err(e) => return Ok(err(400, format!("bad action: {e}"))),
+            };
+            match lib.apply(req, origin) {
+                Ok(effect) => ok(serde_json::to_value(effect)?),
+                Err(e) => err(400, format!("{e:#}")),
+            }
+        }
+        ("GET", "/search") => {
+            let raw = query_param(query, "q").unwrap_or_default();
+            let q = parse_query(&raw);
+            let hits = lib.search(&q, 40)?;
+            ok(json!({ "q": raw, "hits": hits }))
+        }
+        ("POST", "/focus") => {
+            let v = match json_body() {
+                Ok(v) => v,
+                Err(r) => return Ok(r),
+            };
+            lib.focus(v["on"].as_bool().unwrap_or(false))?;
+            ok(json!({ "ok": true }))
+        }
+        ("GET", "/eval") => {
+            let (report, _) = lib.eval(false)?;
+            ok(serde_json::to_value(report)?)
+        }
+        ("POST", "/eval") => {
+            let v = match json_body() {
+                Ok(v) => v,
+                Err(r) => return Ok(r),
+            };
+            let (report, tuned) = lib.eval(v["tune"].as_bool() == Some(true))?;
+            ok(json!({ "report": report, "tuned": tuned }))
+        }
+        (
+            _,
+            "/status" | "/sync" | "/overview" | "/inbox" | "/action" | "/search" | "/focus"
+            | "/eval",
+        ) => err(405, "method not allowed"),
+        _ => err(404, "not found"),
+    })
+}
+
+fn status(lib: &Arc<Library>) -> anyhow::Result<Value> {
+    let e = lib.engine();
+    let free = free_bytes(&lib.paths.dir);
+    let (last_sync, scan, counts, tuned) = lib.with_store(|s| {
+        Ok((
+            s.meta("last_sync")?.and_then(|v| v.parse::<u64>().ok()),
+            s.last_scan(super::SOURCE)?,
+            s.count_by_state()?,
+            s.meta("weights")?.is_some(),
+        ))
+    })?;
+    let st = lib.sync_state.lock().unwrap();
+    Ok(json!({
+        "state": "ready",
+        "enabled": lib.cfg.enabled,
+        "prompts": e.corpus.prompts.len(),
+        "erased": counts[1] + counts[2],
+        "ignored": counts[3],
+        "projects": e.registry().projects.iter().filter(|p| p.role == super::registry::Role::Work).count(),
+        "registry_configured": lib.paths.registry.is_some(),
+        "owner_pins": e.owner.pin_count(),
+        "vectors": e.vectors,
+        "embedder": lib.cfg.embedder,
+        "weights_tuned": tuned,
+        "last_sync": last_sync,
+        "last_scan": scan.map(|(at, outcome, rows)| json!({ "at": at, "outcome": outcome, "rows": rows })),
+        "sync": { "running": st.running, "started": st.started, "error": st.error, "last": st.last },
+        "disk_free_gib": free.map(|f| (f as f64 / 1073741824.0 * 10.0).round() / 10.0),
+        "disk_needed_gib": MIN_FREE_BYTES as f64 / 1073741824.0,
+        "model_work": match model_work_allowed(free) { Ok(()) => "allowed".to_string(), Err(why) => why },
+        "today": local_day(now_secs()),
+        "day_secs": DAY,
+    }))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::super::SyncOptions;
+    use super::*;
+    use crate::config::LibraryConfig;
+    use crate::library::fixture::generate;
+
+    pub(crate) fn scratch(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!(
+            "bl-{tag}-{}-{}",
+            std::process::id(),
+            nanos % 1_000_000
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A library over a synthetic history in a scratch directory (never the real one).
+    /// Timestamps are shifted so the newest prompt is "just now".
+    pub(crate) fn synthetic_library(tag: &str, n: usize) -> (Arc<Library>, std::path::PathBuf) {
+        let root = scratch(tag);
+        let s = generate(42, n);
+        let shift = now_secs().saturating_sub(s.rows.last().unwrap().ts + 600);
+        let mut body = String::new();
+        for r in &s.rows {
+            body.push_str(&serde_json::json!({"id": format!("rec_{}", r.ts), "ts": r.ts + shift, "kind": "dictation", "text": r.text, "duration_s": 12.0}).to_string());
+            body.push('\n');
+        }
+        std::fs::write(root.join("history.jsonl"), body).unwrap();
+        std::fs::write(root.join("projects.md"), &s.projects_md).unwrap();
+        let cfg = LibraryConfig {
+            enabled: true,
+            registry: root.join("projects.md").to_string_lossy().to_string(),
+            history: root.join("history.jsonl").to_string_lossy().to_string(),
+            dir: root.join("lib").to_string_lossy().to_string(),
+            routers: s.routers.clone(),
+            ..LibraryConfig::default()
+        };
+        let lib = Arc::new(Library::open(&cfg).unwrap());
+        (lib, root)
+    }
+
+    fn get(lib: &Arc<Library>, url: &str) -> Value {
+        let r = handle(lib, "GET", url, b"");
+        assert_eq!(r.status, 200, "{url}: {}", r.body);
+        r.body
+    }
+
+    fn post(lib: &Arc<Library>, url: &str, body: Value) -> ApiResponse {
+        handle(lib, "POST", url, body.to_string().as_bytes())
+    }
+
+    #[test]
+    fn percent_decoding_handles_plus_escapes_and_stray_percent() {
+        assert_eq!(percent_decode("a+b%20c%2Fd"), "a b c/d");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%zz%4"), "%zz%4");
+        assert_eq!(
+            query_param("a=1&q=hello%20world", "q").as_deref(),
+            Some("hello world")
+        );
+        assert_eq!(query_num("limit=7", "limit", 3), 7);
+        assert_eq!(query_num("limit=x", "limit", 3), 3);
+    }
+
+    #[test]
+    fn a_dry_run_reports_and_writes_nothing_then_a_sync_fills_the_library() {
+        let (lib, root) = synthetic_library("sync", 120);
+        let before = lib.with_store(|s| Ok(s.live_prompts()?.len())).unwrap();
+        assert_eq!(before, 0);
+        let r = post(&lib, "/sync", json!({"dry_run": true}));
+        assert_eq!(r.status, 200);
+        let rep = &r.body["report"];
+        assert_eq!(rep["prompts"], 120);
+        assert_eq!(rep["ingest"]["new"], 120);
+        assert!(rep["summary"]["recent_review"].is_number());
+        assert_eq!(
+            lib.with_store(|s| Ok(s.live_prompts()?.len())).unwrap(),
+            0,
+            "dry run stored nothing"
+        );
+        let report = lib.sync(SyncOptions::default()).unwrap();
+        assert_eq!(report.ingest.new, 120);
+        assert_eq!(report.prompts, 120);
+        let st = get(&lib, "/status");
+        assert_eq!(st["prompts"], 120);
+        assert_eq!(st["state"], "ready");
+        assert!(st["last_sync"].is_number());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn overview_prompt_project_inbox_and_search_screens_answer() {
+        let (lib, root) = synthetic_library("screens", 160);
+        lib.sync(SyncOptions::default()).unwrap();
+        let ov = get(&lib, "/overview");
+        assert_eq!(ov["prompts"], 160);
+        let projects = ov["projects"].as_array().unwrap();
+        assert!(projects.len() >= 12);
+        let busy = projects
+            .iter()
+            .max_by_key(|p| p["prompts"].as_u64().unwrap())
+            .unwrap();
+        assert!(busy["prompts"].as_u64().unwrap() >= 5);
+        assert_eq!(busy["spark"].as_array().unwrap().len(), 12);
+        // a project page has chapters whose prompts add up
+        let id = busy["id"].as_str().unwrap();
+        let story = get(&lib, &format!("/project/{id}"));
+        let in_chapters: u64 = story["chapters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["prompts"].as_u64().unwrap())
+            .sum();
+        assert_eq!(in_chapters, story["prompts"].as_u64().unwrap());
+        // a prompt view slices back to its text
+        let first = &story["chapters"][0]["entries"][0]["prompt"];
+        let pv = get(&lib, &format!("/prompt/{}", first.as_str().unwrap()));
+        let text = pv["text"].as_str().unwrap();
+        for seg in pv["segments"].as_array().unwrap() {
+            let (s, e) = (
+                seg["start"].as_u64().unwrap() as usize,
+                seg["end"].as_u64().unwrap() as usize,
+            );
+            assert_eq!(&text[s..e], seg["text"].as_str().unwrap());
+        }
+        // the inbox lists only unpinned, unsure segments, most urgent first
+        let inbox = get(&lib, "/inbox?mode=low&days=36500&limit=500");
+        let items = inbox["items"].as_array().unwrap();
+        assert!(!items.is_empty());
+        let conf = |i: &Value| i["confidence"].as_f64().unwrap();
+        assert!(items
+            .iter()
+            .all(|i| conf(i) < 0.8 || i["label"] == "unfiled"));
+        let first_band1 = items
+            .iter()
+            .position(|i| conf(i) >= 0.5 && i["label"] != "unfiled");
+        if let Some(k) = first_band1 {
+            assert!(
+                items[..k]
+                    .iter()
+                    .all(|i| conf(i) < 0.5 || i["label"] == "unfiled"),
+                "band 0 comes before band 1"
+            );
+        }
+        // search finds a word that is in the corpus
+        let hits = get(&lib, "/search?q=checkout");
+        assert!(!hits["hits"].as_array().unwrap().is_empty());
+        let gold = get(&lib, "/inbox?mode=gold");
+        assert_eq!(gold["mode"], "gold");
+        assert!(gold["total"].as_u64().unwrap() >= 20);
+        let cands = get(&lib, "/inbox?mode=candidates");
+        assert!(cands["clusters"].is_array());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_correction_pins_the_segment_retains_it_and_undo_restores_the_old_label() {
+        let (lib, root) = synthetic_library("correct", 160);
+        lib.sync(SyncOptions::default()).unwrap();
+        let inbox = get(&lib, "/inbox?mode=low&days=36500&limit=1");
+        let item = inbox["items"][0].clone();
+        let pid = item["prompt"].as_str().unwrap().to_string();
+        let (start, end) = (
+            item["start"].as_u64().unwrap(),
+            item["end"].as_u64().unwrap(),
+        );
+        let before_label = item["label"].as_str().unwrap().to_string();
+        let target = if before_label == "project:tidepool" {
+            "project:orchard"
+        } else {
+            "project:tidepool"
+        };
+        let r = post(
+            &lib,
+            "/action",
+            json!({"type": "assign", "prompt": pid, "start": start, "end": end, "label": target, "origin": "inbox"}),
+        );
+        assert_eq!(r.status, 200, "{}", r.body);
+        let id = r.body["ids"][0].as_i64().unwrap();
+        let pv = get(&lib, &format!("/prompt/{pid}"));
+        let seg = pv["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["start"] == start)
+            .unwrap();
+        assert_eq!(seg["label"], target);
+        assert_eq!(seg["confidence"], 1.0);
+        assert_eq!(seg["owner_action"], id);
+        assert_eq!(seg["why"][0], "you labelled this");
+        // it left the inbox
+        let again = get(&lib, "/inbox?mode=low&days=36500&limit=500");
+        assert!(again["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| !(i["prompt"] == pid.as_str() && i["start"] == start)));
+        // undo is a new log entry, and the old label comes back
+        let r = post(&lib, "/action", json!({"type": "undo"}));
+        assert_eq!(r.status, 200, "{}", r.body);
+        let pv = get(&lib, &format!("/prompt/{pid}"));
+        let seg = pv["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["start"] == start)
+            .unwrap();
+        assert_eq!(seg["label"], before_label);
+        assert_eq!(
+            lib.with_store(|s| Ok(s.actions()?.len())).unwrap(),
+            2,
+            "the log kept both entries"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bad_actions_are_refused_with_a_reason_and_change_nothing() {
+        let (lib, root) = synthetic_library("refuse", 60);
+        lib.sync(SyncOptions::default()).unwrap();
+        let pid = lib.engine().corpus.prompts[0].row.id.hex();
+        let len = lib.engine().corpus.prompts[0].row.text.len();
+        for (body, needle) in [
+            (
+                json!({"type": "assign", "prompt": pid, "start": 0, "end": len + 5, "label": "general"}),
+                "valid range",
+            ),
+            (
+                json!({"type": "assign", "prompt": pid, "start": 5, "end": 5, "label": "general"}),
+                "valid range",
+            ),
+            (
+                json!({"type": "assign", "prompt": pid, "start": 0, "end": 5, "label": "project:nope"}),
+                "unknown project",
+            ),
+            (
+                json!({"type": "assign", "prompt": pid, "start": 0, "end": 5, "label": "unfiled"}),
+                "Unfiled",
+            ),
+            (
+                json!({"type": "assign", "prompt": "00".repeat(16), "start": 0, "end": 5, "label": "general"}),
+                "no such prompt",
+            ),
+            (
+                json!({"type": "create_project", "name": "  ", "description": ""}),
+                "name",
+            ),
+            (
+                json!({"type": "create_project", "name": "Tidepool", "description": ""}),
+                "already exists",
+            ),
+            (
+                json!({"type": "merge_project", "from": "a", "into": "a"}),
+                "merge",
+            ),
+            (json!({"type": "retract", "action": 999}), "does not exist"),
+            (json!({"type": "undo"}), "nothing to undo"),
+        ] {
+            let r = post(&lib, "/action", body.clone());
+            assert_eq!(r.status, 400, "{body}: {}", r.body);
+            assert!(
+                r.body["error"].as_str().unwrap().contains(needle),
+                "{body}: {}",
+                r.body
+            );
+        }
+        assert_eq!(post(&lib, "/action", json!({"type": "bogus"})).status, 400);
+        assert_eq!(handle(&lib, "POST", "/action", b"{not json").status, 400);
+        assert_eq!(lib.with_store(|s| Ok(s.actions()?.len())).unwrap(), 0);
+        assert_eq!(handle(&lib, "GET", "/nope", b"").status, 404);
+        assert_eq!(handle(&lib, "DELETE", "/status", b"").status, 405);
+        assert_eq!(handle(&lib, "GET", "/prompt/not-hex", b"").status, 400);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn marking_text_noise_drops_it_and_forget_erases_the_prompt_for_good() {
+        let (lib, root) = synthetic_library("noise", 80);
+        lib.sync(SyncOptions::default()).unwrap();
+        let e = lib.engine();
+        let p = e
+            .corpus
+            .prompts
+            .iter()
+            .find(|p| p.spans.len() >= 2)
+            .unwrap();
+        let (pid, text) = (p.row.id, p.row.text.clone());
+        let first = p.spans[0];
+        let sentence = first.slice(&text).to_string();
+        let r = post(
+            &lib,
+            "/action",
+            json!({"type": "assign", "prompt": pid.hex(), "start": first.start, "end": first.end, "label": "noise"}),
+        );
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert!(r.body["note"].as_str().unwrap().contains("dropped"));
+        let stored = lib
+            .with_store(|s| Ok(s.prompt_by_id(&pid)?.unwrap()))
+            .unwrap();
+        assert!(
+            !stored.text.contains(&sentence),
+            "the Noise text is gone from the store"
+        );
+        assert_eq!(stored.text.len(), text.len());
+        let hits = get(
+            &lib,
+            &format!(
+                "/search?q={}",
+                sentence
+                    .split_whitespace()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .join("%20")
+            ),
+        );
+        assert!(hits["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["prompt"] != pid.hex().as_str()
+                || !h["text"].as_str().unwrap().contains(&sentence)));
+        // a later sync never brings the dropped text back
+        lib.sync(SyncOptions::default()).unwrap();
+        let stored = lib
+            .with_store(|s| Ok(s.prompt_by_id(&pid)?.unwrap()))
+            .unwrap();
+        assert!(!stored.text.contains(&sentence));
+        // forget erases the whole prompt and cannot be undone
+        let r = post(
+            &lib,
+            "/action",
+            json!({"type": "forget", "prompt": pid.hex()}),
+        );
+        assert_eq!(r.status, 200);
+        assert_eq!(
+            handle(&lib, "GET", &format!("/prompt/{}", pid.hex()), b"").status,
+            404
+        );
+        let forget_id = r.body["ids"][0].as_i64().unwrap();
+        let r = post(
+            &lib,
+            "/action",
+            json!({"type": "retract", "action": forget_id}),
+        );
+        assert_eq!(r.status, 400);
+        assert!(r.body["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be undone"));
+        lib.sync(SyncOptions::default()).unwrap();
+        assert_eq!(
+            handle(&lib, "GET", &format!("/prompt/{}", pid.hex()), b"").status,
+            404,
+            "re-sync does not resurrect it"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn creating_a_project_and_an_alias_changes_how_prompts_are_labelled() {
+        let (lib, root) = synthetic_library("create", 100);
+        lib.sync(SyncOptions::default()).unwrap();
+        let r = post(
+            &lib,
+            "/action",
+            json!({"type": "create_project", "name": "Marketing Site", "description": "landing pages and campaigns"}),
+        );
+        assert_eq!(r.status, 200);
+        let ov = get(&lib, "/overview");
+        assert!(ov["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "marketing-site" && p["owner_created"] == true));
+        let r = post(
+            &lib,
+            "/action",
+            json!({"type": "add_alias", "project": "marketing-site", "text": "mkt site"}),
+        );
+        assert_eq!(r.status, 200);
+        let e = lib.engine();
+        assert!(e
+            .registry()
+            .find("marketing-site")
+            .unwrap()
+            .extra_aliases
+            .contains(&"mkt site".to_string()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dictating_into_the_search_box_is_never_ingested_as_a_prompt() {
+        let (lib, root) = synthetic_library("focus", 40);
+        lib.sync(SyncOptions::default()).unwrap();
+        let before = lib.engine().corpus.prompts.len();
+        // the tab reports the box focused, then a dictation lands in Bolo's history
+        post(&lib, "/focus", json!({"on": true}));
+        let ts = now_secs();
+        let history = root.join("history.jsonl");
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&history)
+            .unwrap();
+        use std::io::Write;
+        writeln!(f, "{}", json!({"id": "rec_q", "ts": ts, "kind": "dictation", "text": "what did I decide about the harbor chart exporter"})).unwrap();
+        post(&lib, "/focus", json!({"on": false}));
+        let report = lib.sync(SyncOptions::default()).unwrap();
+        assert_eq!(report.ingest.ignored, 1, "{report:?}");
+        assert_eq!(lib.engine().corpus.prompts.len(), before);
+        // a dictation outside the window is a normal prompt
+        writeln!(f, "{}", json!({"id": "rec_r", "ts": ts + 3600, "kind": "dictation", "text": "a perfectly normal prompt about the harbor charts"})).unwrap();
+        let report = lib.sync(SyncOptions::default()).unwrap();
+        assert_eq!(report.ingest.new, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_store_is_private_and_a_hosted_model_url_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let (lib, root) = synthetic_library("private", 20);
+        lib.sync(SyncOptions::default()).unwrap();
+        let dir = lib.paths.dir.clone();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let m = std::fs::metadata(entry.unwrap().path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(m, 0o600);
+        }
+        let mut cfg = lib.cfg.clone();
+        cfg.embedder = "ollama".into();
+        cfg.ollama_url = "https://api.example.com".into();
+        assert!(super::super::ollama_for(&cfg).is_err());
+        cfg.ollama_url = "http://127.0.0.1:11434".into();
+        assert!(super::super::ollama_for(&cfg).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
