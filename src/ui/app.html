@@ -701,6 +701,19 @@
     color: #fff;
   }
 
+  /* Library tab: the library page is its own document in a frame, so a fault or a
+     slow query there cannot freeze the dictation history. It gets a wider column. */
+  body.library-open .app-container { max-width: 1120px; }
+  .library-frame {
+    display: block;
+    width: 100%;
+    height: calc(100vh - 150px);
+    min-height: 480px;
+    border: 1px solid var(--card-border);
+    border-radius: var(--radius-lg);
+    background: var(--bg);
+  }
+
   /* View Sections */
   .view-section {
     display: none;
@@ -961,6 +974,7 @@
     <nav class="nav-tabs">
       <button class="nav-tab active" data-tab="history">Transcriptions</button>
       <button class="nav-tab" data-tab="scratchpad">Scratchpad</button>
+      <button class="nav-tab" data-tab="library">Library</button>
       <button class="nav-tab" data-tab="settings">Settings</button>
     </nav>
 
@@ -1015,6 +1029,11 @@
         </div>
       </div>
     </div>
+  </section>
+
+  <!-- VIEW: Library (prompt library; the page loads on first open) -->
+  <section class="view-section" id="view-library">
+    <iframe class="library-frame" id="libraryFrame" title="Prompt library" data-src="/library"></iframe>
   </section>
 
   <!-- VIEW 3: Settings -->
@@ -2119,6 +2138,13 @@
       document.querySelectorAll(".view-section").forEach(s => s.classList.remove("active"));
       tab.classList.add("active");
       $(`view-${tab.dataset.tab}`).classList.add("active");
+      const library = tab.dataset.tab === "library";
+      document.body.classList.toggle("library-open", library);
+      if (library) {
+        const frame = $("libraryFrame");
+        if (!frame.getAttribute("src")) frame.setAttribute("src", frame.dataset.src);
+        else frame.contentWindow?.postMessage({ type: "library-shown" }, location.origin);
+      }
     };
   });
 
