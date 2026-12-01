@@ -86,73 +86,33 @@ pub fn is_terminal_app(bundle_id: Option<&str>, app_name: Option<&str>) -> bool 
 
 /// Detects the frontmost application's bundle identifier and localized name via NSWorkspace / AppleScript.
 pub fn detect_frontmost_app_info() -> (Option<String>, Option<String>) {
-    // 1. Query NSWorkspace via JXA (JavaScript for Automation)
     let jxa = r#"ObjC.import("AppKit"); const app = $.NSWorkspace.sharedWorkspace.frontmostApplication; app ? ((app.bundleIdentifier ? app.bundleIdentifier.js : "") + "\t" + (app.localizedName ? app.localizedName.js : "")) : """#;
-    if let Ok(output) = Command::new("osascript")
-        .arg("-l")
-        .arg("JavaScript")
-        .arg("-e")
-        .arg(jxa)
-        .output()
-    {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !stdout.is_empty() {
-                let parts: Vec<&str> = stdout.split('\t').collect();
-                let bundle_id = parts.first().and_then(|s| {
-                    if s.is_empty() {
-                        None
-                    } else {
-                        Some(s.to_string())
+    let applescript = r#"tell application "System Events"
+        set frontApp to first application process whose frontmost is true
+        set appName to name of frontApp
+        set appId to bundle identifier of frontApp
+        if appId is missing value then set appId to ""
+        return appId & tab & appName
+    end tell"#;
+    for args in [&["-l", "JavaScript", "-e", jxa][..], &["-e", applescript]] {
+        if let Ok(output) = Command::new("osascript").args(args).output() {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stdout = stdout.trim_end_matches(['\r', '\n']);
+                if let Some((id, name)) = stdout.split_once('\t') {
+                    let id = Some(id.trim())
+                        .filter(|id| !id.is_empty())
+                        .map(String::from);
+                    let name = Some(name.trim())
+                        .filter(|name| !name.is_empty())
+                        .map(String::from);
+                    if id.is_some() || name.is_some() {
+                        return (id, name);
                     }
-                });
-                let app_name = parts.get(1).and_then(|s| {
-                    if s.is_empty() {
-                        None
-                    } else {
-                        Some(s.to_string())
-                    }
-                });
-                if bundle_id.is_some() || app_name.is_some() {
-                    return (bundle_id, app_name);
                 }
             }
         }
     }
-
-    // 2. Fallback to System Events via AppleScript
-    let applescript = r#"tell application "System Events"
-        set frontApp to first application process whose frontmost is true
-        return (bundle identifier of frontApp) & tab & (name of frontApp)
-    end tell"#;
-    if let Ok(output) = Command::new("osascript")
-        .arg("-e")
-        .arg(applescript)
-        .output()
-    {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !stdout.is_empty() {
-                let parts: Vec<&str> = stdout.split('\t').collect();
-                let bundle_id = parts.first().and_then(|s| {
-                    if s.is_empty() {
-                        None
-                    } else {
-                        Some(s.to_string())
-                    }
-                });
-                let app_name = parts.get(1).and_then(|s| {
-                    if s.is_empty() {
-                        None
-                    } else {
-                        Some(s.to_string())
-                    }
-                });
-                return (bundle_id, app_name);
-            }
-        }
-    }
-
     (None, None)
 }
 

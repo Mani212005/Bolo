@@ -677,6 +677,7 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                 }
             }
             PipelineMsg::Enhance(text) => {
+                let active_app = crate::vocab::detect_frontmost_app();
                 notify(&cfg, "Enhancing…");
                 let outcome = runtime.block_on(async {
                     let enhanced = crate::enhance::enhance(&cfg.enhance, &text).await?;
@@ -685,8 +686,14 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                 });
                 match outcome {
                     Ok(enhanced) => {
-                        println!("[enhanced] {enhanced}");
-                        crate::userdata::append_history("enhanced", &enhanced, None, None, None);
+                        crate::userdata::append_history(
+                            "enhanced",
+                            &enhanced,
+                            None,
+                            None,
+                            None,
+                            crate::userdata::HistoryContext::from_app(active_app.as_ref()),
+                        );
                         shared.lock().unwrap().last_text = Some(enhanced);
                         notify(&cfg, "Enhanced & copied - Alt+I types it at your cursor, Cmd+V (Mac) or Ctrl+V pastes");
                     }
@@ -868,11 +875,15 @@ fn delivered_images(s: &Shared, cfg: &Config, text: &str) -> Vec<PathBuf> {
 /// request for whatever they could not settle, rendered for the frontmost app.
 async fn format_dictation(
     pieces: &[crate::vocab::TranscriptPiece],
+    breaks_before: &[usize],
     active_app: Option<&crate::vocab::ActiveApp>,
     cfg: &Config,
-) -> String {
-    let plan =
-        crate::format::Plan::new(pieces, crate::format::Options::from_config(&cfg.formatting));
+) -> (String, Vec<usize>) {
+    let plan = crate::format::Plan::with_piece_breaks(
+        pieces,
+        crate::format::Options::from_config(&cfg.formatting),
+        breaks_before,
+    );
     let style = crate::format::code_style(active_app, &cfg.formatting);
     let target = if cfg.formatting.jev.enabled && plan.needs_jev() {
         cfg.formatting.jev.resolve()
@@ -882,7 +893,7 @@ async fn format_dictation(
     let Some(target) = target else {
         eprintln!("[jev] {} calls=0 style={style:?}", plan.summary());
         crate::format::record(None);
-        return plan.render(None, style);
+        return plan.render_with_piece_breaks(None, style);
     };
     let app_name = active_app.and_then(|a| a.name.as_deref().or(a.bundle_id.as_deref()));
     let request = plan
@@ -901,25 +912,31 @@ async fn format_dictation(
         Ok(raw) => {
             let answers = plan.parse_answers(&raw);
             eprintln!(
-                "[jev] {} calls=1 latency={latency_ms}ms style={style:?} answers={raw}",
+                "[jev] {} calls=1 latency={latency_ms}ms style={style:?}",
                 plan.summary()
             );
             Some(answers)
         }
-        Err(e) => {
+        Err(_) => {
             eprintln!(
-                "[jev] {} calls=1 latency={latency_ms}ms style={style:?} fallback: {e:#}",
+                "[jev] {} calls=1 latency={latency_ms}ms style={style:?} fallback",
                 plan.summary()
             );
             None
         }
     };
     crate::format::record(Some((latency_ms, answers.is_some())));
-    plan.render(answers.as_ref(), style)
+    plan.render_with_piece_breaks(answers.as_ref(), style)
 }
 
-/// How the text went in, final text, last audio id and total audio seconds.
-type Transcribed = (Injected, String, Option<String>, f64);
+struct Transcribed {
+    injected: Injected,
+    text: String,
+    audio_id: Option<String>,
+    duration_s: f64,
+    active_app: Option<crate::vocab::ActiveApp>,
+    piece_breaks: Vec<usize>,
+}
 
 /// How a dictation ended.
 enum Ending {
@@ -938,7 +955,7 @@ fn finalize_outcome(result: &anyhow::Result<Ending>, capped: bool) -> Event {
     match result {
         Ok(Ending::Silence) => outcome_event("no-speech", "", None),
         Ok(Ending::NotCaught) => outcome_event("not-caught", "", None),
-        Ok(Ending::Delivered((injected, text, _, _))) => {
+        Ok(Ending::Delivered(Transcribed { injected, text, .. })) => {
             let chars = Some(text.chars().count());
             if let Some(reason) = injected.interrupted {
                 outcome_event("paste-interrupted", reason, chars)
@@ -969,6 +986,7 @@ fn finalize(
     // its own runtime), so the async block only returns what to say.
     let outcome: anyhow::Result<Ending> = runtime.block_on(async {
         let mut resolved_pieces: Vec<crate::vocab::TranscriptPiece> = Vec::new();
+        let mut breaks_before = Vec::new();
         let mut last_audio_id: Option<String> = None;
         let mut total_duration_s = 0.0;
         let mut not_caught = false;
@@ -980,8 +998,11 @@ fn finalize(
                     duration_s,
                 } => match handle.await.context("transcription task panicked")?? {
                     Some(transcript) => {
-                        let text = transcript.text.trim().to_string();
-                        resolved_pieces.extend(split_voice_clipboard_triggers(&text));
+                        let spoken = split_voice_clipboard_triggers(transcript.text.trim());
+                        if last_audio_id.is_some() && !spoken.is_empty() {
+                            breaks_before.push(resolved_pieces.len());
+                        }
+                        resolved_pieces.extend(spoken);
                         last_audio_id = Some(audio_id);
                         total_duration_s += duration_s;
                     }
@@ -1028,14 +1049,14 @@ fn finalize(
                 other => other,
             })
             .collect();
-        let text = format_dictation(&pieces, active_app.as_ref(), cfg).await;
+        let (text, piece_breaks) =
+            format_dictation(&pieces, &breaks_before, active_app.as_ref(), cfg).await;
 
         eprintln!(
-            "[assemble] pieces={} chars={}",
-            n_pieces,
-            text.chars().count()
+            "[result] chars={} finalize_ms={}",
+            text.chars().count(),
+            t_end.elapsed().as_millis()
         );
-        println!("[result]  {text}");
 
         wait_for_capture(shared, CAPTURE_WAIT);
         let images = delivered_images(&shared.lock().unwrap(), cfg, &text);
@@ -1059,12 +1080,14 @@ fn finalize(
             t_inject.elapsed().as_millis(),
             t_end.elapsed().as_millis()
         );
-        Ok(Ending::Delivered((
+        Ok(Ending::Delivered(Transcribed {
             injected,
             text,
-            last_audio_id,
-            total_duration_s,
-        )))
+            audio_id: last_audio_id,
+            duration_s: total_duration_s,
+            active_app,
+            piece_breaks,
+        }))
     });
     let closing = finalize_outcome(&outcome, capped);
     match &outcome {
@@ -1073,7 +1096,14 @@ fn finalize(
             notify(cfg, "No speech detected");
         }
         Ok(Ending::NotCaught) => notify(cfg, "Did not catch that, try again"),
-        Ok(Ending::Delivered((injected, text, audio_id, duration_s))) => {
+        Ok(Ending::Delivered(Transcribed {
+            injected,
+            text,
+            audio_id,
+            duration_s,
+            active_app,
+            piece_breaks,
+        })) => {
             let head = match injected.method {
                 "paste" => "Pasted + on clipboard",
                 "portal" => "Typed + copied - Ctrl+V pastes it elsewhere",
@@ -1091,6 +1121,10 @@ fn finalize(
                 } else {
                     Some(&images_for_history)
                 },
+                crate::userdata::HistoryContext {
+                    piece_breaks,
+                    ..crate::userdata::HistoryContext::from_app(active_app.as_ref())
+                },
             );
             shared.lock().unwrap().last_text = Some(text.clone());
         }
@@ -1101,7 +1135,7 @@ fn finalize(
     }
 
     let transcript_text = match &outcome {
-        Ok(Ending::Delivered((_, text, _, _))) => text.as_str(),
+        Ok(Ending::Delivered(result)) => result.text.as_str(),
         _ => "",
     };
 
@@ -2382,6 +2416,96 @@ mod tests {
     }
 
     #[test]
+    fn finished_dictation_logs_only_metrics_and_saves_speech_breaks() {
+        const CHILD: &str = "BOLO_TEST_DICTATION_HISTORY";
+        const FIRST: &str = "Café rouge.";
+        const SECOND: &str = "Next phrase belongs here.";
+
+        if std::env::var_os(CHILD).is_some() {
+            let (shared, _, mut cfg) = daemon_state();
+            cfg.daemon.notifications = false;
+            cfg.inject.restore_clipboard = false;
+            cfg.inject.method = crate::config::InjectMethod::Clipboard;
+            cfg.formatting.jev.enabled = false;
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut pieces = [FIRST, SECOND]
+                .into_iter()
+                .enumerate()
+                .map(|(n, words)| Piece::Spoken {
+                    handle: runtime
+                        .spawn(async move { Ok(Some(crate::stt::tests::transcript(words))) }),
+                    audio_id: format!("rec_{n}"),
+                    duration_s: 1.0,
+                })
+                .collect();
+            finalize(
+                &runtime,
+                &mut pieces,
+                &mut Injectors::new(&cfg),
+                &cfg,
+                &shared,
+                false,
+            );
+            return;
+        }
+
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let home =
+            std::env::temp_dir().join(format!("bolo-dictation-history-{}", std::process::id()));
+        std::fs::create_dir(&home).unwrap();
+        let paste = "#!/bin/sh\n/bin/cat > \"$HOME/paste.txt\"\n";
+        for (name, script) in [
+            ("pbcopy", paste),
+            ("wl-copy", paste),
+            ("osascript", "#!/bin/sh\nif [ \"$1\" = -l ]; then printf 'org.example.App\\tExample App\\n'; fi\n"),
+            ("hyprctl", "#!/bin/sh\nprintf '%s\\n' '{\"class\":\"org.example.App\",\"title\":\"private window title\"}'\n"),
+        ] {
+            let command = home.join(name);
+            std::fs::write(&command, script).unwrap();
+            std::fs::set_permissions(command, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon::tests::finished_dictation_logs_only_metrics_and_saves_speech_breaks",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", &home)
+            .env(
+                "PATH",
+                std::env::join_paths([home.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                    .unwrap(),
+            )
+            .output()
+            .unwrap();
+        let logs = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{logs}");
+        assert!(!logs.contains(FIRST) && !logs.contains(SECOND));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(FIRST));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(SECOND));
+        let text = format!("{FIRST} {SECOND}");
+        let metrics = format!("[result] chars={} finalize_ms=", text.chars().count());
+        assert!(logs.contains(&metrics), "{logs}");
+        assert_eq!(
+            std::fs::read_to_string(home.join("paste.txt")).unwrap(),
+            text
+        );
+        let history = std::fs::read(home.join(".local/share/bolo/history.jsonl")).unwrap();
+        let row: serde_json::Value = serde_json::from_slice(&history).unwrap();
+        assert_eq!(row["text"], text);
+        #[cfg(target_os = "macos")]
+        assert_eq!(row["app"], "Example App");
+        #[cfg(target_os = "linux")]
+        assert_eq!(row["app"], "org.example.App");
+        assert_eq!(row["bundle_id"], "org.example.App");
+        assert_eq!(row["piece_breaks"], serde_json::json!([FIRST.len() + 1]));
+        assert!(!String::from_utf8_lossy(&history).contains("private window title"));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn failed_sessions_report_why_then_go_idle() {
         let (shared, hub, _cfg) = daemon_state();
         shared.lock().unwrap().set_phase(Phase::Recording);
@@ -2399,15 +2523,17 @@ mod tests {
     #[test]
     fn finalize_outcome_names_what_happened() {
         let done = |method, interrupted| -> anyhow::Result<Ending> {
-            Ok(Ending::Delivered((
-                Injected {
+            Ok(Ending::Delivered(Transcribed {
+                injected: Injected {
                     method,
                     interrupted,
                 },
-                "hello".to_string(),
-                None,
-                1.0,
-            )))
+                text: "hello".to_string(),
+                audio_id: None,
+                duration_s: 1.0,
+                active_app: None,
+                piece_breaks: Vec::new(),
+            }))
         };
         let kind_detail = |e: Event| match e {
             Event::Outcome {
@@ -2463,11 +2589,12 @@ mod tests {
             TranscriptPiece::Inserted("const x: number = 42;\nconsole.log(x);".to_string()),
             TranscriptPiece::Spoken("Speech after".to_string()),
         ];
-        let out = format_dictation(&pieces, None, &cfg).await;
+        let (out, breaks) = format_dictation(&pieces, &[2], None, &cfg).await;
         assert_eq!(
             out,
             "Speech before\n\n```typescript\nconst x: number = 42;\nconsole.log(x);\n```\n\nSpeech after"
         );
+        assert_eq!(breaks, vec![out.find("Speech after").unwrap()]);
     }
 
     /// A private copy of the shipped config the socket handler may rewrite.

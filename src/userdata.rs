@@ -2,6 +2,9 @@
 //! a real UI exists. Read fresh on every use so edits apply without a
 //! daemon restart.
 
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub fn config_dir() -> PathBuf {
@@ -112,47 +115,96 @@ pub fn read_saved_openrouter_api_key() -> Option<String> {
     None
 }
 
+#[derive(serde::Serialize)]
+pub struct HistoryContext<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<&'a str>,
+    /// UTF-8 byte offsets in the stored text, at the start of later speech pieces.
+    #[serde(skip_serializing_if = "<[usize]>::is_empty")]
+    pub piece_breaks: &'a [usize],
+}
+
+impl<'a> HistoryContext<'a> {
+    pub fn from_app(app: Option<&'a crate::vocab::ActiveApp>) -> Self {
+        Self {
+            app: app.and_then(|app| app.name.as_deref()),
+            bundle_id: app.and_then(|app| app.bundle_id.as_deref()),
+            piece_breaks: &[],
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct HistoryEntry<'a> {
+    id: &'a str,
+    ts: u64,
+    kind: &'a str,
+    text: &'a str,
+    audio_id: Option<&'a str>,
+    duration_s: Option<f64>,
+    images: Option<Vec<String>>,
+    #[serde(flatten)]
+    context: HistoryContext<'a>,
+}
+
+// Lock a separate inode because replacing the history leaves open descriptors
+// to its old inode valid. All history mutations take this lock.
+fn lock_history(dir: &Path) -> io::Result<File> {
+    fs::create_dir_all(dir)?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join("history.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 pub fn append_history(
     kind: &str,
     text: &str,
     audio_id: Option<&str>,
     duration_s: Option<f64>,
     images: Option<&[PathBuf]>,
+    context: HistoryContext<'_>,
 ) {
-    let _ = std::fs::create_dir_all(data_dir());
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let id = audio_id
-        .map(String::from)
-        .unwrap_or_else(|| format!("rec_{now_ms}"));
-    let img_list: Option<Vec<String>> = images.map(|imgs| {
-        imgs.iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect()
-    });
-    let line = serde_json::json!({
-        "id": id,
-        "ts": now,
-        "kind": kind,
-        "text": text,
-        "audio_id": audio_id,
-        "duration_s": duration_s,
-        "images": img_list,
-    });
-    use std::io::Write;
-    if let Ok(mut f) = std::fs::File::options()
+        .unwrap_or_default();
+    let generated_id = format!("rec_{}", now.as_millis());
+    let entry = HistoryEntry {
+        id: audio_id.unwrap_or(&generated_id),
+        ts: now.as_secs(),
+        kind,
+        text,
+        audio_id,
+        duration_s,
+        images: images.map(|paths| {
+            paths
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect()
+        }),
+        context,
+    };
+    if let Err(e) = append_history_entry(&data_dir(), &entry) {
+        eprintln!("[history] append failed: {e}");
+    }
+}
+
+fn append_history_entry(dir: &Path, entry: &HistoryEntry<'_>) -> io::Result<()> {
+    let mut line = serde_json::to_vec(entry)?;
+    line.push(b'\n');
+    let _lock = lock_history(dir)?;
+    OpenOptions::new()
         .create(true)
         .append(true)
-        .open(history_path())
-    {
-        let _ = writeln!(f, "{line}");
-    }
+        .mode(0o600)
+        .open(dir.join("history.jsonl"))?
+        .write_all(&line)
 }
 
 pub fn read_history(max: usize) -> Vec<serde_json::Value> {
@@ -274,10 +326,20 @@ pub fn read_history_rows(path: &Path) -> std::io::Result<(Vec<HistoryRow>, usize
     Ok(parse_history_rows(&String::from_utf8_lossy(&bytes)))
 }
 
-pub fn delete_history_item(id: &str) -> bool {
-    let text = std::fs::read_to_string(history_path()).unwrap_or_default();
+pub fn delete_history_item(id: &str) -> io::Result<bool> {
+    delete_history_item_in(&data_dir(), id)
+}
+
+fn delete_history_item_in(dir: &Path, id: &str) -> io::Result<bool> {
+    let _lock = lock_history(dir)?;
+    let path = dir.join("history.jsonl");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
     let mut found = false;
-    let remaining: Vec<String> = text
+    let remaining: Vec<&str> = text
         .lines()
         .enumerate()
         .filter_map(|(i, l)| {
@@ -292,24 +354,65 @@ pub fn delete_history_item(id: &str) -> bool {
                     });
                 if item_id == id {
                     found = true;
-                    let audio_path = recordings_dir().join(format!("{id}.wav"));
-                    let _ = std::fs::remove_file(audio_path);
                     return None;
                 }
             }
-            Some(l.to_string())
+            Some(l)
         })
         .collect();
 
     if found {
-        let _ = std::fs::write(history_path(), remaining.join("\n") + "\n");
+        let temp = stage_history_replacement(dir, &remaining)?;
+        if let Err(e) = fs::rename(&temp, &path) {
+            let _ = remove_if_present(&temp);
+            return Err(e);
+        }
+        let _ = fs::remove_file(dir.join("recordings").join(format!("{id}.wav")));
     }
-    found
+    Ok(found)
 }
 
-pub fn clear_history() {
-    let _ = std::fs::remove_file(history_path());
-    let _ = std::fs::remove_dir_all(recordings_dir());
+/// Writes the replacement while the caller holds the history lock.
+fn stage_history_replacement(dir: &Path, rows: &[&str]) -> io::Result<PathBuf> {
+    let temp = dir.join("history.jsonl.tmp");
+    // Clean up any file that a crashed writer left behind.
+    remove_if_present(&temp)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    let result = (|| {
+        let mut writer = io::BufWriter::new(file);
+        for row in rows {
+            writeln!(writer, "{row}")?;
+        }
+        writer.flush()?;
+        writer.get_ref().sync_all()
+    })();
+    if let Err(e) = result {
+        let _ = remove_if_present(&temp);
+        return Err(e);
+    }
+    Ok(temp)
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+pub fn clear_history() -> io::Result<()> {
+    let dir = data_dir();
+    let _lock = lock_history(&dir)?;
+    remove_if_present(&history_path())?;
+    remove_if_present(&dir.join("history.jsonl.tmp"))?;
+    match fs::remove_dir_all(recordings_dir()) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 // ---- scratchpad ----
@@ -462,6 +565,108 @@ mod vocabulary_tests {
 #[cfg(test)]
 mod history_row_tests {
     use super::*;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("bolo-history-{label}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn metadata_round_trips_with_old_rows_and_survives_delete() {
+        let dir = scratch_dir("context");
+        let path = dir.join("history.jsonl");
+        let old = "{\"ts\":1,\"text\":\"old prompt\"}\n";
+        fs::write(&path, old).unwrap();
+        let text = "Déjà vu. Next piece.";
+        let breaks = [text.find("Next").unwrap()];
+        let entry = HistoryEntry {
+            id: "rec_new",
+            ts: 2,
+            kind: "dictation",
+            text,
+            audio_id: Some("rec_new"),
+            duration_s: Some(2.0),
+            images: None,
+            context: HistoryContext {
+                app: Some("Example App"),
+                bundle_id: Some("org.example.app"),
+                piece_breaks: &breaks,
+            },
+        };
+        append_history_entry(&dir, &entry).unwrap();
+        let (rows, skipped) = read_history_rows(&path).unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].bolo_id, None);
+        assert_eq!(rows[0].text, "old prompt");
+        assert_eq!(rows[1].text, text);
+        assert!(delete_history_item_in(&dir, "hist_1_0").unwrap());
+        let row: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(row["app"], "Example App");
+        assert_eq!(row["bundle_id"], "org.example.app");
+        assert_eq!(row["piece_breaks"], serde_json::json!(breaks));
+        assert_eq!(
+            row["text"].as_str().unwrap().get(breaks[0]..),
+            Some("Next piece.")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    const CRASH_WORKER_DIR: &str = "BOLO_TEST_HISTORY_CRASH_DIR";
+    const CRASH_KEEP: &str = r#"{"id":"keep","ts":2,"text":"the surviving prompt"}"#;
+
+    #[test]
+    fn kill_between_history_stage_and_rename_keeps_the_old_file() {
+        // Run the staging operation in a process the parent can actually kill.
+        if let Some(dir) = std::env::var_os(CRASH_WORKER_DIR) {
+            let dir = Path::new(&dir);
+            let _lock = lock_history(dir).unwrap();
+            stage_history_replacement(dir, &[CRASH_KEEP]).unwrap();
+            fs::write(dir.join("ready"), []).unwrap();
+            loop {
+                std::thread::park();
+            }
+        }
+
+        let dir = scratch_dir("crash");
+        let path = dir.join("history.jsonl");
+        let original =
+            format!("{{\"id\":\"drop\",\"ts\":1,\"text\":\"delete me\"}}\n{CRASH_KEEP}\n");
+        fs::write(&path, &original).unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "userdata::history_row_tests::kill_between_history_stage_and_rename_keeps_the_old_file"])
+            .env(CRASH_WORKER_DIR, &dir)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let ready = dir.join("ready");
+        while !ready.exists() && Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        assert!(!child.wait().unwrap().success());
+        assert!(
+            ready.exists(),
+            "child never finished writing the replacement"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(
+            fs::read_to_string(dir.join("history.jsonl.tmp")).unwrap(),
+            format!("{CRASH_KEEP}\n")
+        );
+
+        assert!(delete_history_item_in(&dir, "drop").unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{CRASH_KEEP}\n")
+        );
+        assert!(!dir.join("history.jsonl.tmp").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn typed_rows_read_every_field_and_never_invent_ids() {

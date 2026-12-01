@@ -386,10 +386,10 @@ pub(crate) fn route(
                 .map(String::from)
         };
         if let Some(id) = id {
-            let deleted = crate::userdata::delete_history_item(&id);
+            let deleted = crate::userdata::delete_history_item(&id)?;
             return Ok(WebResponse::Json(json!({ "ok": true, "deleted": deleted })));
         } else {
-            crate::userdata::clear_history();
+            crate::userdata::clear_history()?;
             return Ok(WebResponse::Json(json!({ "ok": true, "cleared": true })));
         }
     }
@@ -403,6 +403,7 @@ pub(crate) fn route(
     }
     if method == "POST" && clean_path == "/api/upload-transcribe" {
         anyhow::ensure!(!body_bytes.is_empty(), "empty audio file");
+        let active_app = crate::vocab::detect_frontmost_app();
         let runtime = tokio::runtime::Runtime::new()?;
         let stt = Arc::clone(stt);
         let wav_vec = body_bytes.to_vec();
@@ -418,7 +419,14 @@ pub(crate) fn route(
                 .unwrap_or(0);
             let audio_id = format!("upload_{now_ms}");
             let _ = crate::userdata::save_recording_wav(&audio_id, body_bytes);
-            crate::userdata::append_history("uploaded", &text, Some(&audio_id), None, None);
+            crate::userdata::append_history(
+                "uploaded",
+                &text,
+                Some(&audio_id),
+                None,
+                None,
+                crate::userdata::HistoryContext::from_app(active_app.as_ref()),
+            );
         }
         return Ok(WebResponse::Json(json!({ "ok": true, "text": text })));
     }
@@ -522,18 +530,19 @@ pub(crate) fn route(
     }
     if method == "POST" && clean_path == "/api/restart" {
         // Reply first; the restart tears this process down.
-        std::thread::spawn(|| {
+        let config_path = config_path.to_path_buf();
+        std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
             let managed = std::process::Command::new("systemctl")
                 .args(["--user", "restart", "bolo.service"])
                 .status()
                 .is_ok_and(|s| s.success());
             if !managed {
-                // Fallback: exec a fresh daemon and exit this one.
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).arg("daemon").spawn();
+                // Fallback: launch a fresh daemon and exit this one.
+                match crate::spawn_background_daemon(&config_path) {
+                    Ok(()) => std::process::exit(0),
+                    Err(e) => eprintln!("[daemon] restart failed: {e:#}"),
                 }
-                std::process::exit(0);
             }
         });
         return Ok(WebResponse::Json(json!({ "ok": true })));
@@ -558,9 +567,17 @@ pub(crate) fn route(
     }
     if method == "POST" && clean_path == "/api/enhance" {
         anyhow::ensure!(!body.trim().is_empty(), "nothing to enhance");
+        let active_app = crate::vocab::detect_frontmost_app();
         let runtime = tokio::runtime::Runtime::new()?;
         let enhanced = runtime.block_on(crate::enhance::enhance(&cfg.enhance, body))?;
-        crate::userdata::append_history("enhanced", &enhanced, None, None, None);
+        crate::userdata::append_history(
+            "enhanced",
+            &enhanced,
+            None,
+            None,
+            None,
+            crate::userdata::HistoryContext::from_app(active_app.as_ref()),
+        );
         shared.lock().unwrap().last_text = Some(enhanced.clone());
         return Ok(WebResponse::Json(json!({ "text": enhanced })));
     }

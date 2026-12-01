@@ -1,7 +1,7 @@
 //! Ingest: Bolo's `history.jsonl` into the library's own copy of each prompt,
 //! and the rule for what to do when a row disappears from it.
 //!
-//! Bolo rewrites the whole history file (non-atomically) to delete one row and
+//! Bolo atomically replaces the history file to delete one row and
 //! removes it entirely to clear all. So a row that vanishes is not trusted at once:
 //! it is purged only after it has been absent on two syncs with the file's size and
 //! mtime unchanged between them (D6). A source whose known rows vanish together

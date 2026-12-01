@@ -71,32 +71,20 @@ pub struct ActiveApp {
 pub fn detect_frontmost_app() -> Option<ActiveApp> {
     #[cfg(target_os = "macos")]
     {
-        let applescript = r#"tell application "System Events" to set frontApp to first application process whose frontmost is true
-tell application "System Events" to get {name of frontApp, bundle identifier of frontApp}"#;
-        let output = std::process::Command::new("osascript")
-            .arg("-e")
-            .arg(applescript)
-            .output()
-            .ok()?;
-
-        if !output.status.success() {
-            return None;
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if stdout.is_empty() {
-            return None;
-        }
-
-        let parts: Vec<&str> = stdout.split(", ").collect();
-        let name = parts.first().map(|s| s.to_string());
-        let bundle_id = parts.get(1).map(|s| s.to_string());
-
-        Some(ActiveApp { name, bundle_id })
+        let (bundle_id, name) = crate::inject::macos::detect_frontmost_app_info();
+        (name.is_some() || bundle_id.is_some()).then_some(ActiveApp { name, bundle_id })
     }
 
     #[cfg(target_os = "linux")]
     {
+        fn app_from_class(class: &str) -> Option<ActiveApp> {
+            let class = class.trim();
+            (!class.is_empty()).then(|| ActiveApp {
+                name: Some(class.to_string()),
+                bundle_id: Some(class.to_string()),
+            })
+        }
+
         // 1. Try hyprctl for Hyprland
         if let Ok(output) = std::process::Command::new("hyprctl")
             .args(["activewindow", "-j"])
@@ -104,19 +92,12 @@ tell application "System Events" to get {name of frontApp, bundle identifier of 
         {
             if output.status.success() {
                 if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
-                    let class_name = val
+                    if let Some(app) = val
                         .get("class")
                         .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-                    let title = val
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
-                    if class_name.is_some() || title.is_some() {
-                        return Some(ActiveApp {
-                            name: title,
-                            bundle_id: class_name,
-                        });
+                        .and_then(app_from_class)
+                    {
+                        return Some(app);
                     }
                 }
             }
@@ -131,18 +112,11 @@ tell application "System Events" to get {name of frontApp, bundle identifier of 
                 if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
                     fn find_focused(node: &serde_json::Value) -> Option<ActiveApp> {
                         if node.get("focused").and_then(|v| v.as_bool()) == Some(true) {
-                            let name = node
-                                .get("name")
-                                .and_then(|v| v.as_str())
-                                .map(|s| s.to_string());
-                            let app_id = node
+                            return node
                                 .get("app_id")
                                 .and_then(|v| v.as_str())
-                                .map(|s| s.to_string());
-                            return Some(ActiveApp {
-                                name,
-                                bundle_id: app_id,
-                            });
+                                .or_else(|| node.pointer("/window_properties/class")?.as_str())
+                                .and_then(app_from_class);
                         }
                         if let Some(nodes) = node.get("nodes").and_then(|v| v.as_array()) {
                             for child in nodes {
@@ -166,13 +140,7 @@ tell application "System Events" to get {name of frontApp, bundle identifier of 
             .output()
         {
             if output.status.success() {
-                let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !name.is_empty() {
-                    return Some(ActiveApp {
-                        name: Some(name.clone()),
-                        bundle_id: Some(name),
-                    });
-                }
+                return app_from_class(&String::from_utf8_lossy(&output.stdout));
             }
         }
 

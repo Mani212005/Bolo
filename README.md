@@ -233,10 +233,15 @@ The library runs as its own process (`bolo library serve`, started by the tab an
 private Unix socket and keeps its data in `~/.local/share/bolo/library` (mode 0700). It reads
 Bolo's `history.jsonl` and never changes it.
 
-Deferred to later slices: app-change segment breaks need Bolo to record the app name and belong
-to slice 0 hygiene. Importing another machine's history by scp and a launchd-scheduled sync
+New history rows can record the frontmost app name and bundle identifier or Linux app class.
+Dictation rows can also include `piece_breaks`, the UTF-8 byte offsets in the saved text where
+later speech pieces start. Window titles are excluded. The library's current classifiers
+ignore these fields. Importing another machine's history by scp and a launchd-scheduled sync
 belong to slice 4. Original intent versus now, decisions with reasons, insights and PRD export
 belong to slice 2.
+
+The background daemon logs dictation length and timing to `~/.config/bolo/bolo-daemon.log`
+and rotates at 1 MiB, keeping one previous file as `bolo-daemon.log.1`.
 
 Meaning-based search and similarity use a built-in hashing embedder by default (no download).
 For better ones install a small local model yourself (`ollama pull nomic-embed-text`, about

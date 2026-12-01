@@ -63,7 +63,7 @@ impl GroqStt {
                 429 => "rate limited (free tier ~2,000 audio requests/day)",
                 _ => "unexpected Groq error",
             };
-            return Err(anyhow!("groq {status}: {hint}\nraw body: {body}"));
+            return Err(anyhow!("groq {status}: {hint}"));
         }
 
         let json: serde_json::Value =
@@ -71,7 +71,7 @@ impl GroqStt {
         let text = json
             .get("text")
             .and_then(|t| t.as_str())
-            .ok_or_else(|| anyhow!("no `text` field in groq response: {body}"))?
+            .ok_or_else(|| anyhow!("no `text` field in groq response"))?
             .trim()
             .to_string();
         eprintln!(
