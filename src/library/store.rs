@@ -386,19 +386,15 @@ impl Store {
     // ---- full-text search ----
 
     /// Prompts matching an FTS5 trigram `MATCH` expression, best first.
-    pub fn fts_search(
-        &self,
-        match_expr: &str,
-        limit: usize,
-    ) -> anyhow::Result<Vec<(PromptId, f64)>> {
+    pub fn fts_search(&self, match_expr: &str) -> anyhow::Result<Vec<(PromptId, f64)>> {
         let mut stmt = self.conn.prepare(
             "SELECT p.id, bm25(prompt_fts) FROM prompt_fts
              JOIN prompt p ON p.rowid = prompt_fts.rowid
              WHERE prompt_fts MATCH ?1 AND p.state = 0
-             ORDER BY bm25(prompt_fts) LIMIT ?2",
+             ORDER BY bm25(prompt_fts)",
         )?;
         let rows = stmt
-            .query_map(params![match_expr, limit as i64], |r| {
+            .query_map(params![match_expr], |r| {
                 Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, f64>(1)?))
             })?
             .filter_map(|r| r.ok())
@@ -802,7 +798,7 @@ mod tests {
         let text = "ship the build. tell him dinner is at eight. ship it today";
         store.insert_prompt(&new_prompt(1, text)).unwrap();
         let id = PromptId::derive("mac", 1, text);
-        assert_eq!(store.fts_search("\"din\"", 5).unwrap().len(), 1);
+        assert_eq!(store.fts_search("\"din\"").unwrap().len(), 1);
         let s = text.find("tell").unwrap();
         let e = text.find("ship it").unwrap();
         assert!(store.redact_span(&id, Span::new(s, e)).unwrap());
@@ -812,8 +808,8 @@ mod tests {
         assert!(!row.text.contains("dinner"));
         assert!(row.text.starts_with("ship the build. "));
         assert!(row.text.ends_with("ship it today"));
-        assert!(store.fts_search("\"din\"", 5).unwrap().is_empty());
-        assert_eq!(store.fts_search("\"bui\"", 5).unwrap().len(), 1);
+        assert!(store.fts_search("\"din\"").unwrap().is_empty());
+        assert_eq!(store.fts_search("\"bui\"").unwrap().len(), 1);
         assert!(
             !store.redact_span(&id, Span::new(0, 9999)).unwrap(),
             "out of range is refused"
@@ -821,7 +817,7 @@ mod tests {
 
         assert!(store.erase_prompt(&id, STATE_FORGOTTEN).unwrap());
         assert!(store.live_prompts().unwrap().is_empty());
-        assert!(store.fts_search("\"bui\"", 5).unwrap().is_empty());
+        assert!(store.fts_search("\"bui\"").unwrap().is_empty());
         assert!(
             !store.insert_prompt(&new_prompt(1, text)).unwrap(),
             "a forgotten prompt is not resurrected"
@@ -848,10 +844,10 @@ mod tests {
             .insert_prompt(&new_prompt(3, "nothing relevant at all in this sentence"))
             .unwrap();
         let hits = store
-            .fts_search("\"har\" OR \"arb\" OR \"rbo\" OR \"bor\"", 10)
+            .fts_search("\"har\" OR \"arb\" OR \"rbo\" OR \"bor\"")
             .unwrap();
         assert_eq!(hits.len(), 2);
-        assert!(store.fts_search("\"zzz\"", 10).unwrap().is_empty());
+        assert!(store.fts_search("\"zzz\"").unwrap().is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

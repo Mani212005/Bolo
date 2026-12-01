@@ -5,7 +5,8 @@
 //! removes it entirely to clear all. So a row that vanishes is not trusted at once:
 //! it is purged only after it has been absent on two syncs with the file's size and
 //! mtime unchanged between them (D6). A source whose known rows vanish together
-//! (more than max(20, 20%)), or whose file is gone, is treated as reset: nothing is
+//! (more than max(20, 20%)), whose known rows all vanish, or whose file is gone or empty,
+//! is treated as reset: nothing is
 //! purged and the report says so.
 
 use super::store::{Absence, NewPrompt, PromptRow, Store, STATE_IGNORED, STATE_LIVE, STATE_PURGED};
@@ -45,9 +46,12 @@ pub fn reconcile(
     let Some(stamp) = stamp else {
         return Plan::Reset("the history file is gone; keeping every prompt".to_string());
     };
+    if stamp.size == 0 {
+        return Plan::Reset("the history file is empty; keeping every prompt".to_string());
+    }
     let missing: Vec<&PromptId> = known.iter().filter(|id| !seen.contains(id)).collect();
     let limit = (known.len() / 5).max(20);
-    if missing.len() > limit {
+    if !missing.is_empty() && (missing.len() == known.len() || missing.len() > limit) {
         return Plan::Reset(format!(
             "{} of {} known prompts vanished at once (limit {}); treating the history as reset and keeping them",
             missing.len(),
@@ -104,7 +108,7 @@ pub fn file_stamp(path: &Path) -> Option<Stamp> {
 }
 
 fn row_id(source: &str, r: &HistoryRow) -> PromptId {
-    PromptId::derive(source, r.ts, &r.text)
+    PromptId::derive_with_row_id(source, r.bolo_id.as_deref(), r.ts, &r.text)
 }
 
 fn in_window(ts: u64, windows: &[(u64, u64)]) -> bool {
@@ -486,6 +490,84 @@ mod tests {
             (30, 0, 0, 0)
         );
         assert_eq!(store.live_prompts().unwrap().len(), 30);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clearing_ten_history_rows_never_purges_them_after_two_syncs() {
+        let dir = scratch("clear-small");
+        let hist = dir.join("history.jsonl");
+        let texts: Vec<(u64, String)> = (0..10)
+            .map(|i| {
+                (
+                    1000 + i,
+                    format!("prompt number {i} about the harbor build"),
+                )
+            })
+            .collect();
+        let refs: Vec<(u64, &str)> = texts
+            .iter()
+            .map(|(ts, text)| (*ts, text.as_str()))
+            .collect();
+        write_history(&hist, &refs);
+        let mut store = Store::open(&dir.join("lib")).unwrap();
+        ingest(&mut store, "mac", &hist, 1, &[]).unwrap();
+
+        std::fs::write(&hist, "").unwrap();
+        for now in [2, 3] {
+            let report = ingest(&mut store, "mac", &hist, now, &[]).unwrap();
+            assert_eq!(report.purged, 0);
+            assert!(report.reset.is_some());
+            assert_eq!(store.live_prompts().unwrap().len(), 10);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_history_file_never_purges_prompts_after_two_syncs() {
+        let dir = scratch("missing-file");
+        let hist = dir.join("history.jsonl");
+        let texts: Vec<(u64, String)> = (0..10)
+            .map(|i| {
+                (
+                    2000 + i,
+                    format!("prompt number {i} about the harbor build"),
+                )
+            })
+            .collect();
+        let refs: Vec<(u64, &str)> = texts
+            .iter()
+            .map(|(ts, text)| (*ts, text.as_str()))
+            .collect();
+        write_history(&hist, &refs);
+        let mut store = Store::open(&dir.join("lib")).unwrap();
+        ingest(&mut store, "mac", &hist, 1, &[]).unwrap();
+        std::fs::remove_file(&hist).unwrap();
+
+        for now in [2, 3] {
+            let report = ingest(&mut store, "mac", &hist, now, &[]).unwrap();
+            assert_eq!(report.purged, 0);
+            assert!(report.reset.is_some());
+            assert_eq!(store.live_prompts().unwrap().len(), 10);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bolo_row_ids_keep_same_second_identical_dictations_distinct() {
+        let dir = scratch("row-ids");
+        let hist = dir.join("history.jsonl");
+        std::fs::write(
+            &hist,
+            "{\"id\":\"rec_a\",\"ts\":3000,\"text\":\"same dictation\"}\n{\"id\":\"rec_b\",\"ts\":3000,\"text\":\"same dictation\"}\n",
+        )
+        .unwrap();
+        let mut store = Store::open(&dir.join("lib")).unwrap();
+        let report = ingest(&mut store, "mac", &hist, 1, &[]).unwrap();
+        assert_eq!(report.new, 2);
+        assert_eq!(store.live_prompts().unwrap().len(), 2);
+        let (preview, _) = preview(Some(&store), "mac", &hist, &[]).unwrap();
+        assert_eq!(preview.len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

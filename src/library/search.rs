@@ -83,6 +83,20 @@ fn query_words(q: &str) -> Vec<String> {
         .collect()
 }
 
+fn edit_distance(a: &str, b: &str) -> usize {
+    let mut row: Vec<usize> = (0..=b.chars().count()).collect();
+    for (i, ac) in a.chars().enumerate() {
+        let mut next = vec![i + 1; row.len()];
+        for (j, bc) in b.chars().enumerate() {
+            next[j + 1] = (row[j + 1] + 1)
+                .min(next[j] + 1)
+                .min(row[j] + usize::from(ac != bc));
+        }
+        row = next;
+    }
+    *row.last().unwrap_or(&0)
+}
+
 /// A word counts as present if it appears in the sentence, or if at least 60% of its
 /// trigrams do (so a misheard "chekout" still finds "checkout", but "stockout" does not).
 /// The score is the share of query words present, weighted by how well.
@@ -91,15 +105,28 @@ fn lexical_score(words: &[String], unit: &str) -> f32 {
         return 0.0;
     }
     let mut total = 0.0;
+    let tokens: Vec<String> = text::tokenize(unit).into_iter().map(|t| t.lower).collect();
     for w in words {
-        if unit.contains(w.as_str()) {
+        if tokens.iter().any(|token| token == w) {
             total += 1.0;
             continue;
         }
         let chars: Vec<char> = w.chars().collect();
         let tris: Vec<String> = chars.windows(3).map(|t| t.iter().collect()).collect();
-        let have = tris.iter().filter(|t| unit.contains(t.as_str())).count();
-        let cover = have as f32 / tris.len().max(1) as f32;
+        let cover = tokens
+            .iter()
+            .filter(|token| edit_distance(w, token) <= 1)
+            .map(|token| {
+                let token_tris: HashSet<String> = token
+                    .chars()
+                    .collect::<Vec<_>>()
+                    .windows(3)
+                    .map(|t| t.iter().collect())
+                    .collect();
+                tris.iter().filter(|tri| token_tris.contains(*tri)).count() as f32
+                    / tris.len().max(1) as f32
+            })
+            .fold(0.0f32, f32::max);
         if cover >= 0.6 {
             total += cover;
         }
@@ -123,7 +150,6 @@ fn match_expr(q: &str) -> Option<String> {
     }
 }
 
-const POOL: usize = 200;
 /// A sentence matches by meaning only at or above this cosine. The built-in hash
 /// vectors score unrelated sentences near 0.2 (shared function words), a real model
 /// near 0.5, so each has its own floor.
@@ -142,7 +168,7 @@ impl Engine {
         let mut scores: HashMap<(usize, usize), (f32, f32)> = HashMap::new();
         let words = query_words(&q.text);
         if let Some(expr) = match_expr(&q.text) {
-            for (id, _) in store.fts_search(&expr, POOL)? {
+            for (id, _) in store.fts_search(&expr)? {
                 let Some(pi) = self.prompt_index(&id) else {
                     continue;
                 };
@@ -177,7 +203,7 @@ impl Engine {
                 }
             }
             sem.sort_by(|a, b| b.1.total_cmp(&a.1));
-            for (k, s) in sem.into_iter().take(100) {
+            for (k, s) in sem {
                 scores.entry(k).or_default().1 = s;
             }
         }
@@ -370,6 +396,10 @@ mod tests {
             0.0
         );
         assert_eq!(lexical_score(&[], "anything"), 0.0);
+        assert_eq!(
+            lexical_score(&query_words("art"), "cartography and party"),
+            0.0
+        );
         // one of two words present scores half
         assert_eq!(lexical_score(&words, "only the totals matter"), 0.5);
     }

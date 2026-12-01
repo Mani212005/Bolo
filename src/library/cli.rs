@@ -139,6 +139,10 @@ fn sync(cfg: &Config, dry: bool) -> anyhow::Result<()> {
         super::dry_run(&cfg.library)?
     } else {
         require_enabled(cfg)?;
+        if let Some(report) = sync_serving_instance(cfg)? {
+            print_sync_report(&report);
+            return Ok(());
+        }
         Library::open(&cfg.library)?.sync(SyncOptions::default())?
     };
     if dry {
@@ -146,6 +150,32 @@ fn sync(cfg: &Config, dry: bool) -> anyhow::Result<()> {
     }
     print_report(&report);
     Ok(())
+}
+
+fn print_sync_report(v: &serde_json::Value) {
+    println!(
+        "history rows read:     {} ({} skipped as unreadable)",
+        v["ingest"]["rows_seen"], v["ingest"]["skipped"]
+    );
+    println!("new prompts:           {}", v["ingest"]["new"]);
+    if v["ingest"]["ignored"].as_u64().unwrap_or(0) > 0 {
+        println!("ignored (search box):  {}", v["ingest"]["ignored"]);
+    }
+    if v["ingest"]["newly_absent"].as_u64().unwrap_or(0) > 0
+        || v["ingest"]["purged"].as_u64().unwrap_or(0) > 0
+        || v["ingest"]["reappeared"].as_u64().unwrap_or(0) > 0
+    {
+        println!(
+            "missing from history:  {} newly, {} purged, {} reappeared",
+            v["ingest"]["newly_absent"], v["ingest"]["purged"], v["ingest"]["reappeared"]
+        );
+    }
+    if let Some(why) = v["ingest"]["reset"].as_str() {
+        println!("WARNING: {why} - the library kept everything");
+    }
+    println!("prompts in library:    {}", v["prompts"]);
+    println!("model work:            {}", v["model_work"]);
+    println!("chapters sealed:       {}", v["sealed_chapters"]);
 }
 
 fn print_eval(label: &str, r: &super::eval::Report) {
@@ -177,8 +207,18 @@ fn eval(cfg: &Config, synthetic: bool, tune: bool) -> anyhow::Result<()> {
         return Ok(());
     }
     require_enabled(cfg)?;
-    let lib = Library::open(&cfg.library)?;
-    let (now, tuned) = lib.eval(tune)?;
+    if let Some(result) = eval_serving_instance(cfg, tune)? {
+        print_eval_value("current weights", &result["report"]);
+        if !result["report"]["enough_gold"].as_bool().unwrap_or(false) {
+            println!("Open the Library tab, choose Gold, and label some.");
+        }
+        if !result["tuned"].is_null() {
+            println!();
+            print_eval_value("after tuning", &result["tuned"]);
+        }
+        return Ok(());
+    }
+    let (now, tuned) = Library::open(&cfg.library)?.eval(tune)?;
     if !now.enough_gold {
         println!(
             "Only {} prompts are labelled; at least {} are needed for numbers worth trusting.",
@@ -196,6 +236,106 @@ fn eval(cfg: &Config, synthetic: bool, tune: bool) -> anyhow::Result<()> {
         print_eval("after tuning", &t);
     }
     Ok(())
+}
+
+fn sync_serving_instance(cfg: &Config) -> anyhow::Result<Option<serde_json::Value>> {
+    let socket = super::Paths::from_config(&cfg.library).socket();
+    let request = |method: &str, path: &str, body: &[u8]| {
+        super::client::request(&socket, method, path, body, Duration::from_secs(30))
+    };
+    let (status, body) = match request("POST", "/sync", b"{}") {
+        Ok(reply) => reply,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if status != 200 {
+        anyhow::bail!(
+            "library sync request failed: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    loop {
+        let (status, body) = request("GET", "/status", b"")?;
+        if status != 200 {
+            anyhow::bail!(
+                "library status request failed: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        let status: serde_json::Value = serde_json::from_slice(&body)?;
+        if status["sync"]["running"] == false {
+            if let Some(error) = status["sync"]["error"].as_str() {
+                anyhow::bail!("library sync failed: {error}");
+            }
+            return Ok(Some(status["sync"]["last"].clone()));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn eval_serving_instance(cfg: &Config, tune: bool) -> anyhow::Result<Option<serde_json::Value>> {
+    let socket = super::Paths::from_config(&cfg.library).socket();
+    let reply = super::client::request(
+        &socket,
+        "POST",
+        "/eval",
+        &serde_json::to_vec(&serde_json::json!({"tune": tune}))?,
+        Duration::from_secs(30),
+    );
+    let (status, body) = match reply {
+        Ok(reply) => reply,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(None)
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if status != 200 {
+        anyhow::bail!(
+            "library eval request failed: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    Ok(Some(serde_json::from_slice(&body)?))
+}
+
+fn print_eval_value(label: &str, report: &serde_json::Value) {
+    println!(
+        "{label}: {} gold prompts ({} spanning several projects), {} characters",
+        report["metrics"]["gold_prompts"],
+        report["metrics"]["multi_project_prompts"],
+        report["metrics"]["chars"]
+    );
+    if let Some(checks) = report["checks"].as_array() {
+        for check in checks {
+            println!(
+                "  [{}] {:<42} {:>5.1}%  (target {:.0}%)",
+                if check["pass"].as_bool().unwrap_or(false) {
+                    "pass"
+                } else {
+                    "FAIL"
+                },
+                check["name"].as_str().unwrap_or(""),
+                check["value"].as_f64().unwrap_or(0.0) * 100.0,
+                check["target"].as_f64().unwrap_or(0.0) * 100.0
+            );
+        }
+    }
+    println!(
+        "  calibration error {:.3}",
+        report["metrics"]["ece"].as_f64().unwrap_or(0.0)
+    );
 }
 
 fn status(cfg: &Config) -> anyhow::Result<()> {

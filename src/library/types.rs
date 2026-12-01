@@ -8,17 +8,24 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::fmt;
 
-/// Stable identity of a prompt: a hash of (source, timestamp, text). It does not
-/// depend on Bolo's row ids (some rows have none; one is duplicated) or on line
-/// numbers (they shift after a delete).
+/// Stable identity of a prompt: a hash of its source, Bolo row id when present,
+/// timestamp and text. Legacy rows without ids do not depend on line numbers.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PromptId([u8; 16]);
 
 impl PromptId {
     pub fn derive(source: &str, ts: u64, text: &str) -> Self {
+        Self::derive_with_row_id(source, None, ts, text)
+    }
+
+    pub fn derive_with_row_id(source: &str, row_id: Option<&str>, ts: u64, text: &str) -> Self {
         let mut h = Sha256::new();
         h.update(source.as_bytes());
         h.update([0u8]);
+        if let Some(row_id) = row_id {
+            h.update(row_id.as_bytes());
+            h.update([0u8]);
+        }
         h.update(ts.to_le_bytes());
         h.update([0u8]);
         h.update(text.as_bytes());

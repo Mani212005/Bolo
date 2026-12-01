@@ -233,6 +233,11 @@ The library runs as its own process (`bolo library serve`, started by the tab an
 private Unix socket and keeps its data in `~/.local/share/bolo/library` (mode 0700). It reads
 Bolo's `history.jsonl` and never changes it.
 
+Deferred to later slices: app-change segment breaks need Bolo to record the app name and belong
+to slice 0 hygiene. Importing another machine's history by scp and a launchd-scheduled sync
+belong to slice 4. Original intent versus now, decisions with reasons, insights and PRD export
+belong to slice 2.
+
 Meaning-based search and similarity use a built-in hashing embedder by default (no download).
 For better ones install a small local model yourself (`ollama pull nomic-embed-text`, about
 0.3 GB) and set `embedder = "ollama"`. The library refuses model work below 2 GiB of free disk,

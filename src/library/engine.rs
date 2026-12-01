@@ -254,7 +254,15 @@ pub fn parse_date(s: &str) -> Option<u64> {
     let y: i64 = it.next()?.parse().ok()?;
     let m: u32 = it.next()?.parse().ok()?;
     let d: u32 = it.next()?.parse().ok()?;
-    if it.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    let leap = y.rem_euclid(4) == 0 && (y.rem_euclid(100) != 0 || y.rem_euclid(400) == 0);
+    let days_in_month = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if it.next().is_some() || !(1..=days_in_month).contains(&d) {
         return None;
     }
     u64::try_from(days_from_civil(y, m, d) * DAY as i64).ok()
@@ -862,4 +870,18 @@ pub fn base_projects(
         }
     }
     projects
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::parse_date;
+
+    #[test]
+    fn parses_only_real_calendar_dates() {
+        assert!(parse_date("2026-02-28").is_some());
+        assert!(parse_date("2024-02-29").is_some());
+        assert!(parse_date("2026-02-29").is_none());
+        assert!(parse_date("2026-02-31").is_none());
+        assert!(parse_date("2026-04-31").is_none());
+    }
 }
