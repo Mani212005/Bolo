@@ -123,7 +123,7 @@ bolo transcribe <file>   # Transcribe a local audio WAV file
 bolo events              # Print the live event stream (phase, mic level, outcome) as JSON lines
 bolo eval-format         # Score code detection on labeled cases (--jev compares Jev, --lists scores spoken lists)
 bolo split-preview       # Read text on stdin, print terminal paste pieces as JSON
-bolo library help        # Prompt library: enable, sync [--dry-run], eval, status, export-actions, demo
+bolo library help        # Prompt library: enable, disable, sync [--dry-run], eval, status, export-actions, demo
 ```
 
 ---
@@ -225,8 +225,8 @@ embedder = "hash"                       # or "ollama" (see below)
 ```
 
 Without a `registry` only projects you create in the tab exist. To try it first with invented
-data: `bolo library demo /tmp/bolo-demo` writes a made-up history and prints a `[library]` block;
-put it in a scratch file and run `bolo library sync --dry-run --config <file>`.
+data: `bolo library demo /tmp/bolo-demo` writes a made-up history and prints a `[library]` block
+(it refuses to overwrite an existing `history.jsonl` or `projects.md`); put it in a scratch file and run `bolo library sync --dry-run --config <file>`.
 
 The library runs as its own process (`bolo library serve`, started by the tab and gone after
 10 idle minutes), so a library fault cannot reach dictation. It talks to the dashboard over a
