@@ -35,6 +35,20 @@ impl PromptId {
         PromptId(id)
     }
 
+    /// The id of the `n`th identical row of a file, for rows that carry no Bolo id.
+    pub fn nth_occurrence(self, n: u32) -> Self {
+        if n == 0 {
+            return self;
+        }
+        let mut h = Sha256::new();
+        h.update(self.0);
+        h.update(n.to_le_bytes());
+        let digest = h.finalize();
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&digest[..16]);
+        PromptId(id)
+    }
+
     pub fn hex(&self) -> String {
         self.0.iter().map(|b| format!("{b:02x}")).collect()
     }

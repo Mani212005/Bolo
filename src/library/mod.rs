@@ -354,6 +354,9 @@ impl Library {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 waited += 1;
             }
+            if embed::dictation_busy(&self.paths.daemon_socket) {
+                return "skipped: dictating".to_string();
+            }
             if let Err(why) = embed::model_work_allowed(embed::free_bytes(&self.paths.dir)) {
                 return format!("skipped: {why}");
             }
@@ -771,6 +774,15 @@ pub fn dry_run(cfg: &LibraryConfig) -> anyhow::Result<SyncReport> {
 /// your own data, and for the tests. Returns the routers the list uses.
 pub fn write_demo(dir: &std::path::Path, seed: u64, n: usize) -> anyhow::Result<Vec<String>> {
     let s = fixture::generate(seed, n);
+    for name in ["history.jsonl", "projects.md"] {
+        let target = dir.join(name);
+        if target.symlink_metadata().is_ok() {
+            bail!(
+                "{} already exists; demo data is only written to a new or empty folder",
+                target.display()
+            );
+        }
+    }
     let newest = s.rows.iter().map(|r| r.ts).max().unwrap_or(0);
     let shift = now_secs().saturating_sub(newest + 600);
     let mut body = String::new();
@@ -817,4 +829,39 @@ pub fn eval_synthetic(seed: u64) -> eval::Report {
         &gold,
         &Weights::default(),
     ))
+}
+
+#[cfg(test)]
+mod demo_tests {
+    use super::write_demo;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("bl-demo-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn demo_writes_into_a_new_or_empty_folder() {
+        let dir = scratch("fresh").join("nested");
+        write_demo(&dir, 3, 40).unwrap();
+        assert!(dir.join("history.jsonl").metadata().unwrap().len() > 0);
+        assert!(dir.join("projects.md").metadata().unwrap().len() > 0);
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn demo_refuses_to_overwrite_either_existing_file_and_writes_nothing() {
+        for existing in ["history.jsonl", "projects.md"] {
+            let dir = scratch(existing);
+            std::fs::write(dir.join(existing), "mine").unwrap();
+            let err = write_demo(&dir, 3, 40).unwrap_err();
+            assert!(err.to_string().contains("already exists"), "{err}");
+            assert_eq!(std::fs::read_to_string(dir.join(existing)).unwrap(), "mine");
+            let others = std::fs::read_dir(&dir).unwrap().count();
+            assert_eq!(others, 1, "nothing else was written");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
 }

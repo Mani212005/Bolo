@@ -85,19 +85,20 @@ pub fn content_terms(text: &str) -> Vec<String> {
 fn list_marker_len(line: &str) -> Option<usize> {
     let t = line.trim_start();
     let lead = line.len() - t.len();
-    let mut chars = t.char_indices();
-    let (_, first) = chars.next()?;
-    if matches!(first, '-' | '*' | '•') && t[first.len_utf8()..].starts_with(char::is_whitespace)
-    {
-        return Some(lead + first.len_utf8() + 1);
+    let first = t.chars().next()?;
+    if matches!(first, '-' | '*' | '•') {
+        let space = t[first.len_utf8()..]
+            .chars()
+            .next()
+            .filter(|c| c.is_whitespace())?;
+        return Some(lead + first.len_utf8() + space.len_utf8());
     }
     if first.is_ascii_digit() {
         let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
         let rest = &t[digits..];
-        if (rest.starts_with('.') || rest.starts_with(')'))
-            && rest[1..].starts_with(char::is_whitespace)
-        {
-            return Some(lead + digits + 2);
+        if rest.starts_with('.') || rest.starts_with(')') {
+            let space = rest[1..].chars().next().filter(|c| c.is_whitespace())?;
+            return Some(lead + digits + 1 + space.len_utf8());
         }
     }
     None
@@ -727,6 +728,26 @@ mod tests {
             .collect();
         assert_eq!(named.len(), 3, "{named:?}");
         assert_eq!(named[1], "Thanks.");
+    }
+
+    #[test]
+    fn list_markers_followed_by_wide_whitespace_keep_the_item_text() {
+        for gap in ['\u{202F}', '\u{00A0}', '\u{3000}', ' '] {
+            let bullet = format!("-{gap}fix the failing importer test\n*{gap}update the docs page");
+            assert_eq!(
+                units(&bullet),
+                vec!["fix the failing importer test", "update the docs page"],
+                "bullet gap {gap:?}"
+            );
+            for close in ['.', ')'] {
+                let numbered = format!("1{close}{gap}fix the failing importer test\n12{close}{gap}update the docs page");
+                assert_eq!(
+                    units(&numbered),
+                    vec!["fix the failing importer test", "update the docs page"],
+                    "numbered gap {gap:?} {close:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -107,8 +107,22 @@ pub fn file_stamp(path: &Path) -> Option<Stamp> {
     })
 }
 
-fn row_id(source: &str, r: &HistoryRow) -> PromptId {
-    PromptId::derive_with_row_id(source, r.bolo_id.as_deref(), r.ts, &r.text)
+/// Each row with its id. A row repeated under the same Bolo id is one dictation
+/// written twice and is dropped; identical rows without an id are separate
+/// dictations and each keeps its own id.
+fn row_ids<'a>(source: &str, rows: &'a [HistoryRow]) -> Vec<(PromptId, &'a HistoryRow)> {
+    let mut count: HashMap<PromptId, u32> = HashMap::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let base = PromptId::derive_with_row_id(source, r.bolo_id.as_deref(), r.ts, &r.text);
+        let n = count.entry(base).or_default();
+        if r.bolo_id.is_some() && *n > 0 {
+            continue;
+        }
+        out.push((base.nth_occurrence(*n), r));
+        *n += 1;
+    }
+    out
 }
 
 fn in_window(ts: u64, windows: &[(u64, u64)]) -> bool {
@@ -137,11 +151,8 @@ pub fn ingest(
     let (rows, skipped) = read.unwrap_or_default();
     report.skipped = skipped;
     let mut seen: HashSet<PromptId> = HashSet::new();
-    for r in &rows {
-        let id = row_id(source, r);
-        if !seen.insert(id) {
-            continue; // the same dictation twice in the file
-        }
+    for (id, r) in row_ids(source, &rows) {
+        seen.insert(id);
         report.rows_seen += 1;
         let ignored = in_window(r.ts, windows);
         let stored = store.insert_prompt(&NewPrompt {
@@ -237,11 +248,8 @@ pub fn preview(
         ..Default::default()
     };
     let mut seen = HashSet::new();
-    for r in &rows {
-        let id = row_id(source, r);
-        if !seen.insert(id) {
-            continue;
-        }
+    for (id, r) in row_ids(source, &rows) {
+        seen.insert(id);
         report.rows_seen += 1;
         if stored_ids.contains(&id) {
             continue;
@@ -675,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_rows_and_rows_without_ids_collapse_by_content() {
+    fn a_row_repeated_under_one_bolo_id_is_one_dictation() {
         let dir = scratch("dup");
         let hist = dir.join("history.jsonl");
         std::fs::write(
@@ -694,6 +702,35 @@ mod tests {
         let mut store = Store::open(&dir.join("lib")).unwrap();
         let r = ingest(&mut store, "mac", &hist, 1, &[]).unwrap();
         assert_eq!((r.rows_seen, r.new, r.skipped), (2, 2, 1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn identical_rows_without_ids_are_kept_as_separate_dictations() {
+        let dir = scratch("legacy-dups");
+        let hist = dir.join("history.jsonl");
+        std::fs::write(
+            &hist,
+            concat!(
+                r#"{"ts":7,"text":"same dictation"}"#,
+                "\n",
+                r#"{"ts":7,"text":"same dictation"}"#,
+                "\n",
+                r#"{"ts":7,"text":"same dictation"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let (previewed, rep) = preview(None, "mac", &hist, &[]).unwrap();
+        assert_eq!((previewed.len(), rep.new), (3, 3));
+        let mut store = Store::open(&dir.join("lib")).unwrap();
+        let r = ingest(&mut store, "mac", &hist, 1, &[]).unwrap();
+        assert_eq!((r.rows_seen, r.new), (3, 3));
+        assert_eq!(store.live_prompts().unwrap().len(), 3);
+        let r = ingest(&mut store, "mac", &hist, 2, &[]).unwrap();
+        assert_eq!((r.rows_seen, r.new, r.newly_absent), (3, 0, 0));
+        let (previewed, rep) = preview(Some(&store), "mac", &hist, &[]).unwrap();
+        assert_eq!((previewed.len(), rep.new), (3, 0));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -252,6 +252,9 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 pub fn parse_date(s: &str) -> Option<u64> {
     let mut it = s.trim().split('-');
     let y: i64 = it.next()?.parse().ok()?;
+    if !(1970..=9999).contains(&y) {
+        return None;
+    }
     let m: u32 = it.next()?.parse().ok()?;
     let d: u32 = it.next()?.parse().ok()?;
     let leap = y.rem_euclid(4) == 0 && (y.rem_euclid(100) != 0 || y.rem_euclid(400) == 0);
@@ -883,5 +886,15 @@ mod date_tests {
         assert!(parse_date("2026-02-29").is_none());
         assert!(parse_date("2026-02-31").is_none());
         assert!(parse_date("2026-04-31").is_none());
+    }
+
+    #[test]
+    fn years_outside_the_supported_range_are_rejected_without_overflow() {
+        assert!(parse_date("300000000000-01-01").is_none());
+        assert!(parse_date("9223372036854775807-12-31").is_none());
+        assert!(parse_date("1969-12-31").is_none());
+        assert!(parse_date("10000-01-01").is_none());
+        assert!(parse_date("1970-01-01").is_some());
+        assert!(parse_date("9999-12-31").is_some());
     }
 }

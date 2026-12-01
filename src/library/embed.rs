@@ -162,10 +162,15 @@ impl OllamaEmbedder {
         rt.block_on(async {
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(2))
+                .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
                 .build()
                 .ok()?;
-            let body: serde_json::Value = client.get(url).send().await.ok()?.json().await.ok()?;
+            let resp = client.get(url).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let body: serde_json::Value = resp.json().await.ok()?;
             Some(body["models"].as_array()?.iter().any(|m| {
                 m["name"]
                     .as_str()
@@ -195,14 +200,17 @@ impl Embedder for OllamaEmbedder {
         let body: serde_json::Value = rt.block_on(async {
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(120))
+                .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
                 .build()?;
             let resp = client
                 .post(url)
                 .json(&serde_json::json!({ "model": model, "input": input }))
                 .send()
-                .await?
-                .error_for_status()?;
+                .await?;
+            if !resp.status().is_success() {
+                bail!("ollama answered {}", resp.status());
+            }
             anyhow::Ok(resp.json().await?)
         })?;
         let vectors = body["embeddings"]
@@ -448,6 +456,51 @@ mod tests {
         let f = free_bytes(&std::env::temp_dir()).unwrap();
         assert!(f > 0);
         assert!(free_bytes(std::path::Path::new("/definitely/not/here")).is_none());
+    }
+
+    fn serve_once(listener: std::net::TcpListener, reply: String) -> std::thread::JoinHandle<()> {
+        use std::io::{Read, Write};
+        std::thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = conn.read(&mut buf);
+                let _ = conn.write_all(reply.as_bytes());
+            }
+        })
+    }
+
+    #[test]
+    fn a_redirect_from_the_model_host_is_never_followed() {
+        for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+            for path_is_embed in [true, false] {
+                let trap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                trap.set_nonblocking(true).unwrap();
+                let trap_addr = trap.local_addr().unwrap();
+                let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let base =
+                    LoopbackUrl::parse(&format!("http://{}", host.local_addr().unwrap())).unwrap();
+                let server = serve_once(
+                    host,
+                    format!(
+                        "HTTP/1.1 {status}\r\nLocation: http://{trap_addr}/api/embed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                );
+                let e = OllamaEmbedder::new(base);
+                if path_is_embed {
+                    let err = e
+                        .embed(&["private prompt text".to_string()], EmbedKind::Document)
+                        .unwrap_err();
+                    assert!(format!("{err:#}").contains("30"), "{err:#}");
+                } else {
+                    assert!(!e.available());
+                }
+                server.join().unwrap();
+                assert!(
+                    matches!(trap.accept(), Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock),
+                    "the redirect target received a request ({status}, embed: {path_is_embed})"
+                );
+            }
+        }
     }
 
     #[test]
