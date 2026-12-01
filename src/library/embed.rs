@@ -340,19 +340,33 @@ pub fn model_work_allowed(free: Option<u64>) -> Result<(), String> {
 /// Whether Bolo is recording or transcribing right now, asked of the daemon's
 /// own socket. Model work waits while it is, so it never competes with dictation.
 pub fn dictation_busy(daemon_socket: &std::path::Path) -> bool {
+    matches!(
+        daemon_phase(daemon_socket).ok().flatten().as_deref(),
+        Some("recording" | "processing")
+    )
+}
+
+pub fn daemon_phase(daemon_socket: &std::path::Path) -> std::io::Result<Option<String>> {
     use std::io::{BufRead, BufReader, Write};
-    let Ok(mut conn) = std::os::unix::net::UnixStream::connect(daemon_socket) else {
-        return false;
+    let timeout = Some(std::time::Duration::from_millis(500));
+    let mut conn = match std::os::unix::net::UnixStream::connect(daemon_socket) {
+        Ok(conn) => conn,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
     };
-    let _ = conn.set_read_timeout(Some(std::time::Duration::from_millis(500)));
-    if writeln!(conn, "status").is_err() {
-        return false;
-    }
+    conn.set_read_timeout(timeout)?;
+    conn.set_write_timeout(timeout)?;
+    writeln!(conn, "status")?;
     let mut reply = String::new();
-    if BufReader::new(conn).read_line(&mut reply).is_err() {
-        return false;
-    }
-    matches!(reply.trim(), "recording" | "processing")
+    BufReader::new(conn).read_line(&mut reply)?;
+    Ok(Some(reply.trim().to_string()))
 }
 
 #[cfg(test)]

@@ -298,6 +298,7 @@ pub struct UnitView {
 #[derive(Serialize, Clone, Debug)]
 pub struct PromptView {
     pub id: PromptId,
+    pub source: String,
     pub ts: u64,
     pub kind: String,
     pub duration_s: Option<f64>,
@@ -355,6 +356,7 @@ impl Engine {
             .collect();
         Some(PromptView {
             id: *id,
+            source: p.row.source.clone(),
             ts: p.row.ts,
             kind: p.row.kind.clone(),
             duration_s: p.row.duration_s,

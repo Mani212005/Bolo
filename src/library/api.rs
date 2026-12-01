@@ -100,7 +100,9 @@ fn route(
                 let report = super::dry_run(&lib.cfg)?;
                 ok(json!({ "dry_run": true, "report": report }))
             } else {
-                let started = lib.start_sync();
+                let started = lib.start_sync(super::SyncOptions {
+                    scheduled: v["scheduled"].as_bool() == Some(true),
+                });
                 ok(json!({ "started": started, "running": true }))
             }
         }
@@ -324,6 +326,96 @@ pub(crate) mod tests {
         assert_eq!(st["state"], "ready");
         assert!(st["last_sync"].is_number());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn imports_keep_their_source_and_reconcile_each_snapshot_independently() {
+        use std::fs;
+
+        let (lib, root) = synthetic_library("import", 40);
+        let imports = lib.paths.imports();
+        fs::create_dir(&imports).unwrap();
+        let linux = imports.join("linux-fleet.jsonl");
+        let spare = imports.join("spare.jsonl");
+        let ts = now_secs();
+        let lines: Vec<_> = (0..25)
+            .map(|i| {
+                json!({
+                    "id": format!("linux-{i}"),
+                    "ts": ts - i,
+                    "kind": "dictation",
+                    "text": format!("Imported fleet prompt number {i}."),
+                })
+            })
+            .map(|row| format!("{row}\n"))
+            .collect();
+        // Duplicate one row within the snapshot. The same row from a different
+        // machine uses a different prompt ID.
+        fs::write(&linux, lines.concat() + &lines[0]).unwrap();
+        fs::write(&spare, &lines[0]).unwrap();
+        fs::write(imports.join("unreadable.jsonl"), [0xff]).unwrap();
+        fs::write(imports.join("upload.part"), &lines[1]).unwrap();
+        std::os::unix::fs::symlink(&spare, imports.join("linked.jsonl")).unwrap();
+        post(&lib, "/focus", json!({"on": true}));
+
+        let preview = post(&lib, "/sync", json!({"dry_run": true}));
+        assert_eq!(preview.status, 200);
+        assert_eq!(preview.body["report"]["ingest"]["new"], 66);
+        assert!(preview.body["report"]["ingest"]["reset"]
+            .as_str()
+            .unwrap()
+            .contains("import:unreadable: could not read import"));
+        assert_eq!(get(&lib, "/status")["prompts"], 0);
+        let sync = || lib.sync(SyncOptions::default()).unwrap();
+        assert_eq!(sync().ingest.new, 66);
+        assert_eq!(sync().ingest.new, 0);
+
+        let prompt = |source, i: usize| {
+            let id = PromptId::derive_with_row_id(
+                source,
+                Some(&format!("linux-{i}")),
+                ts - i as u64,
+                &format!("Imported fleet prompt number {i}."),
+            );
+            format!("/prompt/{id}")
+        };
+        let linux_first = prompt("import:linux-fleet", 0);
+        let spare_first = prompt("import:spare", 0);
+        assert_eq!(get(&lib, &linux_first)["source"], "import:linux-fleet");
+        assert_eq!(get(&lib, &spare_first)["source"], "import:spare");
+
+        fs::write(&linux, lines[1..].concat() + "{partially written").unwrap();
+        for _ in 0..2 {
+            let report = sync();
+            assert_eq!(report.ingest.purged, 0);
+            assert!(report.ingest.reset.unwrap().contains("unreadable rows"));
+        }
+        assert_eq!(get(&lib, &linux_first)["source"], "import:linux-fleet");
+
+        fs::write(&linux, lines[1..].concat()).unwrap();
+        assert_eq!(sync().ingest.newly_absent, 1);
+        assert_eq!(sync().ingest.purged, 1);
+        assert_eq!(handle(&lib, "GET", &linux_first, b"").status, 404);
+        assert_eq!(get(&lib, &spare_first)["source"], "import:spare");
+
+        fs::write(&linux, &lines[24]).unwrap();
+        let report = sync();
+        assert!(report.ingest.reset.unwrap().contains("import:linux-fleet"));
+        assert_eq!(sync().prompts, 65);
+        fs::remove_file(&linux).unwrap();
+        let report = sync();
+        assert!(report
+            .ingest
+            .reset
+            .unwrap()
+            .contains("history file is gone"));
+        assert_eq!(sync().prompts, 65);
+        assert_eq!(
+            get(&lib, &prompt("import:linux-fleet", 1))["source"],
+            "import:linux-fleet"
+        );
+        assert_eq!(get(&lib, &spare_first)["source"], "import:spare");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

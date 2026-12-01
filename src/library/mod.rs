@@ -23,6 +23,7 @@ mod fixture;
 mod label;
 mod owner;
 mod registry;
+mod schedule;
 mod search;
 mod server;
 mod store;
@@ -96,50 +97,37 @@ impl Paths {
     pub fn socket(&self) -> PathBuf {
         self.dir.join("library.sock")
     }
+
+    pub fn imports(&self) -> PathBuf {
+        self.dir.join("imports")
+    }
 }
 
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Copy, Debug)]
 pub struct SyncOptions {
-    pub dry_run: bool,
+    pub scheduled: bool,
+}
+
+impl SyncOptions {
+    fn defer_reason(self, paths: &Paths) -> Option<&'static str> {
+        self.scheduled
+            .then(|| schedule::skip_reason(&paths.daemon_socket))
+            .flatten()
+    }
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct SyncReport {
     pub dry_run: bool,
     pub at: u64,
-    pub ingest: IngestSummary,
+    pub ingest: corpus::IngestReport,
     pub prompts: usize,
     /// `off`, `done (N sentences)` or `skipped: <why>`.
     pub model_work: String,
     pub sealed_chapters: usize,
     pub summary: Option<engine::DryRun>,
-}
-
-#[derive(Serialize, Clone, Debug, Default)]
-pub struct IngestSummary {
-    pub rows_seen: usize,
-    pub skipped: usize,
-    pub new: usize,
-    pub ignored: usize,
-    pub newly_absent: usize,
-    pub purged: usize,
-    pub reappeared: usize,
-    pub reset: Option<String>,
-}
-
-impl From<corpus::IngestReport> for IngestSummary {
-    fn from(r: corpus::IngestReport) -> Self {
-        IngestSummary {
-            rows_seen: r.rows_seen,
-            skipped: r.skipped,
-            new: r.new,
-            ignored: r.ignored,
-            newly_absent: r.newly_absent,
-            purged: r.purged,
-            reappeared: r.reappeared,
-            reset: r.reset,
-        }
-    }
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<&'static str>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -268,33 +256,60 @@ impl Library {
     pub fn sync(&self, opts: SyncOptions) -> anyhow::Result<SyncReport> {
         let now = now_secs();
         let mut report = SyncReport {
-            dry_run: opts.dry_run,
             at: now,
             model_work: "off".into(),
             ..Default::default()
         };
-        if opts.dry_run {
-            return dry_run(&self.cfg);
+        let defer = || opts.defer_reason(&self.paths);
+        let Some(_lock) = Store::sync_lock(&self.paths.dir, opts.scheduled)? else {
+            report.deferred = Some("another library sync is running");
+            return Ok(report);
+        };
+        if let Some(reason) = defer() {
+            report.deferred = Some(reason);
+            return Ok(report);
         }
         {
             let mut store = self.store.lock().unwrap();
+            let sources = corpus::sources(&self.paths, Some(&store))?;
             store.prune_ignore_windows(now.saturating_sub(7 * engine::DAY))?;
             let windows = store.ignore_windows()?;
-            let ingest = corpus::ingest(&mut store, SOURCE, &self.paths.history, now, &windows)?;
-            report.ingest = ingest.into();
+            for source in sources {
+                let ingest = corpus::ingest(
+                    &mut store,
+                    &source.label,
+                    source.path.as_deref(),
+                    now,
+                    source.ignore_windows(&windows),
+                )?;
+                report.ingest.add_scan(&source.label, ingest);
+                if let Some(reason) = defer() {
+                    report.deferred = Some(reason);
+                    break;
+                }
+            }
         }
         self.reload(true)?;
-        report.model_work = self.model_work();
-        if report.model_work.starts_with("done") {
+        report.deferred = report.deferred.or_else(defer);
+        if let Some(reason) = report.deferred {
+            report.model_work = format!("skipped: {reason}");
+        } else {
+            report.model_work = self.model_work(opts, &mut report.deferred);
+        }
+        report.deferred = report.deferred.or_else(defer);
+        if report.deferred.is_none() && report.model_work.starts_with("done") {
             self.reload(true)?;
         }
         let engine = self.engine();
         report.prompts = engine.corpus.prompts.len();
+        report.deferred = report.deferred.or_else(defer);
         {
             let store = self.store.lock().unwrap();
-            report.sealed_chapters =
-                engine.seal_closed_chapters(&store, self.chapter_rule(), now)?;
-            store.set_meta("last_sync", &now.to_string())?;
+            if report.deferred.is_none() {
+                report.sealed_chapters =
+                    engine.seal_closed_chapters(&store, self.chapter_rule(), now)?;
+                store.set_meta("last_sync", &now.to_string())?;
+            }
             store.tighten_permissions()?;
         }
         Ok(report)
@@ -311,7 +326,7 @@ impl Library {
     /// Embeds sentences with the local model when it is on, there is room on disk and
     /// Bolo is not dictating. Always returns a one-line outcome, never an error: the
     /// library works without it.
-    fn model_work(&self) -> String {
+    fn model_work(&self, opts: SyncOptions, deferred: &mut Option<&'static str>) -> String {
         if self.embedder_mode() != "ollama" {
             return "off".to_string();
         }
@@ -349,13 +364,20 @@ impl Library {
         }
         let mut done = 0;
         for batch in todo.chunks(32) {
-            let mut waited = 0;
-            while embed::dictation_busy(&self.paths.daemon_socket) && waited < 600 {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                waited += 1;
-            }
-            if embed::dictation_busy(&self.paths.daemon_socket) {
-                return "skipped: dictating".to_string();
+            if opts.scheduled {
+                if let Some(reason) = opts.defer_reason(&self.paths) {
+                    *deferred = Some(reason);
+                    return format!("skipped: {reason}");
+                }
+            } else {
+                let mut waited = 0;
+                while embed::dictation_busy(&self.paths.daemon_socket) && waited < 600 {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    waited += 1;
+                }
+                if embed::dictation_busy(&self.paths.daemon_socket) {
+                    return "skipped: dictating".to_string();
+                }
             }
             if let Err(why) = embed::model_work_allowed(embed::free_bytes(&self.paths.dir)) {
                 return format!("skipped: {why}");
@@ -380,7 +402,7 @@ impl Library {
     }
 
     /// Runs a sync on its own thread; returns false if one is already running.
-    pub fn start_sync(self: &Arc<Self>) -> bool {
+    pub fn start_sync(self: &Arc<Self>, opts: SyncOptions) -> bool {
         {
             let mut st = self.sync_state.lock().unwrap();
             if st.running {
@@ -392,7 +414,11 @@ impl Library {
         }
         let lib = Arc::clone(self);
         std::thread::spawn(move || {
-            let result = lib.sync(SyncOptions::default());
+            let result = if opts.scheduled {
+                schedule::lower_thread_priority().and_then(|()| lib.sync(opts))
+            } else {
+                lib.sync(opts)
+            };
             let mut st = lib.sync_state.lock().unwrap();
             st.running = false;
             match result {
@@ -750,7 +776,8 @@ pub fn dry_run(cfg: &LibraryConfig) -> anyhow::Result<SyncReport> {
         Some(s) => s.ignore_windows()?,
         None => Vec::new(),
     };
-    let (rows, ingest) = corpus::preview(existing.as_ref(), SOURCE, &paths.history, &windows)?;
+    let sources = corpus::sources(&paths, existing.as_ref())?;
+    let (rows, ingest) = corpus::preview(existing.as_ref(), &sources, &windows)?;
     let owner = match &existing {
         Some(s) => owner::fold(&s.actions()?),
         None => OwnerState::default(),
@@ -761,11 +788,12 @@ pub fn dry_run(cfg: &LibraryConfig) -> anyhow::Result<SyncReport> {
     Ok(SyncReport {
         dry_run: true,
         at: now,
-        ingest: ingest.into(),
+        ingest,
         prompts: engine.corpus.prompts.len(),
         model_work: "off (dry run)".into(),
         sealed_chapters: 0,
         summary: Some(engine.dry_run_summary(now, 30)),
+        deferred: None,
     })
 }
 

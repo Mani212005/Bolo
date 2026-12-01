@@ -11,9 +11,75 @@
 
 use super::store::{Absence, NewPrompt, PromptRow, Store, STATE_IGNORED, STATE_LIVE, STATE_PURGED};
 use super::types::PromptId;
+use super::{Paths, SOURCE};
 use crate::userdata::{read_history_rows, HistoryRow};
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use anyhow::Context;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+const IMPORT_PREFIX: &str = "import:";
+
+pub struct Source {
+    pub label: String,
+    pub path: Option<PathBuf>,
+}
+
+impl Source {
+    pub fn ignore_windows<'a>(&self, windows: &'a [(u64, u64)]) -> &'a [(u64, u64)] {
+        if self.label == SOURCE {
+            windows
+        } else {
+            &[]
+        }
+    }
+}
+
+/// Discover new snapshots and keep scanning missing files for sources we already know.
+pub fn sources(paths: &Paths, store: Option<&Store>) -> anyhow::Result<Vec<Source>> {
+    let dir = paths.imports();
+    let entries = match dir.symlink_metadata() {
+        Ok(m) if m.is_dir() => Some(std::fs::read_dir(&dir)?),
+        Ok(_) => anyhow::bail!("{} must be a directory", dir.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("cannot inspect {}", dir.display())),
+    };
+    let mut imports = BTreeMap::new();
+    if let Some(store) = store {
+        for label in store.live_sources()? {
+            if label.starts_with(IMPORT_PREFIX) {
+                imports.insert(label, None);
+            }
+        }
+    }
+    for entry in entries.into_iter().flatten() {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        if let Some(stem) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_suffix(".jsonl"))
+            .filter(|stem| {
+                !stem.is_empty() && !stem.starts_with('.') && !stem.chars().any(char::is_control)
+            })
+        {
+            imports.insert(format!("{IMPORT_PREFIX}{stem}"), Some(path));
+        }
+    }
+    let local = Source {
+        label: SOURCE.to_string(),
+        path: Some(paths.history.clone()),
+    };
+    Ok(std::iter::once(local)
+        .chain(
+            imports
+                .into_iter()
+                .map(|(label, path)| Source { label, path }),
+        )
+        .collect())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
@@ -101,7 +167,7 @@ pub fn reconcile(
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, Debug, Default, Clone, PartialEq, Eq)]
 pub struct IngestReport {
     pub rows_seen: usize,
     pub skipped: usize,
@@ -113,13 +179,35 @@ pub struct IngestReport {
     pub reset: Option<String>,
 }
 
-pub fn file_stamp(path: &Path) -> Option<Stamp> {
+impl IngestReport {
+    pub fn add_scan(&mut self, source: &str, scan: Self) {
+        self.rows_seen += scan.rows_seen;
+        self.skipped += scan.skipped;
+        self.new += scan.new;
+        self.ignored += scan.ignored;
+        self.newly_absent += scan.newly_absent;
+        self.purged += scan.purged;
+        self.reappeared += scan.reappeared;
+        if let Some(why) = scan.reset {
+            let warnings = self.reset.get_or_insert_with(String::new);
+            if !warnings.is_empty() {
+                warnings.push('\n');
+            }
+            warnings.push_str(&format!("{source}: {why}"));
+        }
+    }
+}
+
+fn stamp(m: &std::fs::Metadata) -> Stamp {
     use std::os::unix::fs::MetadataExt;
-    let m = std::fs::metadata(path).ok()?;
-    Some(Stamp {
+    Stamp {
         size: m.len(),
         mtime: m.mtime() * 1_000_000_000 + m.mtime_nsec(),
-    })
+    }
+}
+
+pub fn file_stamp(path: &Path) -> Option<Stamp> {
+    std::fs::metadata(path).ok().as_ref().map(stamp)
 }
 
 /// Each row with its id. A row repeated under the same Bolo id is one dictation
@@ -152,27 +240,107 @@ fn read_source(path: &Path) -> anyhow::Result<Option<(Vec<HistoryRow>, usize)>> 
     }
 }
 
+#[derive(Default)]
+struct Snapshot {
+    rows: Vec<HistoryRow>,
+    skipped: usize,
+    stamp: Option<Stamp>,
+    warning: Option<String>,
+}
+
+fn snapshot(source: &str, path: Option<&Path>) -> anyhow::Result<Snapshot> {
+    let Some(path) = path else {
+        return Ok(Snapshot::default());
+    };
+    if source == SOURCE {
+        let stamp = file_stamp(path);
+        let (rows, skipped) = read_source(path)?.unwrap_or_default();
+        return Ok(Snapshot::new(rows, skipped, stamp, file_stamp(path)));
+    }
+    Ok(import_snapshot(path).unwrap_or_else(|e| Snapshot {
+        warning: Some(format!("could not read import: {e}")),
+        ..Default::default()
+    }))
+}
+
+impl Snapshot {
+    fn new(
+        rows: Vec<HistoryRow>,
+        skipped: usize,
+        before: Option<Stamp>,
+        after: Option<Stamp>,
+    ) -> Self {
+        Self {
+            rows,
+            skipped,
+            stamp: before,
+            warning: (before != after)
+                .then(|| "history changed during the scan and will be retried".into()),
+        }
+    }
+}
+
+fn import_snapshot(path: &Path) -> std::io::Result<Snapshot> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Open only regular snapshots. O_NONBLOCK also avoids hanging if a file was
+    // replaced with a pipe between discovery and open.
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            return Ok(Snapshot::default());
+        }
+        Err(e) => return Err(e),
+    };
+    let before = file.metadata()?;
+    if !before.is_file() {
+        return Ok(Snapshot::default());
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
+    let after = file.metadata()?;
+    let (rows, skipped) = crate::userdata::parse_history_rows(&content);
+    Ok(Snapshot::new(
+        rows,
+        skipped,
+        Some(stamp(&before)),
+        Some(stamp(&after)),
+    ))
+}
+
 /// Copies new rows into the store and applies the deletion rule.
 pub fn ingest(
     store: &mut Store,
     source: &str,
-    path: &Path,
+    path: Option<&Path>,
     now: u64,
     windows: &[(u64, u64)],
 ) -> anyhow::Result<IngestReport> {
-    let stamp = file_stamp(path);
-    let read = read_source(path)?;
-    let mut report = IngestReport::default();
-    let (rows, skipped) = read.unwrap_or_default();
-    report.skipped = skipped;
+    let Snapshot {
+        rows,
+        skipped,
+        stamp,
+        warning,
+    } = snapshot(source, path)?;
+    let mut report = IngestReport {
+        skipped,
+        ..Default::default()
+    };
+    if warning.is_some() {
+        report.reset = warning;
+        return Ok(report);
+    }
     // The prompts known before this pass: rows that arrive now must not count, or a
     // history replaced wholesale would look like a few deletions instead of a reset.
-    let known: Vec<PromptId> = store
-        .live_prompts()?
-        .into_iter()
-        .filter(|p| p.source == source)
-        .map(|p| p.id)
-        .collect();
+    let known = store.live_prompt_ids(source)?;
     let mut seen: HashSet<PromptId> = HashSet::new();
     for (id, r) in row_ids(source, &rows) {
         seen.insert(id);
@@ -198,6 +366,10 @@ pub fn ingest(
         }
     }
 
+    if source != SOURCE && skipped > 0 {
+        report.reset = Some("import contains unreadable rows and deletions were skipped".into());
+        return Ok(report);
+    }
     let absences = store.absences(source)?;
     let plan = reconcile(&known, &absences, &seen, stamp);
     let outcome;
@@ -260,12 +432,9 @@ pub fn ingest(
 /// rows (unsaved), and the report the deletion rule would produce.
 pub fn preview(
     store: Option<&Store>,
-    source: &str,
-    path: &Path,
+    sources: &[Source],
     windows: &[(u64, u64)],
 ) -> anyhow::Result<(Vec<PromptRow>, IngestReport)> {
-    let stamp = file_stamp(path);
-    let (rows, skipped) = read_source(path)?.unwrap_or_default();
     let mut prompts: Vec<PromptRow> = match store {
         Some(s) => s.live_prompts()?,
         None => Vec::new(),
@@ -274,18 +443,44 @@ pub fn preview(
         Some(s) => s.known_prompt_ids()?,
         None => HashSet::new(),
     };
+    let mut report = IngestReport::default();
+    for source in sources {
+        let scan = preview_source(store, source, windows, &stored_ids, &mut prompts)?;
+        report.add_scan(&source.label, scan);
+    }
+    prompts.sort_by_key(|p| (p.ts, p.rowid));
+    Ok((prompts, report))
+}
+
+fn preview_source(
+    store: Option<&Store>,
+    source: &Source,
+    windows: &[(u64, u64)],
+    stored_ids: &HashSet<PromptId>,
+    prompts: &mut Vec<PromptRow>,
+) -> anyhow::Result<IngestReport> {
+    let Snapshot {
+        rows,
+        skipped,
+        stamp,
+        warning,
+    } = snapshot(&source.label, source.path.as_deref())?;
     let mut report = IngestReport {
         skipped,
         ..Default::default()
     };
+    if warning.is_some() {
+        report.reset = warning;
+        return Ok(report);
+    }
     let mut seen = HashSet::new();
-    for (id, r) in row_ids(source, &rows) {
+    for (id, r) in row_ids(&source.label, &rows) {
         seen.insert(id);
         report.rows_seen += 1;
         if stored_ids.contains(&id) {
             continue;
         }
-        if in_window(r.ts, windows) {
+        if in_window(r.ts, source.ignore_windows(windows)) {
             report.ignored += 1;
             continue;
         }
@@ -293,7 +488,7 @@ pub fn preview(
         prompts.push(PromptRow {
             rowid: 0,
             id,
-            source: source.to_string(),
+            source: source.label.clone(),
             ts: r.ts,
             kind: r.kind.as_str().to_string(),
             text: r.text.clone(),
@@ -302,15 +497,11 @@ pub fn preview(
             redacted: false,
         });
     }
-    prompts.sort_by_key(|p| (p.ts, p.rowid));
-    if let Some(s) = store {
-        let known: Vec<PromptId> = s
-            .live_prompts()?
-            .into_iter()
-            .filter(|p| p.source == source)
-            .map(|p| p.id)
-            .collect();
-        match reconcile(&known, &s.absences(source)?, &seen, stamp) {
+    if source.label != SOURCE && skipped > 0 {
+        report.reset = Some("import contains unreadable rows and deletions were skipped".into());
+    } else if let Some(s) = store {
+        let known = s.live_prompt_ids(&source.label)?;
+        match reconcile(&known, &s.absences(&source.label)?, &seen, stamp) {
             Plan::Reset(why) => report.reset = Some(why),
             Plan::Apply {
                 mark,
@@ -323,13 +514,39 @@ pub fn preview(
             }
         }
     }
-    Ok((prompts, report))
+    Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn ingest(
+        store: &mut Store,
+        source: &str,
+        path: &Path,
+        now: u64,
+        windows: &[(u64, u64)],
+    ) -> anyhow::Result<IngestReport> {
+        super::ingest(store, source, Some(path), now, windows)
+    }
+
+    fn preview(
+        store: Option<&Store>,
+        source: &str,
+        path: &Path,
+        windows: &[(u64, u64)],
+    ) -> anyhow::Result<(Vec<PromptRow>, IngestReport)> {
+        super::preview(
+            store,
+            &[Source {
+                label: source.to_string(),
+                path: Some(path.to_path_buf()),
+            }],
+            windows,
+        )
+    }
 
     fn ids(n: usize) -> Vec<PromptId> {
         (0..n)

@@ -10,8 +10,9 @@ const USAGE: &str = "usage: bolo library <command>
 
   enable                   turn the library on in config.toml (shows the Library tab)
   disable                  turn it off again (your data is kept)
-  sync [--dry-run]         read Bolo's history into the library; --dry-run writes nothing
+  sync [--dry-run]         read local and imported history; --dry-run writes nothing
                            and shows how the labeller would do on your last 30 days
+  schedule enable|disable  install or remove the macOS background sync (every 30 min on AC)
   eval [--synthetic] [--tune]
                            measure the labeller against the prompts you labelled in Gold
                            mode (--synthetic: against a generated corpus instead)
@@ -34,9 +35,14 @@ pub fn run(args: &[String], config_path: &Path) -> anyhow::Result<()> {
         Some("disable") => set_enabled(config_path, false),
         Some("serve") => serve(config_path),
         Some("demo") => demo(rest.first().copied()),
+        Some("schedule") => match rest.first() {
+            Some(&"enable") => super::schedule::configure(true, config_path),
+            Some(&"disable") => super::schedule::configure(false, config_path),
+            _ => anyhow::bail!("usage: bolo library schedule enable|disable"),
+        },
         Some("sync") => {
             let cfg = Config::load(config_path)?;
-            sync(&cfg, flag("--dry-run"))
+            sync(&cfg, flag("--dry-run"), flag("--scheduled"))
         }
         Some("eval") => {
             let cfg = Config::load(config_path)?;
@@ -70,7 +76,7 @@ fn set_enabled(config_path: &Path, on: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn require_enabled(cfg: &Config) -> anyhow::Result<()> {
+pub(super) fn require_enabled(cfg: &Config) -> anyhow::Result<()> {
     if !cfg.library.enabled {
         anyhow::bail!("the library is off. Run `bolo library enable` (or set `enabled = true` under [library] in config.toml)");
     }
@@ -87,7 +93,7 @@ fn serve(config_path: &Path) -> anyhow::Result<()> {
         lib.paths.socket().display(),
         lib.engine().corpus.prompts.len()
     );
-    lib.start_sync();
+    lib.start_sync(SyncOptions::default());
     let idle = Duration::from_secs(cfg.library.idle_minutes.max(1) * 60);
     super::server::run(lib, listener, Some(idle));
     Ok(())
@@ -110,7 +116,9 @@ fn print_report(r: &SyncReport) {
         );
     }
     if let Some(why) = &i.reset {
-        println!("WARNING: {why} - the library kept everything");
+        for line in why.lines() {
+            println!("WARNING: {line}");
+        }
     }
     println!("prompts in library:    {}", r.prompts);
     if !r.dry_run {
@@ -132,18 +140,33 @@ fn print_report(r: &SyncReport) {
             println!("  {n:>5}  {label}");
         }
     }
+    if let Some(reason) = r.deferred {
+        println!("[library] scheduled sync deferred: {reason}");
+    }
 }
 
-fn sync(cfg: &Config, dry: bool) -> anyhow::Result<()> {
+fn sync(cfg: &Config, dry: bool, scheduled: bool) -> anyhow::Result<()> {
+    if scheduled {
+        anyhow::ensure!(!dry, "--scheduled cannot be used with --dry-run");
+        if !cfg.library.enabled {
+            println!("[library] scheduled sync skipped: library is disabled");
+            return Ok(());
+        }
+        let paths = super::Paths::from_config(&cfg.library);
+        if let Some(reason) = super::schedule::skip_reason(&paths.daemon_socket) {
+            println!("[library] scheduled sync deferred: {reason}");
+            return Ok(());
+        }
+    }
     let report = if dry {
         super::dry_run(&cfg.library)?
     } else {
         require_enabled(cfg)?;
-        if let Some(report) = sync_serving_instance(cfg)? {
+        if let Some(report) = sync_serving_instance(cfg, scheduled)? {
             print_sync_report(&report);
             return Ok(());
         }
-        Library::open(&cfg.library)?.sync(SyncOptions::default())?
+        Library::open(&cfg.library)?.sync(SyncOptions { scheduled })?
     };
     if dry {
         println!("DRY RUN - nothing was written.\n");
@@ -171,11 +194,16 @@ fn print_sync_report(v: &serde_json::Value) {
         );
     }
     if let Some(why) = v["ingest"]["reset"].as_str() {
-        println!("WARNING: {why} - the library kept everything");
+        for line in why.lines() {
+            println!("WARNING: {line}");
+        }
     }
     println!("prompts in library:    {}", v["prompts"]);
     println!("model work:            {}", v["model_work"]);
     println!("chapters sealed:       {}", v["sealed_chapters"]);
+    if let Some(reason) = v["deferred"].as_str() {
+        println!("[library] scheduled sync deferred: {reason}");
+    }
 }
 
 fn print_eval(label: &str, r: &super::eval::Report) {
@@ -238,12 +266,20 @@ fn eval(cfg: &Config, synthetic: bool, tune: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn sync_serving_instance(cfg: &Config) -> anyhow::Result<Option<serde_json::Value>> {
+fn sync_serving_instance(
+    cfg: &Config,
+    scheduled: bool,
+) -> anyhow::Result<Option<serde_json::Value>> {
     let socket = super::Paths::from_config(&cfg.library).socket();
     let request = |method: &str, path: &str, body: &[u8]| {
         super::client::request(&socket, method, path, body, Duration::from_secs(30))
     };
-    let (status, body) = match request("POST", "/sync", b"{}") {
+    let payload = if scheduled {
+        br#"{"scheduled":true}"#.as_slice()
+    } else {
+        b"{}"
+    };
+    let (status, body) = match request("POST", "/sync", payload) {
         Ok(reply) => reply,
         Err(e)
             if matches!(
@@ -343,6 +379,7 @@ fn status(cfg: &Config) -> anyhow::Result<()> {
     let paths = super::Paths::from_config(&cfg.library);
     println!("store:     {}", paths.dir.display());
     println!("history:   {}", paths.history.display());
+    println!("imports:   {}", paths.imports().display());
     println!(
         "registry:  {}",
         paths
