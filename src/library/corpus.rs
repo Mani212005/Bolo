@@ -21,6 +21,11 @@ pub struct Stamp {
     pub mtime: i64,
 }
 
+/// `Absence::syncs` of a prompt kept through a reset: it is never purged, and stays
+/// held (so a later sync of the same file does not treat it as a fresh deletion)
+/// until it reappears in the file.
+const HELD: u32 = 0;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Plan {
     /// Keep everything and warn: the source looks reset, not edited.
@@ -49,13 +54,23 @@ pub fn reconcile(
     if stamp.size == 0 {
         return Plan::Reset("the history file is empty; keeping every prompt".to_string());
     }
-    let missing: Vec<&PromptId> = known.iter().filter(|id| !seen.contains(id)).collect();
-    let limit = (known.len() / 5).max(20);
-    if !missing.is_empty() && (missing.len() == known.len() || missing.len() > limit) {
+    // Prompts kept through an earlier reset are no longer tracked: they neither count
+    // toward the rule nor are they ever purged.
+    let tracked: Vec<&PromptId> = known
+        .iter()
+        .filter(|id| absences.get(*id).is_none_or(|a| a.syncs != HELD))
+        .collect();
+    let missing: Vec<&PromptId> = tracked
+        .iter()
+        .copied()
+        .filter(|id| !seen.contains(*id))
+        .collect();
+    let limit = (tracked.len() / 5).max(20);
+    if !missing.is_empty() && (missing.len() == tracked.len() || missing.len() > limit) {
         return Plan::Reset(format!(
             "{} of {} known prompts vanished at once (limit {}); treating the history as reset and keeping them",
             missing.len(),
-            known.len(),
+            tracked.len(),
             limit
         ));
     }
@@ -150,6 +165,14 @@ pub fn ingest(
     let mut report = IngestReport::default();
     let (rows, skipped) = read.unwrap_or_default();
     report.skipped = skipped;
+    // The prompts known before this pass: rows that arrive now must not count, or a
+    // history replaced wholesale would look like a few deletions instead of a reset.
+    let known: Vec<PromptId> = store
+        .live_prompts()?
+        .into_iter()
+        .filter(|p| p.source == source)
+        .map(|p| p.id)
+        .collect();
     let mut seen: HashSet<PromptId> = HashSet::new();
     for (id, r) in row_ids(source, &rows) {
         seen.insert(id);
@@ -175,12 +198,6 @@ pub fn ingest(
         }
     }
 
-    let known: Vec<PromptId> = store
-        .live_prompts()?
-        .into_iter()
-        .filter(|p| p.source == source)
-        .map(|p| p.id)
-        .collect();
     let absences = store.absences(source)?;
     let plan = reconcile(&known, &absences, &seen, stamp);
     let outcome;
@@ -188,7 +205,21 @@ pub fn ingest(
     match plan {
         Plan::Reset(why) => {
             store.clear_all_absences(source)?;
-            missing_now = known.iter().filter(|id| !seen.contains(id)).count();
+            let stamp_now = stamp.unwrap_or(Stamp { size: 0, mtime: 0 });
+            let mut gone = 0;
+            for id in known.iter().filter(|id| !seen.contains(id)) {
+                store.set_absence(
+                    source,
+                    id,
+                    Absence {
+                        syncs: HELD,
+                        size: stamp_now.size,
+                        mtime: stamp_now.mtime,
+                    },
+                )?;
+                gone += 1;
+            }
+            missing_now = gone;
             outcome = "reset".to_string();
             report.reset = Some(why);
         }
@@ -532,6 +563,36 @@ mod tests {
     }
 
     #[test]
+    fn a_history_replaced_wholesale_is_a_reset_and_purges_nothing() {
+        let dir = scratch("replaced");
+        let hist = dir.join("history.jsonl");
+        let old: Vec<(u64, String)> = (0..10)
+            .map(|i| (1000 + i, format!("old prompt {i} about the harbor build")))
+            .collect();
+        let refs: Vec<(u64, &str)> = old.iter().map(|(t, x)| (*t, x.as_str())).collect();
+        write_history(&hist, &refs);
+        let mut store = Store::open(&dir.join("lib")).unwrap();
+        ingest(&mut store, "mac", &hist, 1, &[]).unwrap();
+
+        let fresh: Vec<(u64, String)> = (0..3)
+            .map(|i| (5000 + i, format!("fresh prompt {i} about the lantern app")))
+            .collect();
+        let refs: Vec<(u64, &str)> = fresh.iter().map(|(t, x)| (*t, x.as_str())).collect();
+        write_history(&hist, &refs);
+        let (_, report) = preview(Some(&store), "mac", &hist, &[]).unwrap();
+        assert!(report.reset.is_some());
+        let first = ingest(&mut store, "mac", &hist, 2, &[]).unwrap();
+        assert!(first.reset.is_some());
+        // the vanished prompts stay held: later syncs of the same file never purge them
+        for now in [3, 4, 5] {
+            let report = ingest(&mut store, "mac", &hist, now, &[]).unwrap();
+            assert_eq!((report.purged, report.newly_absent), (0, 0));
+            assert_eq!(store.live_prompts().unwrap().len(), 13);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_missing_history_file_never_purges_prompts_after_two_syncs() {
         let dir = scratch("missing-file");
         let hist = dir.join("history.jsonl");
@@ -648,7 +709,7 @@ mod tests {
         assert!(r.reset.is_some(), "{r:?}");
         write_history(&hist, &[(9000, "a brand new dictation after the clear")]);
         let r = ingest(&mut store, "mac", &hist, 8, &[]).unwrap();
-        assert!(r.reset.is_some(), "30 known rows vanished at once");
+        assert_eq!(r.purged, 0);
         assert_eq!(store.live_prompts().unwrap().len(), 31);
         std::fs::remove_dir_all(&dir).unwrap();
     }
