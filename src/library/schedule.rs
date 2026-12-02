@@ -38,7 +38,7 @@ pub fn lower_thread_priority() -> anyhow::Result<()> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn background_skip(on_ac: bool, daemon_socket: &Path) -> Option<&'static str> {
+pub(super) fn background_skip(on_ac: bool, daemon_socket: &Path) -> Option<&'static str> {
     if !on_ac {
         return Some("AC power is unavailable");
     }

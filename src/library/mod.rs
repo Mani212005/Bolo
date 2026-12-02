@@ -254,13 +254,21 @@ impl Library {
     // ---- sync ----
 
     pub fn sync(&self, opts: SyncOptions) -> anyhow::Result<SyncReport> {
+        let mut defer = || opts.defer_reason(&self.paths);
+        self.sync_with(opts, &mut defer)
+    }
+
+    fn sync_with(
+        &self,
+        opts: SyncOptions,
+        defer: &mut dyn FnMut() -> Option<&'static str>,
+    ) -> anyhow::Result<SyncReport> {
         let now = now_secs();
         let mut report = SyncReport {
             at: now,
             model_work: "off".into(),
             ..Default::default()
         };
-        let defer = || opts.defer_reason(&self.paths);
         let Some(_lock) = Store::sync_lock(&self.paths.dir, opts.scheduled)? else {
             report.deferred = Some("another library sync is running");
             return Ok(report);
@@ -289,20 +297,22 @@ impl Library {
                 }
             }
         }
-        self.reload(true)?;
-        report.deferred = report.deferred.or_else(defer);
+        if report.deferred.is_none() || report.ingest.purged > 0 {
+            self.reload(true)?;
+        }
+        report.deferred = report.deferred.or_else(&mut *defer);
         if let Some(reason) = report.deferred {
             report.model_work = format!("skipped: {reason}");
         } else {
-            report.model_work = self.model_work(opts, &mut report.deferred);
+            report.model_work = self.model_work(opts, defer, &mut report.deferred);
         }
-        report.deferred = report.deferred.or_else(defer);
+        report.deferred = report.deferred.or_else(&mut *defer);
         if report.deferred.is_none() && report.model_work.starts_with("done") {
             self.reload(true)?;
         }
         let engine = self.engine();
         report.prompts = engine.corpus.prompts.len();
-        report.deferred = report.deferred.or_else(defer);
+        report.deferred = report.deferred.or_else(&mut *defer);
         {
             let store = self.store.lock().unwrap();
             if report.deferred.is_none() {
@@ -326,7 +336,12 @@ impl Library {
     /// Embeds sentences with the local model when it is on, there is room on disk and
     /// Bolo is not dictating. Always returns a one-line outcome, never an error: the
     /// library works without it.
-    fn model_work(&self, opts: SyncOptions, deferred: &mut Option<&'static str>) -> String {
+    fn model_work(
+        &self,
+        opts: SyncOptions,
+        defer: &mut dyn FnMut() -> Option<&'static str>,
+        deferred: &mut Option<&'static str>,
+    ) -> String {
         if self.embedder_mode() != "ollama" {
             return "off".to_string();
         }
@@ -365,7 +380,7 @@ impl Library {
         let mut done = 0;
         for batch in todo.chunks(32) {
             if opts.scheduled {
-                if let Some(reason) = opts.defer_reason(&self.paths) {
+                if let Some(reason) = defer() {
                     *deferred = Some(reason);
                     return format!("skipped: {reason}");
                 }
@@ -891,5 +906,151 @@ mod demo_tests {
             assert_eq!(others, 1, "nothing else was written");
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod sync_defer_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn scheduled_sync_defers_mid_scan_without_rebuilding_engine_when_nothing_purged() {
+        let (lib, root) = api::tests::synthetic_library("defer-skip", 30);
+        let first = lib.sync(SyncOptions::default()).unwrap();
+        assert_eq!(first.prompts, 30);
+        let before_engine = lib.engine();
+
+        let ts = now_secs();
+        let extra_local = serde_json::json!({
+            "id": "local-new-1",
+            "ts": ts,
+            "kind": "dictation",
+            "text": "Fresh local prompt before defer.",
+        });
+        let mut history = std::fs::read_to_string(&lib.paths.history).unwrap();
+        history.push_str(&format!("{extra_local}\n"));
+        std::fs::write(&lib.paths.history, history).unwrap();
+
+        let imports = lib.paths.imports();
+        std::fs::create_dir_all(&imports).unwrap();
+        let extra_import: String = (0..2)
+            .map(|i| {
+                format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "id": format!("imp-{i}"),
+                        "ts": ts - 10 - i,
+                        "kind": "dictation",
+                        "text": format!("Imported prompt {i}."),
+                    })
+                )
+            })
+            .collect();
+        std::fs::write(imports.join("extra.jsonl"), extra_import).unwrap();
+
+        let socket = root.join("bolo.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let daemon = std::thread::spawn(move || {
+            for phase in ["idle", "recording"] {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut req = String::new();
+                BufReader::new(&conn).read_line(&mut req).unwrap();
+                assert_eq!(req, "status\n");
+                writeln!(conn, "{phase}").unwrap();
+            }
+        });
+
+        let mut defer = || schedule::background_skip(true, &socket);
+        let report = lib
+            .sync_with(SyncOptions { scheduled: true }, &mut defer)
+            .unwrap();
+        daemon.join().unwrap();
+
+        assert_eq!(report.deferred, Some("Bolo is dictating"));
+        assert_eq!(report.ingest.new, 1);
+        assert_eq!(report.ingest.purged, 0);
+        assert_eq!(report.model_work, "skipped: Bolo is dictating");
+        assert_eq!(report.prompts, 30);
+        assert!(Arc::ptr_eq(&before_engine, &lib.engine()));
+
+        let fg = lib.sync(SyncOptions::default()).unwrap();
+        assert_eq!(fg.deferred, None);
+        assert_eq!(fg.ingest.new, 2);
+        assert_eq!(fg.prompts, 33);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scheduled_sync_refreshes_engine_when_deferred_after_committed_purge() {
+        let (lib, root) = api::tests::synthetic_library("defer-purge", 30);
+        let ts = now_secs();
+        let imports = lib.paths.imports();
+        std::fs::create_dir_all(&imports).unwrap();
+        let import_path = imports.join("extra.jsonl");
+        let import_row = |i: u64| {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "id": format!("imp-{i}"),
+                    "ts": ts - 10 - i,
+                    "kind": "dictation",
+                    "text": format!("Imported prompt {i}."),
+                })
+            )
+        };
+        std::fs::write(&import_path, format!("{}{}", import_row(0), import_row(1))).unwrap();
+
+        let initial = lib.sync(SyncOptions::default()).unwrap();
+        assert_eq!(initial.prompts, 32);
+
+        let lines: Vec<String> = std::fs::read_to_string(&lib.paths.history)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        let removed: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        let purged_id = PromptId::derive_with_row_id(
+            SOURCE,
+            removed["id"].as_str(),
+            removed["ts"].as_u64().unwrap(),
+            removed["text"].as_str().unwrap(),
+        );
+        let url = format!("/prompt/{purged_id}");
+        assert_eq!(api::handle(&lib, "GET", &url, b"").status, 200);
+
+        std::fs::write(&lib.paths.history, format!("{}\n", lines[1..].join("\n"))).unwrap();
+        let mark = lib.sync(SyncOptions::default()).unwrap();
+        assert_eq!(mark.ingest.newly_absent, 1);
+        assert_eq!(mark.ingest.purged, 0);
+        assert_eq!(api::handle(&lib, "GET", &url, b"").status, 200);
+
+        std::fs::write(
+            &import_path,
+            format!("{}{}{}", import_row(0), import_row(1), import_row(2)),
+        )
+        .unwrap();
+
+        let missing_socket = root.join("no-daemon.sock");
+        let mut calls = 0usize;
+        let mut defer = || {
+            let on_ac = calls == 0;
+            calls += 1;
+            schedule::background_skip(on_ac, &missing_socket)
+        };
+        let report = lib
+            .sync_with(SyncOptions { scheduled: true }, &mut defer)
+            .unwrap();
+
+        assert_eq!(report.deferred, Some("AC power is unavailable"));
+        assert_eq!(report.ingest.purged, 1);
+        assert_eq!(report.ingest.new, 0);
+        assert_eq!(report.model_work, "skipped: AC power is unavailable");
+        assert_eq!(report.prompts, 31);
+        assert_eq!(api::handle(&lib, "GET", &url, b"").status, 404);
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
