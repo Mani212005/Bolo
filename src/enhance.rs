@@ -65,13 +65,13 @@ pub async fn enhance(cfg: &EnhanceConfig, text: &str) -> anyhow::Result<String> 
     let status = response.status();
     let body = response.text().await?;
     if !status.is_success() {
-        return Err(anyhow!("groq {status}: enhance failed\nraw body: {body}"));
+        return Err(anyhow!("groq {status}: enhance failed"));
     }
     let json: serde_json::Value =
         serde_json::from_str(&body).context("groq returned non-JSON body")?;
     let enhanced = json["choices"][0]["message"]["content"]
         .as_str()
-        .ok_or_else(|| anyhow!("no message content in groq response: {body}"))?
+        .ok_or_else(|| anyhow!("no message content in groq response"))?
         .trim()
         .to_string();
     eprintln!(

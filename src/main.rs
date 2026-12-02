@@ -2,6 +2,7 @@ mod audio;
 mod config;
 mod config_edit;
 mod daemon;
+mod daemon_log;
 mod enhance;
 mod events;
 mod format;
@@ -62,6 +63,9 @@ fn main() -> anyhow::Result<()> {
 
     match args.get(1).map(String::as_str) {
         Some("daemon") => {
+            if args.iter().any(|a| a == "--background-log") {
+                daemon_log::redirect().context("cannot open the Bolo daemon log")?;
+            }
             let cfg = Config::load(&config_path)?;
             return daemon::run(cfg, config_path);
         }
@@ -257,25 +261,7 @@ fn start_bolo(config_path: &std::path::Path) -> anyhow::Result<()> {
     let socket = daemon::socket_path();
     let daemon_up = || std::os::unix::net::UnixStream::connect(&socket).is_ok();
     if !daemon_up() {
-        let exe = std::env::current_exe()?;
-        let log_dir = userdata::config_dir();
-        let _ = std::fs::create_dir_all(&log_dir);
-        let log_path = log_dir.join("bolo-daemon.log");
-        let log_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .unwrap_or_else(|_| std::fs::File::create("/tmp/bolo-daemon.log").unwrap());
-        let err_file = log_file.try_clone()?;
-        std::process::Command::new(exe)
-            .arg("daemon")
-            .arg("--config")
-            .arg(config_path)
-            .stdin(std::process::Stdio::null())
-            .stdout(log_file)
-            .stderr(err_file)
-            .spawn()
-            .context("cannot start the bolo daemon")?;
+        spawn_background_daemon(config_path)?;
         for _ in 0..30 {
             if daemon_up() {
                 break;
@@ -285,7 +271,7 @@ fn start_bolo(config_path: &std::path::Path) -> anyhow::Result<()> {
         anyhow::ensure!(
             daemon_up(),
             "the bolo daemon did not come up; see {}",
-            log_path.display()
+            daemon_log::path().display()
         );
     }
     println!("hello Bolo!");
@@ -298,6 +284,16 @@ fn start_bolo(config_path: &std::path::Path) -> anyhow::Result<()> {
             pill::locate_helper().is_some()
         ))
     );
+    Ok(())
+}
+
+fn spawn_background_daemon(config_path: &std::path::Path) -> anyhow::Result<()> {
+    std::process::Command::new(std::env::current_exe()?)
+        .args(["daemon", "--background-log", "--config"])
+        .arg(config_path)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .context("cannot start the bolo daemon")?;
     Ok(())
 }
 
@@ -375,8 +371,7 @@ fn open_settings_app(port: u16) -> anyhow::Result<()> {
             .status()
             .is_ok_and(|s| s.success());
         if !managed {
-            let exe = std::env::current_exe()?;
-            std::process::Command::new(exe).arg("daemon").spawn()?;
+            spawn_background_daemon(&default_config_path())?;
         }
         for _ in 0..20 {
             if std::os::unix::net::UnixStream::connect(daemon::socket_path()).is_ok() {

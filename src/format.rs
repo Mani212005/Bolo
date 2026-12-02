@@ -580,6 +580,8 @@ enum Part {
 #[derive(Debug, Clone)]
 pub struct Plan {
     parts: Vec<Part>,
+    // (part index, source byte offset) for starts of later VAD pieces.
+    piece_breaks: Vec<(usize, usize)>,
     /// Texts behind each question slot, in slot order.
     questions: Vec<Question>,
     options: Options,
@@ -676,9 +678,19 @@ impl Plan {
     /// pastes (a URL, a name) flow together as prose; everything else is its
     /// own part.
     pub fn new(pieces: &[TranscriptPiece], options: Options) -> Self {
+        Self::with_piece_breaks(pieces, options, &[])
+    }
+
+    pub fn with_piece_breaks(
+        pieces: &[TranscriptPiece],
+        options: Options,
+        breaks_before: &[usize],
+    ) -> Self {
         let mut parts: Vec<Part> = Vec::new();
         let mut questions: Vec<Question> = Vec::new();
         let mut prose = String::new();
+        let mut piece_breaks = Vec::new();
+        let mut pending_break = false;
 
         let flush = |prose: &mut String, parts: &mut Vec<Part>, questions: &mut Vec<Question>| {
             let text = prose.trim().to_string();
@@ -704,10 +716,12 @@ impl Plan {
             });
         };
 
-        for piece in pieces {
-            match piece {
+        for (i, piece) in pieces.iter().enumerate() {
+            pending_break |= breaks_before.binary_search(&i).is_ok();
+            let start = match piece {
                 TranscriptPiece::Spoken(s) => {
-                    push_inline(&mut prose, crate::spoken_list::strip_stray_dash(s));
+                    push_inline(&mut prose, crate::spoken_list::strip_stray_dash(s))
+                        .map(|offset| (parts.len(), offset))
                 }
                 TranscriptPiece::Inserted(s) => {
                     let text = s.trim();
@@ -721,13 +735,18 @@ impl Plan {
                         Verdict::Prose
                     };
                     match verdict {
-                        Verdict::Prose if !multi_line => push_inline(&mut prose, text),
+                        Verdict::Prose if !multi_line => {
+                            push_inline(&mut prose, text).map(|offset| (parts.len(), offset))
+                        }
                         Verdict::Prose => {
                             flush(&mut prose, &mut parts, &mut questions);
+                            let start = parts.len();
                             parts.push(Part::Block(text.to_string()));
+                            Some((start, 0))
                         }
                         Verdict::Code => {
                             flush(&mut prose, &mut parts, &mut questions);
+                            let start = parts.len();
                             // Mostly code can still open or close with a
                             // sentence ("Here is the fix:"); keep that prose
                             // out of the code block.
@@ -735,9 +754,11 @@ impl Plan {
                                 Some(split) if !text.starts_with("```") => parts.extend(split),
                                 _ => parts.push(code_part(text)),
                             }
+                            Some((start, 0))
                         }
                         Verdict::Unsure => {
                             flush(&mut prose, &mut parts, &mut questions);
+                            let start = parts.len();
                             if let Some(split) = split_mixed(text) {
                                 parts.extend(split);
                             } else {
@@ -747,15 +768,21 @@ impl Plan {
                                     question: questions.len() - 1,
                                 });
                             }
+                            Some((start, 0))
                         }
                     }
                 }
+            };
+            if let Some(start) = start.filter(|_| pending_break) {
+                piece_breaks.push(start);
+                pending_break = false;
             }
         }
         flush(&mut prose, &mut parts, &mut questions);
 
         Self {
             parts,
+            piece_breaks,
             questions,
             options,
             pieces: pieces.len(),
@@ -770,6 +797,7 @@ impl Plan {
                 text: text.to_string(),
                 question: 0,
             }],
+            piece_breaks: Vec::new(),
             questions: vec![Question::IsCode(text.to_string())],
             options: Options {
                 smart_code: true,
@@ -947,8 +975,18 @@ impl Plan {
     /// Renders the final text. `answers` is None when Jev was skipped, failed
     /// or timed out; open questions then fall back to the local result.
     pub fn render(&self, answers: Option<&Answers>, style: CodeStyle) -> String {
-        let mut blocks: Vec<String> = Vec::new();
-        for part in &self.parts {
+        self.render_with_piece_breaks(answers, style).0
+    }
+
+    pub fn render_with_piece_breaks(
+        &self,
+        answers: Option<&Answers>,
+        style: CodeStyle,
+    ) -> (String, Vec<usize>) {
+        let mut text = String::new();
+        let mut breaks = Vec::new();
+        let mut marks = self.piece_breaks.iter().peekable();
+        for (i, part) in self.parts.iter().enumerate() {
             let block = match part {
                 Part::Prose {
                     text,
@@ -971,11 +1009,31 @@ impl Plan {
                     }
                 }
             };
-            if !block.is_empty() {
-                blocks.push(block);
+            let offsets =
+                std::iter::from_fn(|| marks.next_if(|(part, _)| *part == i).map(|(_, byte)| *byte));
+            if block.is_empty() {
+                offsets.for_each(drop);
+            } else {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                let start = text.len();
+                match part {
+                    Part::Prose { text: source, .. } => {
+                        breaks.extend(
+                            rendered_breaks(source, &block, offsets)
+                                .into_iter()
+                                .map(|n| start + n),
+                        );
+                    }
+                    _ => breaks.extend(offsets.map(|_| start)),
+                }
+                text.push_str(&block);
             }
         }
-        blocks.join("\n\n")
+        breaks.retain(|&offset| offset > 0);
+        breaks.dedup();
+        (text, breaks)
     }
 
     fn render_prose(
@@ -1062,15 +1120,94 @@ impl Plan {
     }
 }
 
-fn push_inline(prose: &mut String, text: &str) {
+fn push_inline(prose: &mut String, text: &str) -> Option<usize> {
     let text = text.trim();
     if text.is_empty() {
-        return;
+        return None;
     }
     if !prose.is_empty() {
         prose.push(' ');
     }
+    let offset = prose.len();
     prose.push_str(text);
+    Some(offset)
+}
+
+fn rendered_breaks(
+    source: &str,
+    rendered: &str,
+    offsets: impl Iterator<Item = usize>,
+) -> Vec<usize> {
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\S+").unwrap());
+    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\p{L}\p{M}\p{N}']+").unwrap());
+    static NUMBERED_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^\d+\. ").unwrap());
+
+    let offsets: Vec<_> = offsets.collect();
+    if offsets.is_empty() {
+        return Vec::new();
+    }
+    if source.split_whitespace().eq(rendered.split_whitespace()) {
+        // Paragraph formatting only changes whitespace.
+        return TOKEN
+            .find_iter(source)
+            .zip(TOKEN.find_iter(rendered))
+            .filter(|(before, _)| offsets.binary_search(&before.start()).is_ok())
+            .map(|(_, after)| after.start())
+            .collect();
+    }
+
+    // Lists remove spoken cues, add markup and may capitalize an item's first
+    // word. Match surviving words in order, skipping generated number markers.
+    let source_words: Vec<_> = WORD.find_iter(source).collect();
+    let mut markers = NUMBERED_MARKER.find_iter(rendered).peekable();
+    let rendered_words: Vec<_> = WORD
+        .find_iter(rendered)
+        .filter(|word| {
+            while markers.peek().is_some_and(|m| m.end() <= word.start()) {
+                markers.next();
+            }
+            markers.peek().is_none_or(|m| m.start() != word.start())
+        })
+        .collect();
+    let matches = |source: &regex::Match<'_>, rendered: &regex::Match<'_>| {
+        source.as_str().eq_ignore_ascii_case(rendered.as_str())
+    };
+    // A repeated word on either side of a cut can have several valid
+    // alignments. Keep a cut only if both directions place it at the same word.
+    let mut forward = source_words.iter();
+    let mut backward = source_words.iter().rev();
+    let earliest: Option<Vec<_>> = rendered_words
+        .iter()
+        .map(|word| {
+            forward
+                .find(|source| matches(source, word))
+                .map(|m| m.start())
+        })
+        .collect();
+    let latest: Option<Vec<_>> = rendered_words
+        .iter()
+        .rev()
+        .map(|word| {
+            backward
+                .find(|source| matches(source, word))
+                .map(|m| m.start())
+        })
+        .collect();
+    let (Some(earliest), Some(mut latest)) = (earliest, latest) else {
+        return Vec::new();
+    };
+    latest.reverse();
+    offsets
+        .into_iter()
+        .filter_map(|offset| {
+            let i = earliest.partition_point(|&start| start < offset);
+            if i == latest.partition_point(|&start| start < offset) {
+                rendered_words.get(i).map(|word| word.start())
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 fn code_part(text: &str) -> Part {
@@ -1460,6 +1597,18 @@ else:
         )];
         let plan = Plan::new(&pieces, options);
         assert!(!plan.render(None, CodeStyle::Fenced).contains("- [ ]"));
+    }
+
+    #[test]
+    fn speech_break_survives_removed_list_cue_and_unicode() {
+        let pieces = [
+            TranscriptPiece::Spoken("Make a todo list: First, buy café beans.".to_string()),
+            TranscriptPiece::Spoken("Second, call the bank.".to_string()),
+        ];
+        let plan = Plan::with_piece_breaks(&pieces, opts(), &[1]);
+        let (text, offsets) = plan.render_with_piece_breaks(None, CodeStyle::Fenced);
+        assert!(text.contains("- [ ] Buy café beans"), "{text}");
+        assert_eq!(offsets, vec![text.find("Call the bank").unwrap()]);
     }
 
     #[test]
