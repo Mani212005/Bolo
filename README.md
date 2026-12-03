@@ -123,7 +123,7 @@ bolo transcribe <file>   # Transcribe a local audio WAV file
 bolo events              # Print the live event stream (phase, mic level, outcome) as JSON lines
 bolo eval-format         # Score code detection on labeled cases (--jev compares Jev, --lists scores spoken lists)
 bolo split-preview       # Read text on stdin, print terminal paste pieces as JSON
-bolo library help        # Prompt library: enable, disable, sync [--dry-run], eval, status, export-actions, demo
+bolo library help        # Prompt library commands, including import sync and scheduling
 ```
 
 ---
@@ -226,7 +226,9 @@ embedder = "hash"                       # or "ollama" (see below)
 
 Without a `registry` only projects you create in the tab exist. To try it first with invented
 data: `bolo library demo /tmp/bolo-demo` writes a made-up history and prints a `[library]` block
-(it refuses to overwrite an existing `history.jsonl` or `projects.md`); put it in a scratch file and run `bolo library sync --dry-run --config <file>`.
+(it refuses to overwrite an existing `history.jsonl` or `projects.md`). Add the block to a
+scratch copy of Bolo's config, replacing any existing `[library]` block, and run
+`bolo library sync --dry-run --config <file>`.
 
 The library runs as its own process (`bolo library serve`, started by the tab and gone after
 10 idle minutes), so a library fault cannot reach dictation. It talks to the dashboard over a
@@ -236,12 +238,46 @@ Bolo's `history.jsonl` and never changes it.
 New history rows can record the frontmost app name and bundle identifier or Linux app class.
 Dictation rows can also include `piece_breaks`, the UTF-8 byte offsets in the saved text where
 later speech pieces start. Window titles are excluded. The library's current classifiers
-ignore these fields. Importing another machine's history by scp and a launchd-scheduled sync
-belong to slice 4. Original intent versus now, decisions with reasons, insights and PRD export
+ignore these fields. Original intent versus now, decisions with reasons, insights and PRD export
 belong to slice 2.
 
 The background daemon logs dictation length and timing to `~/.config/bolo/bolo-daemon.log`
 and rotates at 1 MiB, keeping one previous file as `bolo-daemon.log.1`.
+
+### Import history from another machine
+
+Copy that machine's `history.jsonl` into the library's `imports` directory whenever you want
+to refresh it. Use one filename ending in `.jsonl` per machine. `bolo library status` prints
+the imports path, including when you set a custom `[library].dir`.
+
+```bash
+imports_dir="$HOME/.local/share/bolo/library/imports"
+(umask 077 && mkdir -p "$imports_dir")
+(umask 077 && scp linux-fleet:~/.local/share/bolo/history.jsonl "$imports_dir/linux-fleet.part") &&
+  mv "$imports_dir/linux-fleet.part" "$imports_dir/linux-fleet.jsonl"
+bolo library sync
+```
+
+The temporary filename keeps sync from reading the file mid-transfer. Keep the same final
+filename on each copy to preserve prompt IDs and review decisions. The prompt view shows
+the machine label from that filename. A repeated copy deduplicates by prompt ID. Each
+source has its own deletion tracking. A single missing prompt is purged after two syncs
+see the same size and modification time. If a snapshot goes missing, becomes empty, or
+loses all known prompts or more than the greater of 20 prompts and 20%, sync keeps them
+and reports a reset for that source.
+
+### Schedule sync on macOS
+
+```bash
+bolo library schedule enable            # install the per-user LaunchAgent
+bolo library schedule disable           # unload and remove it
+```
+
+The schedule is opt-in and separate from `bolo library enable`. While you are logged in,
+launchd starts a low-priority sync every 30 minutes. It skips the tick on battery power,
+while Bolo is recording, paused, or transcribing, or while the library is disabled.
+It rechecks power and dictation between source scans and model batches. A skipped tick
+leaves the work for the next sync. Run `bolo library sync` for a manual refresh.
 
 Meaning-based search and similarity use a built-in hashing embedder by default (no download).
 For better ones install a small local model yourself (`ollama pull nomic-embed-text`, about

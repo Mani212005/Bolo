@@ -377,6 +377,7 @@
     document.querySelectorAll(".scrim[data-prompt]").forEach((e) => e.remove());
     modalStack = modalStack.filter((m) => !m.el.dataset.prompt);
     const used = [...new Set(v.segments.map((s) => s.label))];
+    const importedFrom = v.source?.startsWith("import:") ? ` · ${v.source.slice("import:".length)}` : "";
     const text = h("div", { class: "ptext", id: "ptext" }, pieces(v).map((p) => {
       if (!p.seg) return h("span", { dataset: { b0: p.b0 } }, p.text);
       const s = p.seg;
@@ -394,7 +395,7 @@
       v.redacted ? " Some text was dropped because you marked it Noise." : "");
     const el = openModal("Prompt", [
       h("header", {},
-        h("div", {}, h("b", {}, fullFmt.format(D(v.ts))), h("span", { class: "muted" }, `  · ${v.kind}${v.duration_s ? ` · ${Math.round(v.duration_s)} s` : ""}`)),
+        h("div", {}, h("b", {}, fullFmt.format(D(v.ts))), h("span", { class: "muted" }, `  · ${v.kind}${v.duration_s ? ` · ${Math.round(v.duration_s)} s` : ""}${importedFrom}`)),
         h("button", { class: "btn", onclick: closeModal, "aria-label": "Close" }, "Close ", h("kbd", {}, "Esc"))),
       h("div", { class: "body" },
         h("div", { class: "legend" }, used.map((l) => h("span", { class: "opt" }, swatch(l), labelName(l)))),

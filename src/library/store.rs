@@ -10,6 +10,8 @@
 use super::types::{PromptId, Span};
 use anyhow::Context;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use std::fs::File;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -94,6 +96,7 @@ CREATE TABLE IF NOT EXISTS prompt (
     redacted INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS prompt_ts ON prompt(ts);
+CREATE INDEX IF NOT EXISTS live_prompt_source ON prompt(source) WHERE state = 0;
 CREATE VIRTUAL TABLE IF NOT EXISTS prompt_fts USING fts5(text, tokenize='trigram');
 CREATE TABLE IF NOT EXISTS source_presence (
     prompt_id BLOB NOT NULL,
@@ -225,6 +228,30 @@ impl Store {
         Ok(())
     }
 
+    /// Serialize scans across standalone CLI processes and the dashboard helper.
+    /// Closing the file releases the lock, including on process exit.
+    pub fn sync_lock(dir: &Path, nonblocking: bool) -> anyhow::Result<Option<File>> {
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join("sync.lock"))?;
+        let flags = libc::LOCK_EX | if nonblocking { libc::LOCK_NB } else { 0 };
+        loop {
+            // The lock file remains open while the returned guard is held.
+            if unsafe { libc::flock(lock.as_raw_fd(), flags) } == 0 {
+                return Ok(Some(lock));
+            }
+            let error = std::io::Error::last_os_error();
+            match error.kind() {
+                std::io::ErrorKind::Interrupted => continue,
+                std::io::ErrorKind::WouldBlock if nonblocking => return Ok(None),
+                _ => return Err(error.into()),
+            }
+        }
+    }
+
     pub fn meta(&self, key: &str) -> anyhow::Result<Option<String>> {
         Ok(self
             .conn
@@ -277,6 +304,27 @@ impl Store {
             .query_map([], |r| r.get::<_, Vec<u8>>(0))?
             .filter_map(|b| b.ok().and_then(|b| PromptId::from_bytes(&b)))
             .collect();
+        Ok(ids)
+    }
+
+    pub fn live_sources(&self) -> anyhow::Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT source FROM prompt WHERE state = 0")?;
+        let sources = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(sources)
+    }
+
+    pub fn live_prompt_ids(&self, source: &str) -> anyhow::Result<Vec<PromptId>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM prompt WHERE state = 0 AND source = ?1")?;
+        let ids = stmt
+            .query_map([source], |row| row.get::<_, Vec<u8>>(0))?
+            .map(|id| PromptId::from_bytes(&id?).context("invalid prompt id in the store"))
+            .collect::<anyhow::Result<_>>()?;
         Ok(ids)
     }
 

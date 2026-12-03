@@ -23,6 +23,7 @@ mod fixture;
 mod label;
 mod owner;
 mod registry;
+mod schedule;
 mod search;
 mod server;
 mod store;
@@ -96,50 +97,37 @@ impl Paths {
     pub fn socket(&self) -> PathBuf {
         self.dir.join("library.sock")
     }
+
+    pub fn imports(&self) -> PathBuf {
+        self.dir.join("imports")
+    }
 }
 
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Copy, Debug)]
 pub struct SyncOptions {
-    pub dry_run: bool,
+    pub scheduled: bool,
+}
+
+impl SyncOptions {
+    fn defer_reason(self, paths: &Paths) -> Option<&'static str> {
+        self.scheduled
+            .then(|| schedule::skip_reason(&paths.daemon_socket))
+            .flatten()
+    }
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct SyncReport {
     pub dry_run: bool,
     pub at: u64,
-    pub ingest: IngestSummary,
+    pub ingest: corpus::IngestReport,
     pub prompts: usize,
     /// `off`, `done (N sentences)` or `skipped: <why>`.
     pub model_work: String,
     pub sealed_chapters: usize,
     pub summary: Option<engine::DryRun>,
-}
-
-#[derive(Serialize, Clone, Debug, Default)]
-pub struct IngestSummary {
-    pub rows_seen: usize,
-    pub skipped: usize,
-    pub new: usize,
-    pub ignored: usize,
-    pub newly_absent: usize,
-    pub purged: usize,
-    pub reappeared: usize,
-    pub reset: Option<String>,
-}
-
-impl From<corpus::IngestReport> for IngestSummary {
-    fn from(r: corpus::IngestReport) -> Self {
-        IngestSummary {
-            rows_seen: r.rows_seen,
-            skipped: r.skipped,
-            new: r.new,
-            ignored: r.ignored,
-            newly_absent: r.newly_absent,
-            purged: r.purged,
-            reappeared: r.reappeared,
-            reset: r.reset,
-        }
-    }
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<&'static str>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -266,35 +254,72 @@ impl Library {
     // ---- sync ----
 
     pub fn sync(&self, opts: SyncOptions) -> anyhow::Result<SyncReport> {
+        let mut defer = || opts.defer_reason(&self.paths);
+        self.sync_with(opts, &mut defer)
+    }
+
+    fn sync_with(
+        &self,
+        opts: SyncOptions,
+        defer: &mut dyn FnMut() -> Option<&'static str>,
+    ) -> anyhow::Result<SyncReport> {
         let now = now_secs();
         let mut report = SyncReport {
-            dry_run: opts.dry_run,
             at: now,
             model_work: "off".into(),
             ..Default::default()
         };
-        if opts.dry_run {
-            return dry_run(&self.cfg);
+        let Some(_lock) = Store::sync_lock(&self.paths.dir, opts.scheduled)? else {
+            report.deferred = Some("another library sync is running");
+            return Ok(report);
+        };
+        if let Some(reason) = defer() {
+            report.deferred = Some(reason);
+            return Ok(report);
         }
         {
             let mut store = self.store.lock().unwrap();
+            let sources = corpus::sources(&self.paths, Some(&store))?;
             store.prune_ignore_windows(now.saturating_sub(7 * engine::DAY))?;
             let windows = store.ignore_windows()?;
-            let ingest = corpus::ingest(&mut store, SOURCE, &self.paths.history, now, &windows)?;
-            report.ingest = ingest.into();
+            for source in sources {
+                let ingest = corpus::ingest(
+                    &mut store,
+                    &source.label,
+                    source.path.as_deref(),
+                    now,
+                    source.ignore_windows(&windows),
+                )?;
+                report.ingest.add_scan(&source.label, ingest);
+                if let Some(reason) = defer() {
+                    report.deferred = Some(reason);
+                    break;
+                }
+            }
         }
-        self.reload(true)?;
-        report.model_work = self.model_work();
-        if report.model_work.starts_with("done") {
+        if report.deferred.is_none() || report.ingest.purged > 0 {
+            self.reload(true)?;
+        }
+        report.deferred = report.deferred.or_else(&mut *defer);
+        if let Some(reason) = report.deferred {
+            report.model_work = format!("skipped: {reason}");
+        } else {
+            report.model_work = self.model_work(opts, defer, &mut report.deferred);
+        }
+        report.deferred = report.deferred.or_else(&mut *defer);
+        if report.deferred.is_none() && report.model_work.starts_with("done") {
             self.reload(true)?;
         }
         let engine = self.engine();
         report.prompts = engine.corpus.prompts.len();
+        report.deferred = report.deferred.or_else(&mut *defer);
         {
             let store = self.store.lock().unwrap();
-            report.sealed_chapters =
-                engine.seal_closed_chapters(&store, self.chapter_rule(), now)?;
-            store.set_meta("last_sync", &now.to_string())?;
+            if report.deferred.is_none() {
+                report.sealed_chapters =
+                    engine.seal_closed_chapters(&store, self.chapter_rule(), now)?;
+                store.set_meta("last_sync", &now.to_string())?;
+            }
             store.tighten_permissions()?;
         }
         Ok(report)
@@ -311,7 +336,12 @@ impl Library {
     /// Embeds sentences with the local model when it is on, there is room on disk and
     /// Bolo is not dictating. Always returns a one-line outcome, never an error: the
     /// library works without it.
-    fn model_work(&self) -> String {
+    fn model_work(
+        &self,
+        opts: SyncOptions,
+        defer: &mut dyn FnMut() -> Option<&'static str>,
+        deferred: &mut Option<&'static str>,
+    ) -> String {
         if self.embedder_mode() != "ollama" {
             return "off".to_string();
         }
@@ -349,13 +379,20 @@ impl Library {
         }
         let mut done = 0;
         for batch in todo.chunks(32) {
-            let mut waited = 0;
-            while embed::dictation_busy(&self.paths.daemon_socket) && waited < 600 {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                waited += 1;
-            }
-            if embed::dictation_busy(&self.paths.daemon_socket) {
-                return "skipped: dictating".to_string();
+            if opts.scheduled {
+                if let Some(reason) = defer() {
+                    *deferred = Some(reason);
+                    return format!("skipped: {reason}");
+                }
+            } else {
+                let mut waited = 0;
+                while embed::dictation_busy(&self.paths.daemon_socket) && waited < 600 {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    waited += 1;
+                }
+                if embed::dictation_busy(&self.paths.daemon_socket) {
+                    return "skipped: dictating".to_string();
+                }
             }
             if let Err(why) = embed::model_work_allowed(embed::free_bytes(&self.paths.dir)) {
                 return format!("skipped: {why}");
@@ -380,7 +417,7 @@ impl Library {
     }
 
     /// Runs a sync on its own thread; returns false if one is already running.
-    pub fn start_sync(self: &Arc<Self>) -> bool {
+    pub fn start_sync(self: &Arc<Self>, opts: SyncOptions) -> bool {
         {
             let mut st = self.sync_state.lock().unwrap();
             if st.running {
@@ -392,7 +429,11 @@ impl Library {
         }
         let lib = Arc::clone(self);
         std::thread::spawn(move || {
-            let result = lib.sync(SyncOptions::default());
+            let result = if opts.scheduled {
+                schedule::lower_thread_priority().and_then(|()| lib.sync(opts))
+            } else {
+                lib.sync(opts)
+            };
             let mut st = lib.sync_state.lock().unwrap();
             st.running = false;
             match result {
@@ -750,7 +791,8 @@ pub fn dry_run(cfg: &LibraryConfig) -> anyhow::Result<SyncReport> {
         Some(s) => s.ignore_windows()?,
         None => Vec::new(),
     };
-    let (rows, ingest) = corpus::preview(existing.as_ref(), SOURCE, &paths.history, &windows)?;
+    let sources = corpus::sources(&paths, existing.as_ref())?;
+    let (rows, ingest) = corpus::preview(existing.as_ref(), &sources, &windows)?;
     let owner = match &existing {
         Some(s) => owner::fold(&s.actions()?),
         None => OwnerState::default(),
@@ -761,11 +803,12 @@ pub fn dry_run(cfg: &LibraryConfig) -> anyhow::Result<SyncReport> {
     Ok(SyncReport {
         dry_run: true,
         at: now,
-        ingest: ingest.into(),
+        ingest,
         prompts: engine.corpus.prompts.len(),
         model_work: "off (dry run)".into(),
         sealed_chapters: 0,
         summary: Some(engine.dry_run_summary(now, 30)),
+        deferred: None,
     })
 }
 
@@ -863,5 +906,151 @@ mod demo_tests {
             assert_eq!(others, 1, "nothing else was written");
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod sync_defer_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn scheduled_sync_defers_mid_scan_without_rebuilding_engine_when_nothing_purged() {
+        let (lib, root) = api::tests::synthetic_library("defer-skip", 30);
+        let first = lib.sync(SyncOptions::default()).unwrap();
+        assert_eq!(first.prompts, 30);
+        let before_engine = lib.engine();
+
+        let ts = now_secs();
+        let extra_local = serde_json::json!({
+            "id": "local-new-1",
+            "ts": ts,
+            "kind": "dictation",
+            "text": "Fresh local prompt before defer.",
+        });
+        let mut history = std::fs::read_to_string(&lib.paths.history).unwrap();
+        history.push_str(&format!("{extra_local}\n"));
+        std::fs::write(&lib.paths.history, history).unwrap();
+
+        let imports = lib.paths.imports();
+        std::fs::create_dir_all(&imports).unwrap();
+        let extra_import: String = (0..2)
+            .map(|i| {
+                format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "id": format!("imp-{i}"),
+                        "ts": ts - 10 - i,
+                        "kind": "dictation",
+                        "text": format!("Imported prompt {i}."),
+                    })
+                )
+            })
+            .collect();
+        std::fs::write(imports.join("extra.jsonl"), extra_import).unwrap();
+
+        let socket = root.join("bolo.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let daemon = std::thread::spawn(move || {
+            for phase in ["idle", "recording"] {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut req = String::new();
+                BufReader::new(&conn).read_line(&mut req).unwrap();
+                assert_eq!(req, "status\n");
+                writeln!(conn, "{phase}").unwrap();
+            }
+        });
+
+        let mut defer = || schedule::background_skip(true, &socket);
+        let report = lib
+            .sync_with(SyncOptions { scheduled: true }, &mut defer)
+            .unwrap();
+        daemon.join().unwrap();
+
+        assert_eq!(report.deferred, Some("Bolo is dictating"));
+        assert_eq!(report.ingest.new, 1);
+        assert_eq!(report.ingest.purged, 0);
+        assert_eq!(report.model_work, "skipped: Bolo is dictating");
+        assert_eq!(report.prompts, 30);
+        assert!(Arc::ptr_eq(&before_engine, &lib.engine()));
+
+        let fg = lib.sync(SyncOptions::default()).unwrap();
+        assert_eq!(fg.deferred, None);
+        assert_eq!(fg.ingest.new, 2);
+        assert_eq!(fg.prompts, 33);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn scheduled_sync_refreshes_engine_when_deferred_after_committed_purge() {
+        let (lib, root) = api::tests::synthetic_library("defer-purge", 30);
+        let ts = now_secs();
+        let imports = lib.paths.imports();
+        std::fs::create_dir_all(&imports).unwrap();
+        let import_path = imports.join("extra.jsonl");
+        let import_row = |i: u64| {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "id": format!("imp-{i}"),
+                    "ts": ts - 10 - i,
+                    "kind": "dictation",
+                    "text": format!("Imported prompt {i}."),
+                })
+            )
+        };
+        std::fs::write(&import_path, format!("{}{}", import_row(0), import_row(1))).unwrap();
+
+        let initial = lib.sync(SyncOptions::default()).unwrap();
+        assert_eq!(initial.prompts, 32);
+
+        let lines: Vec<String> = std::fs::read_to_string(&lib.paths.history)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        let removed: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        let purged_id = PromptId::derive_with_row_id(
+            SOURCE,
+            removed["id"].as_str(),
+            removed["ts"].as_u64().unwrap(),
+            removed["text"].as_str().unwrap(),
+        );
+        let url = format!("/prompt/{purged_id}");
+        assert_eq!(api::handle(&lib, "GET", &url, b"").status, 200);
+
+        std::fs::write(&lib.paths.history, format!("{}\n", lines[1..].join("\n"))).unwrap();
+        let mark = lib.sync(SyncOptions::default()).unwrap();
+        assert_eq!(mark.ingest.newly_absent, 1);
+        assert_eq!(mark.ingest.purged, 0);
+        assert_eq!(api::handle(&lib, "GET", &url, b"").status, 200);
+
+        std::fs::write(
+            &import_path,
+            format!("{}{}{}", import_row(0), import_row(1), import_row(2)),
+        )
+        .unwrap();
+
+        let missing_socket = root.join("no-daemon.sock");
+        let mut calls = 0usize;
+        let mut defer = || {
+            let on_ac = calls == 0;
+            calls += 1;
+            schedule::background_skip(on_ac, &missing_socket)
+        };
+        let report = lib
+            .sync_with(SyncOptions { scheduled: true }, &mut defer)
+            .unwrap();
+
+        assert_eq!(report.deferred, Some("AC power is unavailable"));
+        assert_eq!(report.ingest.purged, 1);
+        assert_eq!(report.ingest.new, 0);
+        assert_eq!(report.model_work, "skipped: AC power is unavailable");
+        assert_eq!(report.prompts, 31);
+        assert_eq!(api::handle(&lib, "GET", &url, b"").status, 404);
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
