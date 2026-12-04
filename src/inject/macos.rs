@@ -565,9 +565,18 @@ pub fn inject_macos_blocking(
 mod tests {
     use super::*;
     use crate::inject::restore::{ClipboardItem, ClipboardSnapshot, RestoreState};
-    use std::sync::Mutex;
+    use std::sync::{Mutex, MutexGuard};
 
     static CLIPBOARD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_live_paste_test() -> MutexGuard<'static, ()> {
+        assert_eq!(
+            std::env::var("BOLO_LIVE_PASTE_TESTS").as_deref(),
+            Ok("1"),
+            "Set BOLO_LIVE_PASTE_TESTS=1 with a scratch text field focused"
+        );
+        CLIPBOARD_TEST_LOCK.lock().unwrap()
+    }
 
     #[test]
     fn test_is_terminal_app_detection() {
@@ -1055,7 +1064,7 @@ mod tests {
     #[test]
     #[ignore = "sends a real Cmd+V to the frontmost app and replaces the clipboard"]
     fn test_inject_macos_blocking_soft_failure_on_missing_image() {
-        let _guard = CLIPBOARD_TEST_LOCK.lock().unwrap();
+        let _guard = lock_live_paste_test();
         // When image path does not exist, text paste still succeeds and function returns Ok(())
         let nonexistent = PathBuf::from("/tmp/nonexistent_screenshot_path_12345.png");
         let result = inject_macos_blocking(
@@ -1075,7 +1084,7 @@ mod tests {
     #[test]
     #[ignore = "sends a real Cmd+V to the frontmost app and replaces the clipboard"]
     fn test_inject_macos_blocking_with_real_image_and_restore() {
-        let _guard = CLIPBOARD_TEST_LOCK.lock().unwrap();
+        let _guard = lock_live_paste_test();
         use std::io::Write;
 
         // Create a real minimal valid 1x1 PNG file in temp dir
@@ -1128,7 +1137,7 @@ mod tests {
     #[test]
     #[ignore = "sends a real Cmd+V to the frontmost app and replaces the clipboard"]
     fn test_inject_macos_blocking_with_multiple_images_and_restore() {
-        let _guard = CLIPBOARD_TEST_LOCK.lock().unwrap();
+        let _guard = lock_live_paste_test();
         use std::io::Write;
 
         let temp_png1 = std::env::temp_dir().join(format!(
