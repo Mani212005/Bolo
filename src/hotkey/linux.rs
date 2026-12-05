@@ -341,7 +341,7 @@ mod tests {
             std::path::Path::new("/dev/null"),
             0,
             Arc::clone(&tap),
-            &|_| {},
+            &|_| false,
         );
         assert!(!tap.lock().unwrap().feed(1, key(KEY_RIGHTCTRL, 1, 100)));
         assert!(tap.lock().unwrap().feed(1, key(KEY_RIGHTCTRL, 0, 180)));
