@@ -281,22 +281,23 @@ class Lab:
 
 def hid_idle_seconds():
     """Seconds since the last real keyboard or pointer input."""
-    out = run(["ioreg", "-c", "IOHIDSystem", "-d", "4"]).stdout
-    for line in out.splitlines():
+    result = run(["ioreg", "-c", "IOHIDSystem", "-d", "4"])
+    if result.returncode:
+        raise RuntimeError("Could not read macOS HID idle time before clicking")
+    for line in result.stdout.splitlines():
         if "HIDIdleTime" in line:
             return int(line.split("=")[-1]) / 1e9
-    return 99.0
+    raise RuntimeError("macOS HID idle time was unavailable before clicking")
 
 
 def wait_for_quiet(seconds=2.0, timeout=90):
     """Do not fight someone who is using the Mac: wait for a quiet moment to click."""
-    end = time.time() + timeout
-    while time.time() < end:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
         if hid_idle_seconds() >= seconds:
-            return True
+            return
         time.sleep(0.25)
-    print("  note  the Mac was never idle; clicking anyway (results may be noise)")
-    return False
+    raise RuntimeError("The Mac stayed active; no click was sent")
 
 
 def front():

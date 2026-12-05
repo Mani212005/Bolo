@@ -1,0 +1,52 @@
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake libasound2-dev libclang-dev pkg-config
+      - name: Check desktop test isolation
+        run: |
+          python3 scripts/check_desktop_safety.py
+          python3 -m unittest discover -s scripts/pill-e2e
+      - name: Check Rust formatting
+        run: cargo fmt --check
+      - name: Test Rust
+        shell: bash
+        run: |
+          scratch="$(mktemp -d /tmp/bolo-ci.XXXXXX)"
+          trap 'rm -rf "$scratch"' EXIT
+          CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+            HOME="$scratch" TMPDIR="$scratch" cargo test --locked
+      - name: Check the macOS recording pill
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          scratch="$(mktemp -d /tmp/bolo-pill-ci.XXXXXX)"
+          trap 'rm -rf "$scratch"' EXIT
+          xcrun swiftc -typecheck -dump-ast src/ui/BoloPill.swift > "$scratch/pill.ast"
+          python3 scripts/check_desktop_safety.py --pill-ast "$scratch/pill.ast"
+          xcrun swiftc -O src/ui/BoloPill.swift -o "$scratch/bolo-pill" -framework Cocoa -framework QuartzCore
+          "$scratch/bolo-pill" --selftest
+          mkdir "$scratch/snapshots"
+          "$scratch/bolo-pill" --snapshot "$scratch/snapshots"
+          test -s "$scratch/snapshots/pill-states.png"
