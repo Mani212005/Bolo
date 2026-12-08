@@ -1,4 +1,6 @@
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeveloperAppProfile {
@@ -247,46 +249,150 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-pub fn replace_whole_phrase(source: &str, replacement: &str, text: &str) -> String {
+fn has_word_boundaries(text: &str, start: usize, end: usize) -> bool {
+    if let Some(c) = text[..start].chars().next_back() {
+        if is_word_char(c) {
+            return false;
+        }
+    }
+    if let Some(c) = text[end..].chars().next() {
+        if is_word_char(c) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Builds a single case-insensitive alternation regex from `(source, _)` pairs,
+/// sorted longest-first so longer terms (e.g. `postgresql`, `https`) win over
+/// shorter prefixes (`postgres`, `http`).
+fn compile_term_regex(terms: &[(&str, &str)]) -> regex::Regex {
+    let mut keys: Vec<&str> = terms.iter().map(|(s, _)| *s).collect();
+    keys.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    let body = keys
+        .into_iter()
+        .map(regex::escape)
+        .collect::<Vec<_>>()
+        .join("|");
+    regex::Regex::new(&format!("(?i){body}")).expect("static vocab regex")
+}
+
+static SPOKEN_ACRONYMS_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| compile_term_regex(SPOKEN_ACRONYMS));
+static SPOKEN_ACRONYMS_MAP: LazyLock<HashMap<&'static str, &'static str>> =
+    LazyLock::new(|| SPOKEN_ACRONYMS.iter().copied().collect());
+
+static DEV_TERMS_RE: LazyLock<regex::Regex> = LazyLock::new(|| compile_term_regex(DEV_TERMS));
+static DEV_TERMS_MAP: LazyLock<HashMap<&'static str, &'static str>> =
+    LazyLock::new(|| DEV_TERMS.iter().copied().collect());
+static AMBIGUOUS_SET: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| AMBIGUOUS_TERMS.iter().copied().collect());
+
+fn replace_whole_phrase_cow<'a>(source: &str, replacement: &str, text: &'a str) -> Cow<'a, str> {
     if source.is_empty() || text.is_empty() {
-        return text.to_string();
+        return Cow::Borrowed(text);
+    }
+
+    if source.is_ascii() {
+        let needle = source.as_bytes();
+        let hay = text.as_bytes();
+        if needle.len() > hay.len() {
+            return Cow::Borrowed(text);
+        }
+        let first_lo = needle[0].to_ascii_lowercase();
+        let first_hi = needle[0].to_ascii_uppercase();
+        let mut result: Option<String> = None;
+        let mut last_end = 0;
+        let mut i = 0;
+        let limit = hay.len() - needle.len();
+        while i <= limit {
+            let b = hay[i];
+            if (b == first_lo || b == first_hi)
+                && hay[i..i + needle.len()].eq_ignore_ascii_case(needle)
+                && text.is_char_boundary(i)
+                && text.is_char_boundary(i + needle.len())
+            {
+                let end = i + needle.len();
+                if has_word_boundaries(text, i, end) {
+                    let out = result.get_or_insert_with(|| String::with_capacity(text.len()));
+                    out.push_str(&text[last_end..i]);
+                    out.push_str(replacement);
+                    last_end = end;
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        return match result {
+            Some(mut out) => {
+                out.push_str(&text[last_end..]);
+                Cow::Owned(out)
+            }
+            None => Cow::Borrowed(text),
+        };
     }
 
     let pattern = format!("(?i){}", regex::escape(source));
     let Ok(re) = regex::Regex::new(&pattern) else {
-        return text.to_string();
+        return Cow::Borrowed(text);
     };
 
-    let mut result = String::with_capacity(text.len());
+    let mut result: Option<String> = None;
     let mut last_end = 0;
-
     for mat in re.find_iter(text) {
         let start = mat.start();
         let end = mat.end();
-
-        // Check character before start
-        let prev_char = text[..start].chars().next_back();
-        if let Some(c) = prev_char {
-            if is_word_char(c) {
-                continue;
-            }
+        if !has_word_boundaries(text, start, end) {
+            continue;
         }
-
-        // Check character after end
-        let next_char = text[end..].chars().next();
-        if let Some(c) = next_char {
-            if is_word_char(c) {
-                continue;
-            }
-        }
-
-        result.push_str(&text[last_end..start]);
-        result.push_str(replacement);
+        let out = result.get_or_insert_with(|| String::with_capacity(text.len()));
+        out.push_str(&text[last_end..start]);
+        out.push_str(replacement);
         last_end = end;
     }
 
-    result.push_str(&text[last_end..]);
-    result
+    match result {
+        Some(mut out) => {
+            out.push_str(&text[last_end..]);
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(text),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn replace_whole_phrase(source: &str, replacement: &str, text: &str) -> String {
+    replace_whole_phrase_cow(source, replacement, text).into_owned()
+}
+
+fn replace_with_compiled<'a>(
+    re: &regex::Regex,
+    text: &'a str,
+    mut lookup: impl FnMut(&str) -> Option<&'a str>,
+) -> Cow<'a, str> {
+    let mut result: Option<String> = None;
+    let mut last_end = 0;
+    for mat in re.find_iter(text) {
+        let start = mat.start();
+        let end = mat.end();
+        if !has_word_boundaries(text, start, end) {
+            continue;
+        }
+        if let Some(replacement) = lookup(mat.as_str()) {
+            let out = result.get_or_insert_with(|| String::with_capacity(text.len()));
+            out.push_str(&text[last_end..start]);
+            out.push_str(replacement);
+            last_end = end;
+        }
+    }
+    match result {
+        Some(mut out) => {
+            out.push_str(&text[last_end..]);
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(text),
+    }
 }
 
 pub fn clean_text(text: &str, app: Option<&ActiveApp>, user_terms: &[String]) -> String {
@@ -303,50 +409,60 @@ pub fn clean_text(text: &str, app: Option<&ActiveApp>, user_terms: &[String]) ->
         DeveloperAppProfile::Terminal | DeveloperAppProfile::Editor | DeveloperAppProfile::Ai
     );
 
-    let mut result = text.to_string();
-    let ambiguous_set: HashSet<&str> = AMBIGUOUS_TERMS.iter().copied().collect();
+    let mut current = Cow::Borrowed(text);
 
     // 1. Spoken acronyms (applied ONLY in dev apps)
     if is_dev_app {
-        for (source, replacement) in SPOKEN_ACRONYMS {
-            let actual_replacement = user_terms
+        let next = replace_with_compiled(&SPOKEN_ACRONYMS_RE, &current, |matched| {
+            let lower = matched.to_ascii_lowercase();
+            let (&source, &replacement) = SPOKEN_ACRONYMS_MAP.get_key_value(lower.as_str())?;
+            let actual = user_terms
                 .iter()
                 .find(|t| t.eq_ignore_ascii_case(replacement) || t.eq_ignore_ascii_case(source))
                 .map(|t| t.as_str())
                 .unwrap_or(replacement);
-            result = replace_whole_phrase(source, actual_replacement, &result);
+            Some(actual)
+        });
+        if let Cow::Owned(s) = next {
+            current = Cow::Owned(s);
         }
     }
 
-    // 2. Dev term casing
-    for (source, replacement) in DEV_TERMS {
-        let is_ambiguous = ambiguous_set.contains(source);
-        let user_entry = user_terms.iter().find(|t| t.eq_ignore_ascii_case(source));
-
-        // Skip ambiguous terms in general profile UNLESS user explicitly entered it in vocabulary.txt
-        if !is_dev_app && is_ambiguous && user_entry.is_none() {
-            continue;
+    // 2. Dev term casing (single precompiled multi-literal pass)
+    {
+        let next = replace_with_compiled(&DEV_TERMS_RE, &current, |matched| {
+            let lower = matched.to_ascii_lowercase();
+            let (&source, &replacement) = DEV_TERMS_MAP.get_key_value(lower.as_str())?;
+            let is_ambiguous = AMBIGUOUS_SET.contains(source);
+            let user_entry = user_terms.iter().find(|t| t.eq_ignore_ascii_case(source));
+            // Skip ambiguous terms in general profile UNLESS user explicitly entered it in vocabulary.txt
+            if !is_dev_app && is_ambiguous && user_entry.is_none() {
+                return None;
+            }
+            Some(user_entry.map(|t| t.as_str()).unwrap_or(replacement))
+        });
+        if let Cow::Owned(s) = next {
+            current = Cow::Owned(s);
         }
-
-        let actual_replacement = user_entry.map(|t| t.as_str()).unwrap_or(replacement);
-        result = replace_whole_phrase(source, actual_replacement, &result);
     }
 
-    // 3. User vocabulary terms that were not in DEV_TERMS
+    // 3. User vocabulary terms that were not in DEV_TERMS or SPOKEN_ACRONYMS
     for user_term in user_terms {
-        let lower = user_term.to_lowercase();
         let in_dev_terms = DEV_TERMS
             .iter()
-            .any(|(s, _)| s.eq_ignore_ascii_case(&lower));
+            .any(|(s, _)| s.eq_ignore_ascii_case(user_term));
         let in_acronyms = SPOKEN_ACRONYMS
             .iter()
-            .any(|(s, r)| s.eq_ignore_ascii_case(&lower) || r.eq_ignore_ascii_case(&lower));
+            .any(|(s, r)| s.eq_ignore_ascii_case(user_term) || r.eq_ignore_ascii_case(user_term));
         if !in_dev_terms && !in_acronyms {
-            result = replace_whole_phrase(&lower, user_term, &result);
+            let next = replace_whole_phrase_cow(user_term, user_term, &current);
+            if let Cow::Owned(s) = next {
+                current = Cow::Owned(s);
+            }
         }
     }
 
-    result
+    current.into_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -618,5 +734,93 @@ mod tests {
             detect_code_language("#!/bin/bash\necho 'hello world'"),
             Some("bash")
         );
+    }
+
+    #[test]
+    fn clean_text_matches_naive_regex_semantics_on_edge_cases() {
+        let dev_app = ActiveApp {
+            name: Some("Ghostty".to_string()),
+            bundle_id: Some("com.mitchellh.ghostty".to_string()),
+        };
+        let general_app = ActiveApp {
+            name: Some("Mail".to_string()),
+            bundle_id: Some("com.apple.mail".to_string()),
+        };
+        let user_terms = vec![
+            "NPM".to_string(),
+            "MyLib".to_string(),
+            "CaféJS".to_string(),
+            "rest".to_string(),
+        ];
+        let cases = [
+            "check postgresql vs postgres and https vs http",
+            "use nextjs and next.js with myswiftui and my-api and foo_api",
+            "run n p m install with mylib and caféjs over rest and ai",
+            "fluid audio with whisper and parakeet on macos and ios",
+            "plain prose with no tech terms at all",
+            "",
+        ];
+        for app in [Some(&dev_app), Some(&general_app), None] {
+            for terms in [&[][..], &user_terms[..]] {
+                for text in cases {
+                    // Reference sequential regex implementation
+                    let is_dev = matches!(
+                        DeveloperAppProfile::infer(
+                            app.and_then(|a| a.bundle_id.as_deref()),
+                            app.and_then(|a| a.name.as_deref()),
+                        ),
+                        DeveloperAppProfile::Terminal
+                            | DeveloperAppProfile::Editor
+                            | DeveloperAppProfile::Ai
+                    );
+                    let mut expected = text.to_string();
+                    let naive = |src: &str, rep: &str, txt: &str| {
+                        let re = regex::Regex::new(&format!("(?i){}", regex::escape(src))).unwrap();
+                        let mut out = String::with_capacity(txt.len());
+                        let mut last = 0;
+                        for m in re.find_iter(txt) {
+                            if has_word_boundaries(txt, m.start(), m.end()) {
+                                out.push_str(&txt[last..m.start()]);
+                                out.push_str(rep);
+                                last = m.end();
+                            }
+                        }
+                        out.push_str(&txt[last..]);
+                        out
+                    };
+                    if is_dev {
+                        for (s, r) in SPOKEN_ACRONYMS {
+                            let rep = terms
+                                .iter()
+                                .find(|t| t.eq_ignore_ascii_case(r) || t.eq_ignore_ascii_case(s))
+                                .map(|t| t.as_str())
+                                .unwrap_or(r);
+                            expected = naive(s, rep, &expected);
+                        }
+                    }
+                    for (s, r) in DEV_TERMS {
+                        let amb = AMBIGUOUS_TERMS.contains(s);
+                        let ue = terms.iter().find(|t| t.eq_ignore_ascii_case(s));
+                        if !is_dev && amb && ue.is_none() {
+                            continue;
+                        }
+                        expected = naive(s, ue.map(|t| t.as_str()).unwrap_or(r), &expected);
+                    }
+                    for ut in terms {
+                        let lower = ut.to_lowercase();
+                        let in_dev = DEV_TERMS
+                            .iter()
+                            .any(|(s, _)| s.eq_ignore_ascii_case(&lower));
+                        let in_acr = SPOKEN_ACRONYMS.iter().any(|(s, r)| {
+                            s.eq_ignore_ascii_case(&lower) || r.eq_ignore_ascii_case(&lower)
+                        });
+                        if !in_dev && !in_acr {
+                            expected = naive(&lower, ut, &expected);
+                        }
+                    }
+                    assert_eq!(clean_text(text, app, terms), expected, "text={text:?}");
+                }
+            }
+        }
     }
 }

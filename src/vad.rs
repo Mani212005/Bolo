@@ -66,6 +66,41 @@ impl State {
     }
 }
 
+/// Reusable VAD + resampler state held by the daemon's audio thread so
+/// starting a recording never pays ONNX session init or sinc-table setup.
+pub struct EndpointerResources {
+    vad: VoiceActivityDetector,
+    resampler: Option<(u32, StreamResampler)>,
+    resampled_buf: Vec<f32>,
+}
+
+impl EndpointerResources {
+    pub fn new() -> anyhow::Result<Self> {
+        let vad = VoiceActivityDetector::builder()
+            .sample_rate(PIPELINE_SAMPLE_RATE as i64)
+            .chunk_size(VAD_CHUNK_SIZE)
+            .build()
+            .context("failed to build Silero VAD")?;
+        Ok(Self {
+            vad,
+            resampler: None,
+            resampled_buf: Vec::with_capacity(2048),
+        })
+    }
+
+    fn prepare(&mut self, input_rate: u32) -> anyhow::Result<()> {
+        self.vad.reset();
+        self.resampled_buf.clear();
+        match self.resampler.as_mut() {
+            Some((rate, rs)) if *rate == input_rate => rs.reset(),
+            _ => {
+                self.resampler = Some((input_rate, StreamResampler::new(input_rate)?));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Runs the VAD endpointing loop until an endpoint is reached, then returns
 /// the utterance. Blocks; intended for a dedicated worker thread.
 ///
@@ -82,17 +117,38 @@ pub fn run_endpointer(
     endpointing: bool,
     on_level: &dyn Fn(f32, bool),
 ) -> anyhow::Result<Utterance> {
-    let mut vad = VoiceActivityDetector::builder()
-        .sample_rate(PIPELINE_SAMPLE_RATE as i64)
-        .chunk_size(VAD_CHUNK_SIZE)
-        .build()
-        .context("failed to build Silero VAD")?;
-    let mut resampler = StreamResampler::new(input_rate)?;
+    let mut resources = EndpointerResources::new()?;
+    run_endpointer_with(
+        audio_rx,
+        control_rx,
+        config,
+        input_rate,
+        endpointing,
+        on_level,
+        &mut resources,
+    )
+}
+
+/// Same as [`run_endpointer`], reusing pre-initialized VAD and resampler state.
+pub fn run_endpointer_with(
+    audio_rx: Receiver<Vec<f32>>,
+    control_rx: Receiver<Control>,
+    config: &VadConfig,
+    input_rate: u32,
+    endpointing: bool,
+    on_level: &dyn Fn(f32, bool),
+    resources: &mut EndpointerResources,
+) -> anyhow::Result<Utterance> {
+    resources.prepare(input_rate)?;
+    let vad = &mut resources.vad;
+    let resampler = &mut resources.resampler.as_mut().expect("resampler prepared").1;
+    let resampled_buf = &mut resources.resampled_buf;
 
     let preroll_samples = (config.preroll_ms * PIPELINE_SAMPLE_RATE as u64 / 1000) as usize;
-    let mut preroll: Vec<i16> = Vec::new(); // rolling, capped at preroll_samples
+    let mut preroll: Vec<i16> = Vec::with_capacity(preroll_samples + VAD_CHUNK_SIZE);
     let mut utterance: Vec<i16> = Vec::new();
-    let mut chunk_buf: Vec<i16> = Vec::new();
+    let mut chunk_buf: Vec<i16> = Vec::with_capacity(VAD_CHUNK_SIZE * 4);
+    let mut chunk_pos: usize = 0;
 
     let mut state = State::WaitingForSpeech;
     let mut speech_ms: u64 = 0;
@@ -165,16 +221,22 @@ pub fn run_endpointer(
                     return Ok(finish(StopReason::Force, native_samples, preroll, utterance, speech_ms, total_ms));
                 };
                 native_samples += native.len() as u64;
-                let resampled = resampler.process(&native)?;
-                chunk_buf.extend(resampled.iter().map(|&s| {
+                resampled_buf.clear();
+                resampler.process_into(&native, resampled_buf)?;
+                if chunk_pos == chunk_buf.len() {
+                    chunk_buf.clear();
+                    chunk_pos = 0;
+                }
+                chunk_buf.extend(resampled_buf.iter().map(|&s| {
                     (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
                 }));
 
-                while chunk_buf.len() >= VAD_CHUNK_SIZE {
-                    let chunk: Vec<i16> = chunk_buf.drain(..VAD_CHUNK_SIZE).collect();
-                    let prob = vad.predict(chunk.clone());
+                while chunk_buf.len() - chunk_pos >= VAD_CHUNK_SIZE {
+                    let chunk = &chunk_buf[chunk_pos..chunk_pos + VAD_CHUNK_SIZE];
+                    chunk_pos += VAD_CHUNK_SIZE;
+                    let prob = vad.predict(chunk.iter().copied());
                     let is_speech = prob > config.speech_threshold;
-                    on_level(crate::events::level_from_chunk(&chunk), is_speech);
+                    on_level(crate::events::level_from_chunk(chunk), is_speech);
                     chunks += 1;
                     total_ms += CHUNK_MS;
 
@@ -184,11 +246,11 @@ pub fn run_endpointer(
                             if is_speech {
                                 // Prepend preroll so the first word isn't clipped.
                                 utterance.append(&mut preroll);
-                                utterance.extend_from_slice(&chunk);
+                                utterance.extend_from_slice(chunk);
                                 state = State::Speaking;
                                 speech_ms += CHUNK_MS;
                             } else {
-                                preroll.extend_from_slice(&chunk);
+                                preroll.extend_from_slice(chunk);
                                 let excess = preroll.len().saturating_sub(preroll_samples);
                                 if excess > 0 {
                                     preroll.drain(..excess);
@@ -196,7 +258,7 @@ pub fn run_endpointer(
                             }
                         }
                         State::Speaking | State::TrailingSilence => {
-                            utterance.extend_from_slice(&chunk);
+                            utterance.extend_from_slice(chunk);
                             if is_speech {
                                 speech_ms += CHUNK_MS;
                                 silence_ms = 0;
@@ -224,6 +286,10 @@ pub fn run_endpointer(
                     if total_ms >= config.max_utterance_ms {
                         return Ok(finish(StopReason::MaxCap, native_samples, preroll, utterance, speech_ms, total_ms));
                     }
+                }
+                if chunk_pos >= VAD_CHUNK_SIZE * 8 {
+                    chunk_buf.drain(..chunk_pos);
+                    chunk_pos = 0;
                 }
             }
         }

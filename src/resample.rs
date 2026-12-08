@@ -12,12 +12,14 @@ const INPUT_CHUNK: usize = 1024;
 pub struct StreamResampler {
     inner: Option<SincFixedIn<f32>>, // None when input is already 16kHz
     pending: Vec<f32>,
+    pending_pos: usize,
+    scratch_out: [Vec<f32>; 1],
 }
 
 impl StreamResampler {
     pub fn new(input_rate: u32) -> anyhow::Result<Self> {
-        let inner = if input_rate == PIPELINE_SAMPLE_RATE {
-            None
+        let (inner, scratch_cap) = if input_rate == PIPELINE_SAMPLE_RATE {
+            (None, 0)
         } else {
             let params = SincInterpolationParameters {
                 sinc_len: 128,
@@ -26,35 +28,65 @@ impl StreamResampler {
                 oversampling_factor: 256,
                 window: WindowFunction::BlackmanHarris2,
             };
-            Some(
-                SincFixedIn::<f32>::new(
-                    PIPELINE_SAMPLE_RATE as f64 / input_rate as f64,
-                    2.0,
-                    params,
-                    INPUT_CHUNK,
-                    1,
-                )
-                .context("failed to create resampler")?,
+            let rs = SincFixedIn::<f32>::new(
+                PIPELINE_SAMPLE_RATE as f64 / input_rate as f64,
+                2.0,
+                params,
+                INPUT_CHUNK,
+                1,
             )
+            .context("failed to create resampler")?;
+            let max_out = rs.output_frames_max();
+            (Some(rs), max_out)
         };
         Ok(Self {
             inner,
-            pending: Vec::new(),
+            pending: Vec::with_capacity(INPUT_CHUNK * 2),
+            pending_pos: 0,
+            scratch_out: [vec![0.0; scratch_cap]],
         })
     }
 
-    /// Feed native-rate samples, get whatever 16kHz output is ready.
-    pub fn process(&mut self, input: &[f32]) -> anyhow::Result<Vec<f32>> {
-        let Some(resampler) = self.inner.as_mut() else {
-            return Ok(input.to_vec());
-        };
-        self.pending.extend_from_slice(input);
-        let mut out = Vec::new();
-        while self.pending.len() >= INPUT_CHUNK {
-            let chunk: Vec<f32> = self.pending.drain(..INPUT_CHUNK).collect();
-            let mut result = resampler.process(&[chunk], None)?;
-            out.append(&mut result[0]);
+    /// Resets internal filter delay and pending buffer so the resampler can be
+    /// reused across recordings without rebuilding the sinc table.
+    pub fn reset(&mut self) {
+        if let Some(rs) = self.inner.as_mut() {
+            rs.reset();
         }
+        self.pending.clear();
+        self.pending_pos = 0;
+    }
+
+    /// Feed native-rate samples and append any ready 16kHz output into `out`.
+    pub fn process_into(&mut self, input: &[f32], out: &mut Vec<f32>) -> anyhow::Result<()> {
+        let Some(resampler) = self.inner.as_mut() else {
+            out.extend_from_slice(input);
+            return Ok(());
+        };
+        if self.pending_pos == self.pending.len() {
+            self.pending.clear();
+            self.pending_pos = 0;
+        }
+        self.pending.extend_from_slice(input);
+        while self.pending.len() - self.pending_pos >= INPUT_CHUNK {
+            let slice = &self.pending[self.pending_pos..self.pending_pos + INPUT_CHUNK];
+            let (_used, written) =
+                resampler.process_into_buffer(&[slice], &mut self.scratch_out, None)?;
+            out.extend_from_slice(&self.scratch_out[0][..written]);
+            self.pending_pos += INPUT_CHUNK;
+        }
+        if self.pending_pos >= INPUT_CHUNK * 4 {
+            self.pending.drain(..self.pending_pos);
+            self.pending_pos = 0;
+        }
+        Ok(())
+    }
+
+    /// Feed native-rate samples, get whatever 16kHz output is ready.
+    #[allow(dead_code)]
+    pub fn process(&mut self, input: &[f32]) -> anyhow::Result<Vec<f32>> {
+        let mut out = Vec::new();
+        self.process_into(input, &mut out)?;
         Ok(out)
     }
 }
@@ -96,5 +128,23 @@ mod tests {
             (hz - 440.0).abs() < 5.0,
             "expected ~440Hz after resampling, measured {hz:.1}Hz"
         );
+    }
+
+    #[test]
+    fn reset_reuses_resampler_cleanly_across_sessions() {
+        let input: Vec<f32> = (0..48_000)
+            .map(|i| (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() as f32)
+            .collect();
+        let mut rs = StreamResampler::new(48_000).unwrap();
+        let mut first = Vec::new();
+        for chunk in input.chunks(512) {
+            rs.process_into(chunk, &mut first).unwrap();
+        }
+        rs.reset();
+        let mut second = Vec::new();
+        for chunk in input.chunks(512) {
+            rs.process_into(chunk, &mut second).unwrap();
+        }
+        assert_eq!(first, second);
     }
 }

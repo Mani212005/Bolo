@@ -3,13 +3,18 @@ use crate::stt::{SttProvider, Transcript};
 use anyhow::Context;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+};
 
 /// Local whisper.cpp backend. Audio never leaves the machine.
 pub struct WhisperStt {
     ctx: Arc<WhisperContext>,
+    /// Reused across utterances so we do not allocate/free ~240 MB of KV and
+    /// compute buffers on every dictation.
+    state: Arc<Mutex<Option<WhisperState>>>,
     model: String,
     language: String,
     threads: i32,
@@ -86,6 +91,64 @@ pub fn ensure_model_blocking(name: &str) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
+/// Picks a thread count that avoids scheduling ggml CPU barriers onto Apple
+/// Silicon efficiency cores (which slow down the whole barrier).
+fn optimal_whisper_threads() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        let mut pcores: i32 = 0;
+        let mut size = std::mem::size_of::<i32>();
+        // SAFETY: sysctlbyname writes at most `size` bytes into `pcores`.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"hw.perflevel0.physicalcpu".as_ptr(),
+                (&mut pcores as *mut i32).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && pcores > 0 {
+            return pcores;
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8) as i32
+}
+
+/// Decodes 16-bit PCM WAV bytes into normalized `f32` samples. Fast-paths the
+/// standard 44-byte PCM WAV layout Bolo produces and falls back to `hound` for
+/// WAVs with extra metadata chunks.
+fn wav_bytes_to_f32(wav_bytes: &[u8]) -> anyhow::Result<Vec<f32>> {
+    if wav_bytes.len() >= 44
+        && &wav_bytes[0..4] == b"RIFF"
+        && &wav_bytes[8..12] == b"WAVE"
+        && &wav_bytes[12..16] == b"fmt "
+        && u32::from_le_bytes(wav_bytes[16..20].try_into().unwrap()) == 16
+        && u16::from_le_bytes(wav_bytes[20..22].try_into().unwrap()) == 1
+        && u16::from_le_bytes(wav_bytes[34..36].try_into().unwrap()) == 16
+        && &wav_bytes[36..40] == b"data"
+    {
+        let data_len = u32::from_le_bytes(wav_bytes[40..44].try_into().unwrap()) as usize;
+        let end = 44usize.saturating_add(data_len).min(wav_bytes.len());
+        let pcm = &wav_bytes[44..end];
+        let mut samples = Vec::with_capacity(pcm.len() / 2);
+        const SCALE: f32 = 1.0 / 32768.0;
+        for pair in pcm.chunks_exact(2) {
+            samples.push(i16::from_le_bytes([pair[0], pair[1]]) as f32 * SCALE);
+        }
+        return Ok(samples);
+    }
+    let reader = hound::WavReader::new(std::io::Cursor::new(wav_bytes))?;
+    let samples: Vec<f32> = reader
+        .into_samples::<i16>()
+        .map(|s| s.map(|v| v as f32 / 32768.0))
+        .collect::<Result<_, _>>()?;
+    Ok(samples)
+}
+
 impl WhisperStt {
     pub fn new(cfg: &WhisperConfig, language: &str) -> anyhow::Result<Self> {
         let path = ensure_model_blocking(&cfg.model)?;
@@ -97,17 +160,17 @@ impl WhisperStt {
             ctx_params,
         )
         .with_context(|| format!("failed to load whisper model {}", path.display()))?;
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4) as i32;
+        let threads = optimal_whisper_threads();
         eprintln!(
-            "[whisper] model={} loaded in {}ms threads={}",
+            "[whisper] model={} loaded in {}ms threads={} gpu={}",
             cfg.model,
             t0.elapsed().as_millis(),
-            threads
+            threads,
+            cfg!(target_os = "macos")
         );
         Ok(Self {
             ctx: Arc::new(ctx),
+            state: Arc::new(Mutex::new(None)),
             model: cfg.model.clone(),
             language: language.to_string(),
             threads,
@@ -131,16 +194,13 @@ enum Decode {
 impl WhisperStt {
     async fn decode(&self, wav_bytes: Vec<u8>, mode: Decode) -> anyhow::Result<Transcript> {
         let ctx = Arc::clone(&self.ctx);
+        let state_slot = Arc::clone(&self.state);
         let model = self.model.clone();
         let language = self.language.clone();
         let threads = self.threads;
-        // whisper.cpp inference is CPU-bound and synchronous.
+        // whisper.cpp inference is compute-bound and synchronous.
         tokio::task::spawn_blocking(move || {
-            let reader = hound::WavReader::new(std::io::Cursor::new(wav_bytes))?;
-            let samples: Vec<f32> = reader
-                .into_samples::<i16>()
-                .map(|s| s.map(|v| v as f32 / 32768.0))
-                .collect::<Result<_, _>>()?;
+            let samples = wav_bytes_to_f32(&wav_bytes)?;
             let audio_s = samples.len() as f64 / crate::config::PIPELINE_SAMPLE_RATE as f64;
 
             let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
@@ -160,15 +220,22 @@ impl WhisperStt {
             params.set_print_timestamps(false);
 
             let t0 = Instant::now();
-            let mut state = ctx.create_state().context("whisper create_state failed")?;
+            let mut guard = state_slot.lock().unwrap();
+            let state = match guard.as_mut() {
+                Some(existing) => existing,
+                None => {
+                    let created = ctx.create_state().context("whisper create_state failed")?;
+                    guard.insert(created)
+                }
+            };
             state
                 .full(params, &samples)
                 .context("whisper inference failed")?;
             let latency_ms = t0.elapsed().as_millis();
 
             let n = state.full_n_segments();
-            let mut texts = Vec::new();
-            let mut segments = Vec::new();
+            let mut texts = Vec::with_capacity(n as usize);
+            let mut segments = Vec::with_capacity(n as usize);
             for i in 0..n {
                 let seg = state.get_segment(i).context("missing segment")?;
                 let seg_text = seg.to_str().context("segment text not utf8")?.to_string();
@@ -179,6 +246,7 @@ impl WhisperStt {
                 }));
                 texts.push(seg_text);
             }
+            drop(guard);
             let skipped_audio = skips_audio(&texts);
             let text = texts.concat().trim().to_string();
 
@@ -215,6 +283,20 @@ impl SttProvider for WhisperStt {
     async fn retranscribe(&self, wav_bytes: Vec<u8>) -> anyhow::Result<Transcript> {
         self.decode(wav_bytes, Decode::Plain).await
     }
+
+    fn warmup(&self) {
+        let mut guard = self.state.lock().unwrap();
+        if guard.is_none() {
+            let t0 = Instant::now();
+            match self.ctx.create_state() {
+                Ok(created) => {
+                    *guard = Some(created);
+                    eprintln!("[whisper] state warmed in {}ms", t0.elapsed().as_millis());
+                }
+                Err(e) => eprintln!("[whisper] background warmup failed: {e}"),
+            }
+        }
+    }
 }
 
 /// Whether a segment came back as punctuation only, such as the lone "," that
@@ -240,5 +322,24 @@ mod tests {
         assert!(skips_audio(&segs(&[" Okay.", " . ", " And then"])));
         assert!(!skips_audio(&segs(&[" Okay, so.", " And then - fine."])));
         assert!(!skips_audio(&[]));
+    }
+
+    #[test]
+    fn wav_bytes_to_f32_matches_hound_for_standard_wav() {
+        let pcm: Vec<i16> = vec![0, 1, -1, 16384, -16384, 32767, -32768];
+        let wav = crate::stt::groq::encode_wav_bytes(&pcm).unwrap();
+        let fast = wav_bytes_to_f32(&wav).unwrap();
+        let expected: Vec<f32> = hound::WavReader::new(std::io::Cursor::new(&wav))
+            .unwrap()
+            .into_samples::<i16>()
+            .map(|s| s.unwrap() as f32 / 32768.0)
+            .collect();
+        assert_eq!(fast, expected);
+    }
+
+    #[test]
+    fn optimal_whisper_threads_is_positive() {
+        let t = optimal_whisper_threads();
+        assert!(t >= 1);
     }
 }
