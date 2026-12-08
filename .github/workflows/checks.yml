@@ -5,31 +5,106 @@ on:
   push:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
 jobs:
-  tests:
-    name: Tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, ubuntu-24.04]
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      pill: ${{ steps.filter.outputs.pill }}
+      desktop_safety: ${{ steps.filter.outputs.desktop_safety }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Install Linux build libraries
-        if: runner.os == 'Linux'
+        with:
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake libasound2-dev libclang-dev pkg-config
+          rust=false
+          pill=false
+          desktop_safety=false
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+            rust=true
+            pill=true
+            desktop_safety=true
+          else
+            while IFS= read -r f; do
+              [ -n "$f" ] || continue
+              case "$f" in
+                Cargo.toml|Cargo.lock|config.toml|assets/sounds/*|.github/workflows/checks.yml)
+                  rust=true ;;
+                src/ui/BoloPill.swift|src/ui/BoloApp.swift)
+                  ;;
+                src/*)
+                  rust=true ;;
+              esac
+              case "$f" in
+                src/ui/BoloPill.swift|scripts/check_desktop_safety.py|scripts/pill-e2e/*|.github/workflows/checks.yml)
+                  pill=true ;;
+              esac
+              case "$f" in
+                scripts/*|src/ui/BoloPill.swift|.github/workflows/checks.yml)
+                  desktop_safety=true ;;
+              esac
+            done < <(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")
+          fi
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "pill=$pill" >> "$GITHUB_OUTPUT"
+          echo "desktop_safety=$desktop_safety" >> "$GITHUB_OUTPUT"
+
+  lint:
+    name: Lint & desktop safety
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.desktop_safety == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Check desktop test isolation
+        if: needs.changes.outputs.desktop_safety == 'true'
         run: |
           python3 scripts/check_desktop_safety.py
           python3 -m unittest discover -s scripts/pill-e2e
       - name: Check Rust formatting
+        if: needs.changes.outputs.rust == 'true'
         run: cargo fmt --check
+
+  test-ubuntu:
+    name: Tests (ubuntu-24.04)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install Linux build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake libasound2-dev libclang-dev pkg-config
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ubuntu-24.04
+      - name: Cache ONNX Runtime
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ${{ runner.os }}-ort-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ort-
+      - name: Build Rust tests
+        run: cargo test --locked --no-run
       - name: Test Rust
         shell: bash
         run: |
@@ -37,8 +112,41 @@ jobs:
           trap 'rm -rf "$scratch"' EXIT
           CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
             HOME="$scratch" TMPDIR="$scratch" cargo test --locked
+
+  test-macos:
+    name: Tests (macos-15)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.pill == 'true'
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Cache Rust build
+        if: needs.changes.outputs.rust == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: macos-15
+      - name: Cache ONNX Runtime
+        if: needs.changes.outputs.rust == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/ort.pyke.io
+          key: ${{ runner.os }}-ort-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ort-
+      - name: Build Rust tests
+        if: needs.changes.outputs.rust == 'true'
+        run: cargo test --locked --no-run
+      - name: Test Rust
+        if: needs.changes.outputs.rust == 'true'
+        shell: bash
+        run: |
+          scratch="$(mktemp -d /tmp/bolo-ci.XXXXXX)"
+          trap 'rm -rf "$scratch"' EXIT
+          CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+            HOME="$scratch" TMPDIR="$scratch" cargo test --locked
       - name: Check the macOS recording pill
-        if: runner.os == 'macOS'
+        if: needs.changes.outputs.pill == 'true'
         shell: bash
         run: |
           scratch="$(mktemp -d /tmp/bolo-pill-ci.XXXXXX)"
