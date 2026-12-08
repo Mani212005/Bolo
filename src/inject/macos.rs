@@ -28,6 +28,16 @@ static OSASCRIPT_SHIMMED: LazyLock<bool> =
     LazyLock::new(|| path_is_shimmed("osascript", "/usr/bin/osascript"));
 static PBCOPY_SHIMMED: LazyLock<bool> =
     LazyLock::new(|| path_is_shimmed("pbcopy", "/usr/bin/pbcopy"));
+static PBPASTE_SHIMMED: LazyLock<bool> =
+    LazyLock::new(|| path_is_shimmed("pbpaste", "/usr/bin/pbpaste"));
+
+pub fn pbcopy_is_shimmed() -> bool {
+    *PBCOPY_SHIMMED
+}
+
+pub fn pbpaste_is_shimmed() -> bool {
+    *PBPASTE_SHIMMED
+}
 
 pub const APPLESCRIPT_PASTE_CHORD: &str = r#"
     tell application "System Events"

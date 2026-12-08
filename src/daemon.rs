@@ -52,7 +52,9 @@ impl Injectors {
         {
             let text = text.to_owned();
             tokio::task::spawn_blocking(move || {
-                if crate::inject::restore::macos_pasteboard::set_string(&text) {
+                if !crate::inject::macos::pbcopy_is_shimmed()
+                    && crate::inject::restore::macos_pasteboard::set_string(&text)
+                {
                     return anyhow::Ok(());
                 }
                 let mut child = std::process::Command::new("pbcopy")
@@ -64,7 +66,8 @@ impl Injectors {
                     use std::io::Write;
                     stdin.write_all(text.as_bytes())?;
                 }
-                child.wait()?;
+                let status = child.wait()?;
+                anyhow::ensure!(status.success(), "pbcopy exited with {status}");
                 anyhow::Ok(())
             })
             .await??;
@@ -266,7 +269,20 @@ fn notify_result(cfg: &Config, body: &str) {
 fn read_clipboard() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        crate::inject::restore::macos_pasteboard::get_string().filter(|s| !s.trim().is_empty())
+        if !crate::inject::macos::pbpaste_is_shimmed() {
+            return crate::inject::restore::macos_pasteboard::get_string()
+                .filter(|s| !s.trim().is_empty());
+        }
+        let out = std::process::Command::new("pbpaste").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).to_string();
+        if s.trim().is_empty() {
+            None
+        } else {
+            Some(s)
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -2785,5 +2801,61 @@ mod tests {
             hub.publish(Event::Phase(Phase::Idle)); // the hub notices on its next write
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_clipboard_helpers_respect_path_shims() {
+        const CHILD: &str = "BOLO_TEST_CLIPBOARD_SHIM_CHILD";
+        const SHIMMED_READ: &str = "shimmed-pbpaste-value";
+        const SHIMMED_WRITE: &str = "shimmed-pbcopy-value";
+
+        if std::env::var_os(CHILD).is_some() {
+            let (_, _, cfg) = daemon_state();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut injectors = Injectors::new(&cfg);
+            runtime
+                .block_on(injectors.clipboard_inject(SHIMMED_WRITE))
+                .unwrap();
+            assert_eq!(read_clipboard().as_deref(), Some(SHIMMED_READ));
+            return;
+        }
+
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let home =
+            std::env::temp_dir().join(format!("bolo-clipboard-shim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir(&home).unwrap();
+        for (name, script) in [
+            ("pbcopy", "#!/bin/sh\n/bin/cat > \"$HOME/pbcopy.txt\"\n"),
+            ("pbpaste", &format!("#!/bin/sh\nprintf '%s' '{SHIMMED_READ}'\n")[..]),
+        ] {
+            let command = home.join(name);
+            std::fs::write(&command, script).unwrap();
+            std::fs::set_permissions(command, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon::tests::macos_clipboard_helpers_respect_path_shims",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", &home)
+            .env(
+                "PATH",
+                std::env::join_paths([home.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                    .unwrap(),
+            )
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(
+            std::fs::read_to_string(home.join("pbcopy.txt")).unwrap(),
+            SHIMMED_WRITE
+        );
+        std::fs::remove_dir_all(home).unwrap();
     }
 }
