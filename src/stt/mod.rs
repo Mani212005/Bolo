@@ -16,6 +16,10 @@ pub trait SttProvider: Send + Sync {
     async fn retranscribe(&self, wav_bytes: Vec<u8>) -> anyhow::Result<Transcript> {
         self.transcribe(wav_bytes).await
     }
+
+    /// Optional background warmup called after the daemon is listening (e.g.
+    /// pre-allocating Metal/KV inference state off the first-dictation path).
+    fn warmup(&self) {}
 }
 
 pub struct Transcript {

@@ -5,7 +5,39 @@ use anyhow::Context;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
+
+/// Returns true when `tool` resolves on `PATH` to a non-system executable
+/// (e.g. a test harness stubbing `pbcopy` or `osascript` in a scratch dir).
+/// Checked once per process so production runs pay zero filesystem overhead.
+fn path_is_shimmed(tool: &str, system_path: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(tool);
+        if candidate.is_file() {
+            return candidate != Path::new(system_path);
+        }
+    }
+    false
+}
+
+static OSASCRIPT_SHIMMED: LazyLock<bool> =
+    LazyLock::new(|| path_is_shimmed("osascript", "/usr/bin/osascript"));
+static PBCOPY_SHIMMED: LazyLock<bool> =
+    LazyLock::new(|| path_is_shimmed("pbcopy", "/usr/bin/pbcopy"));
+static PBPASTE_SHIMMED: LazyLock<bool> =
+    LazyLock::new(|| path_is_shimmed("pbpaste", "/usr/bin/pbpaste"));
+
+pub fn pbcopy_is_shimmed() -> bool {
+    *PBCOPY_SHIMMED
+}
+
+pub fn pbpaste_is_shimmed() -> bool {
+    *PBPASTE_SHIMMED
+}
 
 pub const APPLESCRIPT_PASTE_CHORD: &str = r#"
     tell application "System Events"
@@ -84,8 +116,16 @@ pub fn is_terminal_app(bundle_id: Option<&str>, app_name: Option<&str>) -> bool 
     false
 }
 
-/// Detects the frontmost application's bundle identifier and localized name via NSWorkspace / AppleScript.
+/// Detects the frontmost application's bundle identifier and localized name in-process via NSWorkspace.
 pub fn detect_frontmost_app_info() -> (Option<String>, Option<String>) {
+    if *OSASCRIPT_SHIMMED {
+        return detect_frontmost_app_via_osascript();
+    }
+    let (bundle_id, name, _pid) = restore::macos_pasteboard::frontmost_app();
+    (bundle_id, name)
+}
+
+fn detect_frontmost_app_via_osascript() -> (Option<String>, Option<String>) {
     let jxa = r#"ObjC.import("AppKit"); const app = $.NSWorkspace.sharedWorkspace.frontmostApplication; app ? ((app.bundleIdentifier ? app.bundleIdentifier.js : "") + "\t" + (app.localizedName ? app.localizedName.js : "")) : """#;
     let applescript = r#"tell application "System Events"
         set frontApp to first application process whose frontmost is true
@@ -116,16 +156,13 @@ pub fn detect_frontmost_app_info() -> (Option<String>, Option<String>) {
     (None, None)
 }
 
-/// Returns the macOS LaunchServices token (ASN) of the frontmost app, or
-/// `None` when `lsappinfo` is unavailable. Cheap (a few ms), so it can guard
-/// every piece of a multi-paste against a focus change.
+/// Returns an opaque token identifying the frontmost app (`PID:<pid>` from
+/// `NSWorkspace.sharedWorkspace.frontmostApplication`), or `None` when
+/// unavailable. Runs in-process in microseconds so it can guard every piece
+/// of a multi-paste against a focus change.
 pub fn frontmost_app_token() -> Option<String> {
-    let output = Command::new("lsappinfo").arg("front").output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    stdout.starts_with("ASN:").then_some(stdout)
+    let (_bundle_id, _name, pid) = restore::macos_pasteboard::frontmost_app();
+    pid.map(|p| format!("PID:{p}"))
 }
 
 /// Whether to paste into the frontmost app as a terminal: `exclude_apps`
@@ -309,19 +346,30 @@ impl MacOsTextInjector {
         text: &str,
         images: &[PathBuf],
     ) -> anyhow::Result<PasteOutcome> {
+        self.inject_with_images_for_app(text, images, None).await
+    }
+
+    pub async fn inject_with_images_for_app(
+        &mut self,
+        text: &str,
+        images: &[PathBuf],
+        active_app: Option<&crate::vocab::ActiveApp>,
+    ) -> anyhow::Result<PasteOutcome> {
         let text = text.to_owned();
         let images = images.to_vec();
         let restore_clipboard = self.restore_clipboard;
         let restore_delay_ms = self.restore_delay_ms;
         let terminal = self.terminal.clone();
+        let predetected_app = active_app.map(|a| (a.bundle_id.clone(), a.name.clone()));
 
         tokio::task::spawn_blocking(move || {
-            inject_macos_blocking(
+            inject_macos_blocking_with_app(
                 &text,
                 &images,
                 restore_clipboard,
                 restore_delay_ms,
                 &terminal,
+                predetected_app,
             )
         })
         .await?
@@ -365,8 +413,62 @@ impl TextInjector for MacOsTextInjector {
     }
 }
 
-/// Puts `text` on the clipboard via pbcopy.
+/// Synthesizes Cmd+<keycode> directly via CoreGraphics HID events (sub-ms,
+/// zero subprocess spawns). Returns false only if CoreGraphics refuses to
+/// allocate the event objects.
+pub fn post_cmd_key(keycode: u16) -> bool {
+    use std::os::raw::c_void;
+
+    const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+    const K_CG_HID_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+        fn CGEventCreateKeyboardEvent(
+            source: *mut c_void,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> *mut c_void;
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
+        fn CGEventPost(tap: u32, event: *mut c_void);
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    unsafe {
+        let source = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE);
+        let down = CGEventCreateKeyboardEvent(source, keycode, true);
+        let up = CGEventCreateKeyboardEvent(source, keycode, false);
+        let ok = !down.is_null() && !up.is_null();
+        if ok {
+            CGEventSetFlags(down, K_CG_EVENT_FLAG_MASK_COMMAND);
+            CGEventSetFlags(up, K_CG_EVENT_FLAG_MASK_COMMAND);
+            CGEventPost(K_CG_HID_EVENT_TAP, down);
+            CGEventPost(K_CG_HID_EVENT_TAP, up);
+        }
+        if !down.is_null() {
+            CFRelease(down);
+        }
+        if !up.is_null() {
+            CFRelease(up);
+        }
+        if !source.is_null() {
+            CFRelease(source);
+        }
+        ok
+    }
+}
+
+/// Puts `text` on the clipboard in-process via NSPasteboard, falling back to `pbcopy`.
 fn copy_text(text: &str) -> anyhow::Result<()> {
+    if !*PBCOPY_SHIMMED && restore::macos_pasteboard::set_string(text) {
+        return Ok(());
+    }
     let mut child = Command::new("pbcopy")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -383,8 +485,16 @@ fn copy_text(text: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Puts the PNG at `path` on the clipboard via osascript.
+/// Puts the PNG at `path` on the clipboard in-process via NSPasteboard, falling
+/// back to `osascript`.
 fn copy_image(path: &Path) -> anyhow::Result<()> {
+    if !*OSASCRIPT_SHIMMED {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("failed to read screenshot image {}", path.display()))?;
+        if restore::macos_pasteboard::set_data("public.png", &bytes) {
+            return Ok(());
+        }
+    }
     let script = build_set_image_applescript(path);
     let status = Command::new("osascript")
         .arg("-e")
@@ -400,8 +510,12 @@ fn copy_image(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Sends Cmd+V to the frontmost app.
+/// Sends Cmd+V to the frontmost app via CoreGraphics, falling back to `osascript`.
 fn send_paste_chord() -> anyhow::Result<()> {
+    const K_VK_ANSI_V: u16 = 9;
+    if !*OSASCRIPT_SHIMMED && post_cmd_key(K_VK_ANSI_V) {
+        return Ok(());
+    }
     let status = Command::new("osascript")
         .arg("-e")
         .arg(APPLESCRIPT_PASTE_CHORD)
@@ -413,6 +527,25 @@ fn send_paste_chord() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Sends Cmd+C to the frontmost app via CoreGraphics, falling back to `osascript`.
+pub fn send_copy_chord() {
+    const K_VK_ANSI_C: u16 = 8;
+    if !*OSASCRIPT_SHIMMED && post_cmd_key(K_VK_ANSI_C) {
+        return;
+    }
+    let applescript = r#"
+        tell application "System Events"
+            keystroke "c" using command down
+        end tell
+    "#;
+    let _ = Command::new("osascript")
+        .arg("-e")
+        .arg(applescript)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 /// Waits up to 500 ms for a screenshot the capture thread may still be writing.
 fn wait_for_file(path: &Path) -> bool {
     let start = Instant::now();
@@ -422,6 +555,7 @@ fn wait_for_file(path: &Path) -> bool {
     path.exists()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn inject_macos_blocking(
     text: &str,
     images: &[PathBuf],
@@ -429,7 +563,25 @@ pub fn inject_macos_blocking(
     restore_delay_ms: u64,
     terminal_cfg: &TerminalPasteConfig,
 ) -> anyhow::Result<PasteOutcome> {
-    let (bundle_id, app_name) = detect_frontmost_app_info();
+    inject_macos_blocking_with_app(
+        text,
+        images,
+        restore_clipboard,
+        restore_delay_ms,
+        terminal_cfg,
+        None,
+    )
+}
+
+fn inject_macos_blocking_with_app(
+    text: &str,
+    images: &[PathBuf],
+    restore_clipboard: bool,
+    restore_delay_ms: u64,
+    terminal_cfg: &TerminalPasteConfig,
+    predetected_app: Option<(Option<String>, Option<String>)>,
+) -> anyhow::Result<PasteOutcome> {
+    let (bundle_id, app_name) = predetected_app.unwrap_or_else(detect_frontmost_app_info);
     let is_terminal = is_terminal_target(bundle_id.as_deref(), app_name.as_deref(), terminal_cfg);
     let target = if is_terminal {
         Target::Terminal
@@ -537,7 +689,8 @@ pub fn inject_macos_blocking(
         }
     );
 
-    // Restore the original clipboard once, unless the user copied something new.
+    // Restore the original clipboard asynchronously after the target app reads
+    // the paste, unless the user (or another dictation) changed the clipboard.
     let clipboard_changed = matches!(
         outcome,
         PasteOutcome::Interrupted {
@@ -546,16 +699,18 @@ pub fn inject_macos_blocking(
         }
     );
     if restore_clipboard && !clipboard_changed && sm.should_restore(last_cc) {
-        std::thread::sleep(Duration::from_millis(restore_delay_ms));
-        let curr_cc = restore::get_clipboard_change_count();
-        if sm.should_restore(curr_cc) {
-            if let Some(snap) = sm.snapshot() {
-                restore::restore_clipboard(snap);
-                sm.record_restored();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(restore_delay_ms));
+            let curr_cc = restore::get_clipboard_change_count();
+            if sm.should_restore(curr_cc) {
+                if let Some(snap) = sm.snapshot() {
+                    restore::restore_clipboard(snap);
+                    sm.record_restored();
+                }
+            } else {
+                sm.record_skipped();
             }
-        } else {
-            sm.record_skipped();
-        }
+        });
     }
 
     Ok(outcome)

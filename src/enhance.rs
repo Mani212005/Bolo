@@ -1,6 +1,9 @@
 use crate::config::EnhanceConfig;
 use anyhow::{anyhow, Context};
+use std::sync::LazyLock;
 use std::time::Instant;
+
+static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
 
 const ENDPOINT: &str = "https://api.groq.com/openai/v1/chat/completions";
 
@@ -49,7 +52,7 @@ pub async fn enhance(cfg: &EnhanceConfig, text: &str) -> anyhow::Result<String> 
     let custom = crate::userdata::enhance_prompt();
     let system_prompt = custom.as_deref().unwrap_or(SYSTEM_PROMPT);
     let t0 = Instant::now();
-    let response = reqwest::Client::new()
+    let response = HTTP_CLIENT
         .post(ENDPOINT)
         .bearer_auth(&api_key)
         .json(&serde_json::json!({

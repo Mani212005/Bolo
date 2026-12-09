@@ -35,7 +35,7 @@ pub fn start_capture(tx: Sender<Vec<f32>>) -> anyhow::Result<(cpal::Stream, Capt
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => device.build_input_stream(
             &stream_config,
-            move |data: &[f32], _| send_mono(&tx, data.iter().copied(), channels),
+            move |data: &[f32], _| send_mono_slice(&tx, data, channels),
             err_fn,
             None,
         )?,
@@ -65,17 +65,23 @@ pub fn start_capture(tx: Sender<Vec<f32>>) -> anyhow::Result<(cpal::Stream, Capt
     Ok((stream, info))
 }
 
+/// Downmix interleaved f32 slice directly to mono in a single allocation.
+fn send_mono_slice(tx: &Sender<Vec<f32>>, data: &[f32], channels: usize) {
+    let mono = if channels <= 1 {
+        data.to_vec()
+    } else {
+        let inv = 1.0 / channels as f32;
+        let mut out = Vec::with_capacity(data.len() / channels);
+        for frame in data.chunks_exact(channels) {
+            out.push(frame.iter().sum::<f32>() * inv);
+        }
+        out
+    };
+    let _ = tx.send(mono);
+}
+
 /// Downmix interleaved samples to mono (average across channels) and send.
 fn send_mono(tx: &Sender<Vec<f32>>, samples: impl Iterator<Item = f32>, channels: usize) {
     let samples: Vec<f32> = samples.collect();
-    let mono: Vec<f32> = if channels <= 1 {
-        samples
-    } else {
-        samples
-            .chunks_exact(channels)
-            .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-            .collect()
-    };
-    // Receiver gone means we're shutting down; drop silently.
-    let _ = tx.send(mono);
+    send_mono_slice(tx, &samples, channels);
 }

@@ -43,10 +43,31 @@ fn default_config_path() -> PathBuf {
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    let cmd = args.get(1).map(String::as_str);
+    // Short socket/help CLI commands never read API keys, so skip parsing ~/.env.
+    let needs_env = !matches!(
+        cmd,
+        Some(
+            "toggle"
+                | "pause"
+                | "insert-last"
+                | "enhance"
+                | "status"
+                | "quick-splice"
+                | "copy-splice"
+                | "capture"
+                | "events"
+                | "split-preview"
+                | "--help"
+                | "-h"
+                | "help"
+        )
+    );
     // GROQ_API_KEY and the Jev keys come from the environment; fall back to ~/.env.
-    if std::env::var_os("GROQ_API_KEY").is_none()
-        || std::env::var_os("TYPESAFE_API_KEY").is_none()
-        || std::env::var_os("OPENROUTER_API_KEY").is_none()
+    if needs_env
+        && (std::env::var_os("GROQ_API_KEY").is_none()
+            || std::env::var_os("TYPESAFE_API_KEY").is_none()
+            || std::env::var_os("OPENROUTER_API_KEY").is_none())
     {
         if let Some(home) = std::env::var_os("HOME") {
             let _ = dotenvy::from_path(PathBuf::from(home).join(".env"));
@@ -1216,6 +1237,148 @@ mod regression_audit_tests {
                 dir.join("dictation_formatting_pipeline.json"),
                 serde_json::to_string_pretty(&evidence).unwrap(),
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod perf_bench {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "benchmark: run with `cargo test --release perf_bench -- --ignored --nocapture`"]
+    fn bench_pipeline_stages() {
+        let dev_app = crate::vocab::ActiveApp {
+            name: Some("Ghostty".to_string()),
+            bundle_id: Some("com.mitchellh.ghostty".to_string()),
+        };
+        let user_terms = vec![
+            "Groq".to_string(),
+            "Claude".to_string(),
+            "Bolo".to_string(),
+            "Neovim".to_string(),
+            "aideos".to_string(),
+        ];
+        let sample_prose = "So what I want you to do is check the github repo, run n p m install, \
+            update the postgresql schema for the rest api, and deploy the typescript and nextjs \
+            frontend with swiftui on macos. Also make sure json, yaml, toml, and grpc endpoints \
+            have tls enabled before we ship.";
+        let fmt_opts = crate::format::Options {
+            smart_code: true,
+            paragraphs: true,
+            list_cues: true,
+        };
+
+        // 1. vocab::clean_text
+        let iters = 100;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            black_box(crate::vocab::clean_text(
+                black_box(sample_prose),
+                Some(&dev_app),
+                &user_terms,
+            ));
+        }
+        let clean_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        // 2. format::Plan + render_with_piece_breaks
+        let pieces = vec![crate::vocab::TranscriptPiece::Spoken(
+            sample_prose.to_string(),
+        )];
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let plan = crate::format::Plan::with_piece_breaks(black_box(&pieces), fmt_opts, &[]);
+            black_box(plan.render_with_piece_breaks(None, crate::format::CodeStyle::Fenced));
+        }
+        let format_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+        // 3. StreamResampler::new(48000) + 10s audio resample
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            black_box(crate::resample::StreamResampler::new(48_000).unwrap());
+        }
+        let resampler_new_ms = t0.elapsed().as_secs_f64() * 1e3 / 10.0;
+
+        let audio_10s: Vec<f32> = (0..480_000)
+            .map(|i| (i as f32 * 0.01).sin() * 0.25)
+            .collect();
+        let mut rs = crate::resample::StreamResampler::new(48_000).unwrap();
+        let t0 = Instant::now();
+        for chunk in audio_10s.chunks(512) {
+            black_box(rs.process(chunk).unwrap());
+        }
+        let resample_10s_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        // 4. VoiceActivityDetector build (cold first, then warm)
+        let t0 = Instant::now();
+        let mut vad = voice_activity_detector::VoiceActivityDetector::builder()
+            .sample_rate(PIPELINE_SAMPLE_RATE as i64)
+            .chunk_size(crate::config::VAD_CHUNK_SIZE)
+            .build()
+            .unwrap();
+        let vad_cold_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            black_box(
+                voice_activity_detector::VoiceActivityDetector::builder()
+                    .sample_rate(PIPELINE_SAMPLE_RATE as i64)
+                    .chunk_size(crate::config::VAD_CHUNK_SIZE)
+                    .build()
+                    .unwrap(),
+            );
+        }
+        let vad_warm_ms = t0.elapsed().as_secs_f64() * 1e3 / 10.0;
+
+        let silence_chunk = vec![0i16; crate::config::VAD_CHUNK_SIZE];
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            black_box(vad.predict(silence_chunk.iter().copied()));
+        }
+        let vad_chunk_us = t0.elapsed().as_secs_f64() * 1e6 / 100.0;
+
+        // 5. WAV encode (10s @ 16kHz)
+        let pcm_10s = vec![0i16; 160_000];
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            black_box(crate::stt::groq::encode_wav(&pcm_10s).unwrap());
+        }
+        let encode_wav_10s_ms = t0.elapsed().as_secs_f64() * 1e3 / 10.0;
+
+        println!("BENCH vocab_clean_text_us={clean_us:.1}");
+        println!("BENCH format_plan_render_us={format_us:.1}");
+        println!("BENCH resampler_new_ms={resampler_new_ms:.2}");
+        println!("BENCH resample_10s_ms={resample_10s_ms:.2}");
+        println!("BENCH vad_cold_build_ms={vad_cold_ms:.2}");
+        println!("BENCH vad_warm_build_ms={vad_warm_ms:.3}");
+        println!("BENCH vad_predict_chunk_us={vad_chunk_us:.1}");
+        println!("BENCH encode_wav_10s_ms={encode_wav_10s_ms:.2}");
+
+        #[cfg(target_os = "macos")]
+        {
+            let t0 = Instant::now();
+            for _ in 0..5 {
+                black_box(crate::inject::macos::detect_frontmost_app_info());
+            }
+            let frontmost_ms = t0.elapsed().as_secs_f64() * 1e3 / 5.0;
+
+            let t0 = Instant::now();
+            for _ in 0..5 {
+                black_box(crate::inject::macos::frontmost_app_token());
+            }
+            let token_ms = t0.elapsed().as_secs_f64() * 1e3 / 5.0;
+
+            let t0 = Instant::now();
+            for _ in 0..10 {
+                black_box(crate::inject::restore::get_clipboard_change_count());
+            }
+            let cc_us = t0.elapsed().as_secs_f64() * 1e6 / 10.0;
+
+            println!("BENCH macos_frontmost_app_ms={frontmost_ms:.3}");
+            println!("BENCH macos_frontmost_token_ms={token_ms:.3}");
+            println!("BENCH macos_clipboard_change_count_us={cc_us:.1}");
         }
     }
 }

@@ -94,11 +94,8 @@ fi
 say "Installed $HOME/.local/bin/bolo"
 
 if [ -d "$HOME/.cargo/bin" ]; then
-    cp "$REPO/target/release/bolo" "$HOME/.cargo/bin/bolo"
-    if [ "$OS" = "Darwin" ]; then
-        codesign --force --deep -s - "$HOME/.cargo/bin/bolo"
-    fi
-    say "Installed $HOME/.cargo/bin/bolo"
+    ln -sf "$HOME/.local/bin/bolo" "$HOME/.cargo/bin/bolo"
+    say "Linked $HOME/.cargo/bin/bolo -> $HOME/.local/bin/bolo"
 fi
 
 if [ "$OS" = "Darwin" ]; then
@@ -108,9 +105,8 @@ if [ "$OS" = "Darwin" ]; then
     codesign --force --deep -s - "$HOME/.local/bin/bolo-ui"
     say "Installed $HOME/.local/bin/bolo-ui"
     if [ -d "$HOME/.cargo/bin" ]; then
-        cp "$REPO/target/release/bolo-ui" "$HOME/.cargo/bin/bolo-ui"
-        codesign --force --deep -s - "$HOME/.cargo/bin/bolo-ui"
-        say "Installed $HOME/.cargo/bin/bolo-ui"
+        ln -sf "$HOME/.local/bin/bolo-ui" "$HOME/.cargo/bin/bolo-ui"
+        say "Linked $HOME/.cargo/bin/bolo-ui -> $HOME/.local/bin/bolo-ui"
     fi
 fi
 
@@ -118,12 +114,13 @@ if [ "$OS" = "Darwin" ]; then
     say "Compiling the recording pill (bolo-pill)…"
     swiftc -O "$REPO/src/ui/BoloPill.swift" -o "$REPO/target/release/bolo-pill" -framework Cocoa -framework QuartzCore
     # bolo starts bolo-pill from next to its own binary, so install both side by side.
-    for dir in "$HOME/.local/bin" "$HOME/.cargo/bin"; do
-        [ -d "$dir" ] || continue
-        cp "$REPO/target/release/bolo-pill" "$dir/bolo-pill"
-        codesign --force --deep -s - "$dir/bolo-pill"
-        say "Installed $dir/bolo-pill"
-    done
+    cp "$REPO/target/release/bolo-pill" "$HOME/.local/bin/bolo-pill"
+    codesign --force --deep -s - "$HOME/.local/bin/bolo-pill"
+    say "Installed $HOME/.local/bin/bolo-pill"
+    if [ -d "$HOME/.cargo/bin" ]; then
+        ln -sf "$HOME/.local/bin/bolo-pill" "$HOME/.cargo/bin/bolo-pill"
+        say "Linked $HOME/.cargo/bin/bolo-pill -> $HOME/.local/bin/bolo-pill"
+    fi
 fi
 
 # ---------------------------------------------------------------- config

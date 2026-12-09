@@ -8,7 +8,7 @@ use crate::inject::macos::MacOsTextInjector;
 use crate::inject::TextInjector;
 #[cfg(target_os = "linux")]
 use crate::inject::{clipboard::ClipboardInjector, portal::PortalInjector};
-use crate::stt::groq::encode_wav;
+use crate::stt::groq::{encode_wav_bytes, CAPTURE_DUMP_PATH};
 use crate::vad::{self, Control, StopReason, Utterance};
 use anyhow::Context;
 use crossbeam_channel::Sender;
@@ -52,6 +52,11 @@ impl Injectors {
         {
             let text = text.to_owned();
             tokio::task::spawn_blocking(move || {
+                if !crate::inject::macos::pbcopy_is_shimmed()
+                    && crate::inject::restore::macos_pasteboard::set_string(&text)
+                {
+                    return anyhow::Ok(());
+                }
                 let mut child = std::process::Command::new("pbcopy")
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::null())
@@ -61,7 +66,8 @@ impl Injectors {
                     use std::io::Write;
                     stdin.write_all(text.as_bytes())?;
                 }
-                child.wait()?;
+                let status = child.wait()?;
+                anyhow::ensure!(status.success(), "pbcopy exited with {status}");
                 anyhow::Ok(())
             })
             .await??;
@@ -150,6 +156,8 @@ enum Piece {
     Spoken {
         /// `None`: no words even after the retry.
         handle: tokio::task::JoinHandle<anyhow::Result<Option<crate::stt::Transcript>>>,
+        /// Background disk persistence of the recording WAV, joined before history append.
+        save_handle: Option<tokio::task::JoinHandle<()>>,
         audio_id: String,
         duration_s: f64,
     },
@@ -261,6 +269,10 @@ fn notify_result(cfg: &Config, body: &str) {
 fn read_clipboard() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
+        if !crate::inject::macos::pbpaste_is_shimmed() {
+            return crate::inject::restore::macos_pasteboard::get_string()
+                .filter(|s| !s.trim().is_empty());
+        }
         let out = std::process::Command::new("pbpaste").output().ok()?;
         if !out.status.success() {
             return None;
@@ -304,17 +316,7 @@ fn read_clipboard() -> Option<String> {
 fn copy_selection() {
     #[cfg(target_os = "macos")]
     {
-        let applescript = r#"
-            tell application "System Events"
-                keystroke "c" using command down
-            end tell
-        "#;
-        let _ = std::process::Command::new("osascript")
-            .arg("-e")
-            .arg(applescript)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        crate::inject::macos::send_copy_chord();
         std::thread::sleep(std::time::Duration::from_millis(60));
     }
     #[cfg(target_os = "linux")]
@@ -328,7 +330,16 @@ fn copy_selection() {
     }
 }
 
+static VOICE_CLIPBOARD_TRIGGER: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\s*\b(paste|insert)\s+(?:the\s+)?(?:clipboard|link|url)\b[.,]?\s*")
+            .unwrap()
+    });
+
 fn split_voice_clipboard_triggers(text: &str) -> Vec<crate::vocab::TranscriptPiece> {
+    if !VOICE_CLIPBOARD_TRIGGER.is_match(text) {
+        return vec![crate::vocab::TranscriptPiece::Spoken(text.to_string())];
+    }
     split_voice_clipboard_triggers_with(text, read_clipboard().as_deref())
 }
 
@@ -340,17 +351,13 @@ pub fn split_voice_clipboard_triggers_with(
     clip: Option<&str>,
 ) -> Vec<crate::vocab::TranscriptPiece> {
     use crate::vocab::TranscriptPiece;
-    static TRIGGER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\s*\b(paste|insert)\s+(?:the\s+)?(?:clipboard|link|url)\b[.,]?\s*")
-            .unwrap()
-    });
     let clip = clip.map(str::trim).filter(|c| !c.is_empty());
-    let Some(clip) = clip.filter(|_| TRIGGER.is_match(text)) else {
+    let Some(clip) = clip.filter(|_| VOICE_CLIPBOARD_TRIGGER.is_match(text)) else {
         return vec![TranscriptPiece::Spoken(text.to_string())];
     };
     let mut pieces = Vec::new();
     let mut last = 0;
-    for m in TRIGGER.find_iter(text) {
+    for m in VOICE_CLIPBOARD_TRIGGER.find_iter(text) {
         let before = text[last..m.start()].trim();
         if !before.is_empty() {
             pieces.push(TranscriptPiece::Spoken(before.to_string()));
@@ -423,8 +430,21 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
         let pipeline_tx = pipeline_tx.clone();
         let vad_cfg = cfg.vad.clone();
         let events = events.clone();
+        let stt_for_warmup = Arc::clone(&stt);
         std::thread::spawn(move || {
+            // Created lazily on first recording (keeps idle RSS lean before
+            // first use) and reused across all subsequent recordings/splices.
+            let mut endpointer_resources: Option<vad::EndpointerResources> = None;
+            let mut stt_warmed = false;
             for () in start_rx.iter() {
+                if !stt_warmed {
+                    stt_warmed = true;
+                    let stt_warm = Arc::clone(&stt_for_warmup);
+                    std::thread::Builder::new()
+                        .name("bolo-stt-warmup".into())
+                        .spawn(move || stt_warm.warmup())
+                        .ok();
+                }
                 // The cue is the first thing that happens, in step with the pill:
                 // it must not wait for the microphone to open (50-100 ms), and
                 // starting it first keeps most of it out of the recording.
@@ -458,15 +478,30 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                     }
                 }
 
+                if endpointer_resources.is_none() {
+                    endpointer_resources = vad::EndpointerResources::new().ok();
+                }
+
                 loop {
-                    let result = vad::run_endpointer(
-                        audio_rx.clone(),
-                        control_rx.clone(),
-                        &vad_cfg,
-                        info.sample_rate,
-                        vad_cfg.auto_endpoint,
-                        &|rms, speech| events.publish_level(rms, speech),
-                    );
+                    let result = match endpointer_resources.as_mut() {
+                        Some(res) => vad::run_endpointer_with(
+                            audio_rx.clone(),
+                            control_rx.clone(),
+                            &vad_cfg,
+                            info.sample_rate,
+                            vad_cfg.auto_endpoint,
+                            &|rms, speech| events.publish_level(rms, speech),
+                            res,
+                        ),
+                        None => vad::run_endpointer(
+                            audio_rx.clone(),
+                            control_rx.clone(),
+                            &vad_cfg,
+                            info.sample_rate,
+                            vad_cfg.auto_endpoint,
+                            &|rms, speech| events.publish_level(rms, speech),
+                        ),
+                    };
 
                     match result {
                         Ok(utt) => {
@@ -600,20 +635,30 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                         .map(|d| d.as_millis())
                         .unwrap_or(0);
                     let audio_id = format!("rec_{now_ms}");
-                    match encode_wav(&utt.samples_16k) {
+                    match encode_wav_bytes(&utt.samples_16k) {
                         Ok(wav) => {
-                            let _ = crate::userdata::save_recording_wav(&audio_id, &wav);
+                            let wav_len = wav.len();
+                            let wav_for_disk = wav.clone();
+                            let audio_id_for_disk = audio_id.clone();
+                            let stt = Arc::clone(&stt);
+                            // Start STT immediately; persist the WAV and debug dump concurrently.
+                            let handle = runtime.spawn(async move {
+                                crate::stt::transcribe_speech(&*stt, wav).await
+                            });
+                            let save_handle = runtime.spawn_blocking(move || {
+                                let _ = crate::userdata::save_recording_wav(
+                                    &audio_id_for_disk,
+                                    &wav_for_disk,
+                                );
+                                let _ = std::fs::write(CAPTURE_DUMP_PATH, &wav_for_disk);
+                            });
                             eprintln!(
                                 "[wav]     mono=true sample_rate={} bytes={} audio_id={}",
-                                PIPELINE_SAMPLE_RATE,
-                                wav.len(),
-                                audio_id
+                                PIPELINE_SAMPLE_RATE, wav_len, audio_id
                             );
-                            let stt = Arc::clone(&stt);
                             pieces.push(Piece::Spoken {
-                                handle: runtime.spawn(async move {
-                                    crate::stt::transcribe_speech(&*stt, wav).await
-                                }),
+                                handle,
+                                save_handle: Some(save_handle),
                                 audio_id,
                                 duration_s,
                             });
@@ -657,7 +702,7 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                 );
             }
             PipelineMsg::InsertLast(text) => {
-                let outcome = runtime.block_on(inject_text(&text, &mut injectors, &cfg, &[]));
+                let outcome = runtime.block_on(inject_text(&text, &mut injectors, &cfg, &[], None));
                 match outcome {
                     Ok(injected) => {
                         let used = injected.method;
@@ -741,11 +786,15 @@ async fn inject_text(
     injectors: &mut Injectors,
     #[allow(unused)] cfg: &Config,
     images: &[std::path::PathBuf],
+    #[allow(unused)] active_app: Option<&crate::vocab::ActiveApp>,
 ) -> anyhow::Result<Injected> {
     #[cfg(target_os = "macos")]
     {
         use crate::inject::macos::{InterruptReason, PasteOutcome};
-        let outcome = injectors.macos.inject_with_images(text, images).await?;
+        let outcome = injectors
+            .macos
+            .inject_with_images_for_app(text, images, active_app)
+            .await?;
         if let Some(notice) = outcome.notice() {
             notify(cfg, &notice);
         }
@@ -990,29 +1039,36 @@ fn finalize(
         let mut last_audio_id: Option<String> = None;
         let mut total_duration_s = 0.0;
         let mut not_caught = false;
+        let mut save_handles = Vec::new();
         for piece in pieces.drain(..) {
             match piece {
                 Piece::Spoken {
                     handle,
+                    save_handle,
                     audio_id,
                     duration_s,
-                } => match handle.await.context("transcription task panicked")?? {
-                    Some(transcript) => {
-                        let spoken = split_voice_clipboard_triggers(transcript.text.trim());
-                        if last_audio_id.is_some() && !spoken.is_empty() {
-                            breaks_before.push(resolved_pieces.len());
+                } => {
+                    if let Some(save_handle) = save_handle {
+                        save_handles.push(save_handle);
+                    }
+                    match handle.await.context("transcription task panicked")?? {
+                        Some(transcript) => {
+                            let spoken = split_voice_clipboard_triggers(transcript.text.trim());
+                            if last_audio_id.is_some() && !spoken.is_empty() {
+                                breaks_before.push(resolved_pieces.len());
+                            }
+                            resolved_pieces.extend(spoken);
+                            last_audio_id = Some(audio_id);
+                            total_duration_s += duration_s;
                         }
-                        resolved_pieces.extend(spoken);
-                        last_audio_id = Some(audio_id);
-                        total_duration_s += duration_s;
+                        None => {
+                            eprintln!(
+                                "[skip]    no words heard in audio_id={audio_id} (recording kept)"
+                            );
+                            not_caught = true;
+                        }
                     }
-                    None => {
-                        eprintln!(
-                            "[skip]    no words heard in audio_id={audio_id} (recording kept)"
-                        );
-                        not_caught = true;
-                    }
-                },
+                }
                 Piece::Inserted(text) => {
                     let trimmed = text.trim().to_string();
                     if !trimmed.is_empty() {
@@ -1020,6 +1076,10 @@ fn finalize(
                     }
                 }
             }
+        }
+        // Ensure every recording WAV is on disk before history references it.
+        for save_handle in save_handles {
+            let _ = save_handle.await;
         }
         if resolved_pieces.is_empty() {
             return Ok(if not_caught {
@@ -1062,7 +1122,7 @@ fn finalize(
         let images = delivered_images(&shared.lock().unwrap(), cfg, &text);
 
         let t_inject = Instant::now();
-        let injected = inject_text(&text, injectors, cfg, &images).await?;
+        let injected = inject_text(&text, injectors, cfg, &images, active_app.as_ref()).await?;
         let used = injected.method;
         // Safety net: the transcript is always on the clipboard too, so a
         // missed portal paste never means digging through daemon logs. The
@@ -2396,6 +2456,7 @@ mod tests {
         let mut pieces = vec![Piece::Spoken {
             handle: runtime
                 .spawn(async move { crate::stt::transcribe_speech(&*task_stt, Vec::new()).await }),
+            save_handle: None,
             audio_id: "rec_test".to_string(),
             duration_s: 25.0,
         }];
@@ -2434,6 +2495,7 @@ mod tests {
                 .map(|(n, words)| Piece::Spoken {
                     handle: runtime
                         .spawn(async move { Ok(Some(crate::stt::tests::transcript(words))) }),
+                    save_handle: None,
                     audio_id: format!("rec_{n}"),
                     duration_s: 1.0,
                 })
@@ -2739,5 +2801,63 @@ mod tests {
             hub.publish(Event::Phase(Phase::Idle)); // the hub notices on its next write
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_clipboard_helpers_respect_path_shims() {
+        const CHILD: &str = "BOLO_TEST_CLIPBOARD_SHIM_CHILD";
+        const SHIMMED_READ: &str = "shimmed-pbpaste-value";
+        const SHIMMED_WRITE: &str = "shimmed-pbcopy-value";
+
+        if std::env::var_os(CHILD).is_some() {
+            let (_, _, cfg) = daemon_state();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut injectors = Injectors::new(&cfg);
+            runtime
+                .block_on(injectors.clipboard_inject(SHIMMED_WRITE))
+                .unwrap();
+            assert_eq!(read_clipboard().as_deref(), Some(SHIMMED_READ));
+            return;
+        }
+
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        let home = std::env::temp_dir().join(format!("bolo-clipboard-shim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir(&home).unwrap();
+        for (name, script) in [
+            ("pbcopy", "#!/bin/sh\n/bin/cat > \"$HOME/pbcopy.txt\"\n"),
+            (
+                "pbpaste",
+                &format!("#!/bin/sh\nprintf '%s' '{SHIMMED_READ}'\n")[..],
+            ),
+        ] {
+            let command = home.join(name);
+            std::fs::write(&command, script).unwrap();
+            std::fs::set_permissions(command, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon::tests::macos_clipboard_helpers_respect_path_shims",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", &home)
+            .env(
+                "PATH",
+                std::env::join_paths([home.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
+                    .unwrap(),
+            )
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(
+            std::fs::read_to_string(home.join("pbcopy.txt")).unwrap(),
+            SHIMMED_WRITE
+        );
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

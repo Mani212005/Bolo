@@ -1,7 +1,6 @@
 use super::{SttProvider, Transcript};
 use crate::config::{GroqConfig, PIPELINE_SAMPLE_RATE};
 use anyhow::{anyhow, Context};
-use std::io::Cursor;
 use std::time::Instant;
 
 const ENDPOINT: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
@@ -104,25 +103,83 @@ impl SttProvider for GroqStt {
     }
 }
 
+/// Encode 16kHz mono i16 PCM into an in-memory standard 44-byte RIFF/WAVE blob
+/// without per-sample writer overhead or disk I/O.
+pub fn encode_wav_bytes(samples: &[i16]) -> anyhow::Result<Vec<u8>> {
+    let data_bytes = samples
+        .len()
+        .checked_mul(2)
+        .and_then(|n| u32::try_from(n).ok())
+        .context("recording exceeds WAV 4 GB limit")?;
+    let riff_size = data_bytes
+        .checked_add(36)
+        .context("recording exceeds WAV 4 GB limit")?;
+    let byte_rate = PIPELINE_SAMPLE_RATE * 2; // 16kHz * 1ch * 2 bytes/sample
+    let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&riff_size.to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+    bytes.extend_from_slice(&PIPELINE_SAMPLE_RATE.to_le_bytes());
+    bytes.extend_from_slice(&byte_rate.to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes()); // block align
+    bytes.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_bytes.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `samples` is a valid slice of initialized `i16` values on a
+        // little-endian target, so reinterpreting its bytes is valid for reads.
+        let raw = unsafe {
+            std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), data_bytes as usize)
+        };
+        bytes.extend_from_slice(raw);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &s in samples {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+    }
+    Ok(bytes)
+}
+
 /// Encode 16kHz mono i16 PCM into an in-memory WAV, and dump the exact bytes
 /// to /tmp/bolo_capture.wav so the payload can be independently curl'd.
 pub fn encode_wav(samples: &[i16]) -> anyhow::Result<Vec<u8>> {
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: PIPELINE_SAMPLE_RATE,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut cursor = Cursor::new(Vec::new());
-    {
-        let mut writer = hound::WavWriter::new(&mut cursor, spec)?;
-        for &s in samples {
-            writer.write_sample(s)?;
-        }
-        writer.finalize()?;
-    }
-    let bytes = cursor.into_inner();
+    let bytes = encode_wav_bytes(samples)?;
     std::fs::write(CAPTURE_DUMP_PATH, &bytes)
         .with_context(|| format!("failed to write {CAPTURE_DUMP_PATH}"))?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn encode_wav_bytes_matches_hound_byte_for_byte() {
+        let samples: Vec<i16> = vec![0, 1, -1, 12345, -32768, 32767, 42, -99];
+        let fast = encode_wav_bytes(&samples).unwrap();
+
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: PIPELINE_SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = hound::WavWriter::new(&mut cursor, spec).unwrap();
+            for &s in &samples {
+                writer.write_sample(s).unwrap();
+            }
+            writer.finalize().unwrap();
+        }
+        assert_eq!(fast, cursor.into_inner());
+    }
 }

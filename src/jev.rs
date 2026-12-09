@@ -4,7 +4,10 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 use std::time::Duration;
+
+static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
 
 pub const TYPESAFE_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
 pub const OPENROUTER_ENDPOINT: &str = "https://openrouter.ai/api/alpha/decisions";
@@ -90,7 +93,7 @@ pub async fn evaluate(
     provider: JevProvider,
 ) -> Result<serde_json::Value> {
     let fut = async {
-        let resp = reqwest::Client::new()
+        let resp = HTTP_CLIENT
             .post(provider.endpoint())
             .bearer_auth(api_key)
             .json(request)
