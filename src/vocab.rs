@@ -746,7 +746,7 @@ mod tests {
             name: Some("Mail".to_string()),
             bundle_id: Some("com.apple.mail".to_string()),
         };
-        let user_terms = vec![
+        let user_terms = [
             "NPM".to_string(),
             "MyLib".to_string(),
             "CaféJS".to_string(),

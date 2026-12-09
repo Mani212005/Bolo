@@ -2823,13 +2823,15 @@ mod tests {
 
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
-        let home =
-            std::env::temp_dir().join(format!("bolo-clipboard-shim-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("bolo-clipboard-shim-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir(&home).unwrap();
         for (name, script) in [
             ("pbcopy", "#!/bin/sh\n/bin/cat > \"$HOME/pbcopy.txt\"\n"),
-            ("pbpaste", &format!("#!/bin/sh\nprintf '%s' '{SHIMMED_READ}'\n")[..]),
+            (
+                "pbpaste",
+                &format!("#!/bin/sh\nprintf '%s' '{SHIMMED_READ}'\n")[..],
+            ),
         ] {
             let command = home.join(name);
             std::fs::write(&command, script).unwrap();
