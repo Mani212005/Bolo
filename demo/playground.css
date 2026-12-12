@@ -1,0 +1,42 @@
+.sky { min-height: 100svh }
+.studio { margin: auto; max-width: 840px; padding: 48px 22px 80px; text-align: center }
+.studio h1 { font-size: clamp(60px, 6vw, 86px) }
+.studio > p { margin: 16px auto 36px; font-size: 19px }
+.desk { background: var(--glass); padding: 30px; font-size: 15px; backdrop-filter: blur(32px) }
+.modes, .choices, .controls, .row { display: flex; align-items: center; justify-content: center; gap: 10px }
+.modes { margin: auto; width: fit-content; padding: 4px; background: var(--tint); border: 1px solid var(--line); border-radius: 30px; gap: 0 }
+.modes button, .choices button { padding: 10px 20px; border-radius: 24px; font-weight: 530 }
+.modes button[aria-pressed="true"] { background: var(--primary); color: var(--on-primary) }
+#examples, #privacy { margin: 18px auto 24px; max-width: 560px }
+.choices { margin-top: 20px; flex-wrap: wrap }
+.choices button { padding: 8px 15px; border: 1px solid var(--line); font-size: 14px }
+.choices button[aria-pressed="true"] { color: var(--accent); background: var(--surface); border-color: var(--accent) }
+.output { background: var(--surface); padding: 18px 24px 24px; text-align: left; border-radius: 16px; border: 1px solid var(--line) }
+.row { margin-bottom: 16px; gap: 16px }
+.row h2 { margin-right: auto; font-size: 16px; font-weight: 550; letter-spacing: -.02em; color: var(--muted) }
+.row button { font-size: 14px }
+button:disabled { opacity: .55; cursor: default }
+button:enabled:hover:not(.button, [aria-pressed=true]) { color: var(--accent); background: var(--tint) }
+#transcript { color: var(--ink); min-height: 104px; max-height: 300px; overflow-y: auto; font: 20px/1.5 Geist, sans-serif }
+#transcript:empty::before { content: "Your words will appear here…"; color: var(--muted) }
+#transcript.code { font: 16px/1.5 ui-monospace, monospace; color: var(--accent) }
+.controls { justify-content: start; margin-top: 24px; gap: 20px; text-align: left }
+#start { flex-shrink: 0; min-width: 190px }
+#start span { font-size: 16px }
+#start .wave { color: inherit; height: 24px }
+#start .wave i:nth-child(n+8) { display: none }
+.studio .tip { font-size: 15px; margin: 22px auto 0; width: fit-content; padding: 6px 12px; background: var(--glass); border-radius: 12px }
+@media (max-width: 660px) {
+  .studio { padding: 32px 12px 40px }
+  .studio h1 { font-size: clamp(41px, 10vw, 60px) }
+  .studio > p { font-size: 16px; margin: 12px auto 24px }
+  .desk { padding: 18px 12px; font-size: 14px }
+  .choices { gap: 6px; margin-top: 12px }
+  .choices button { font-size: 12px; padding: 9px 8px }
+  .modes button { padding: 10px 18px }
+  #examples, #privacy { margin: 12px auto 16px }
+  .controls { flex-direction: column; margin-top: 16px; gap: 12px; text-align: center }
+  .output { padding: 12px 16px }
+  #transcript { font-size: 17px }
+  .tip { display: none }
+}
