@@ -116,7 +116,7 @@ nav a:hover, footer a:hover, p a:hover, small a:hover { color: var(--accent) }
 [data-theme="light"] .theme::before { mask: none; border-radius: 50%; background: transparent; box-shadow: inset 6px -4px; transform: rotate(-15deg) scale(.85) }
 .menu { display: none }
 .menu::before { height: 2px; width: 16px; box-shadow: 0 6px; margin-top: -6px }
-.button:hover, .theme:hover, .menu:hover, .cues button:hover, [data-copy]:enabled:hover { background: var(--accent); color: var(--page); transform: translateY(-2px) }
+.button:not(:disabled):hover, .theme:enabled:hover, .menu:enabled:hover, .cues button:enabled:hover, [data-copy]:enabled:hover { background: var(--accent); color: var(--page); transform: translateY(-2px) }
 .hero { text-align: center; padding: 80px 20px 116px }
 .badge {
   width: fit-content;
@@ -157,8 +157,20 @@ dialog { padding: 0; max-width: min(94vw, 1100px); background: #080911; border-r
 dialog::backdrop { background: #010416d9; backdrop-filter: blur(8px) }
 dialog form { text-align: right }
 dialog button { font-size: 28px; width: 48px; line-height: 44px }
-dialog p { padding: 2rem }
-video { display: block; width: min(94vw, 1100px); max-height: 78dvh }
+video { display: block; width: min(94vw, 1100px); max-height: 78dvh; background: #080911 }
+dialog .fallback {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  width: min(94vw, 720px);
+  min-height: 320px;
+  padding: 40px 24px;
+  text-align: center;
+  background: linear-gradient(#080b14b8, #080b14e6), url(media/alps.jpg) center / cover;
+}
+dialog .fallback img { width: 52px; border-radius: 14px }
 html:has(dialog[open]) { overflow: hidden }
 .wrap { max-width: 1184px; margin: auto; padding: 92px 32px }
 h2 { font-size: clamp(46px, 5vw, 78px); text-align: center }

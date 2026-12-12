@@ -1,14 +1,23 @@
 const dialog = document.querySelector('dialog');
 const video = dialog.querySelector('video');
+const fallback = dialog.querySelector('.fallback');
+
+function showFallback() {
+  video.hidden = true;
+  fallback.hidden = false;
+}
+
+video.onerror = showFallback;
 
 document.querySelector('#watch').onclick = () => {
+  if (video.error) {
+    video.hidden = false;
+    fallback.hidden = true;
+    video.load();
+  }
   dialog.showModal();
   video.play().catch(() => {
-    // A browser may require another tap on the native player.
-    if (video.error) {
-      video.hidden = true;
-      dialog.querySelector('p').hidden = false;
-    }
+    if (video.error) showFallback();
   });
 };
 dialog.onclose = () => video.pause();
