@@ -14,11 +14,7 @@ Fast, private voice dictation and speech-to-text for macOS and Linux. An open-so
 
 Press a global hotkey, speak naturally, and high-accuracy transcribed text appears directly at your cursor in any application.
 
-
-
-https://github.com/user-attachments/assets/4111acdf-83bc-4493-a096-9a30876a1bbb
-
-
+https://github.com/user-attachments/assets/23e37f79-94b2-426d-8702-82cffda74c05
 
 ---
 
