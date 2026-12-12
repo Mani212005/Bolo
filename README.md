@@ -3,7 +3,8 @@
 </p>
 
 <p align="center">
-  <a href="https://demo-ten-ochre-18.vercel.app"><img src="https://img.shields.io/badge/Web%20Demo-Try%20Bolo%20in%20Browser-0284c7?style=for-the-badge&logo=vercel" alt="Try Bolo Web Demo" /></a>
+  <a href="https://demo-ten-ochre-18.vercel.app/"><img src="https://img.shields.io/badge/Bolo-Website-0284c7?style=for-the-badge&logo=vercel" alt="Visit the Bolo website" /></a>
+  <a href="https://demo-ten-ochre-18.vercel.app/playground"><img src="https://img.shields.io/badge/Demo-Speech%20Playground-0284c7?style=for-the-badge" alt="Try the speech playground" /></a>
   <a href="https://github.com/Mani212005/Bolo"><img src="https://img.shields.io/badge/License-MIT-blue?style=for-the-badge" alt="MIT License" /></a>
 </p>
 
@@ -53,7 +54,7 @@ https://github.com/user-attachments/assets/4111acdf-83bc-4493-a096-9a30876a1bbb
 - **Custom Vocabulary Biasing**: Add technical terms, proper nouns, and acronyms for accurate phonetic transcription.
 - **Audio File Drag and Drop**: Drop any audio file directly into the dashboard for immediate speech-to-text transcription.
 - **Point-to-Capture Screen Context**: While dictating, point at what you mean and Bolo attaches a screenshot of just that part, the way you would crop one for an agent. On macOS hold `Control` and move the pointer in a circle over it (hover only, do not click); the screen is frozen the instant you press `Control`, so a hover, tooltip or open menu stays on screen and in the screenshot, as with Cmd+Shift+4. Bolo crops the UI element under the pointer, or a 640x400 area around it, from the display it is on. On Linux tap `Control` on its own (or run `bolo capture`) and select the area in the screenshot dialog. See [Screenshots](#screenshots).
-- **Browser Web Demo & Launch Page**: Try Bolo online via the hosted launch page and interactive speech playground (`demo/`).
+- **Browser Web Demo & Launch Page**: Visit the [Bolo website](https://demo-ten-ochre-18.vercel.app/) or try dictation in the [speech playground](https://demo-ten-ochre-18.vercel.app/playground).
 
 ---
 
