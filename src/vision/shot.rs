@@ -100,6 +100,14 @@ impl Rect {
         Self::new(self.x - d, self.y - d, self.w + 2.0 * d, self.h + 2.0 * d)
     }
 
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.w).min(other.x + other.w);
+        let y1 = (self.y + self.h).min(other.y + other.h);
+        (x1 > x0 && y1 > y0).then(|| Self::new(x0, y0, x1 - x0, y1 - y0))
+    }
+
     /// Moves the rectangle inside `bounds` without shrinking it; a rectangle
     /// larger than `bounds` on an axis is cut to `bounds` on that axis.
     /// Shifting keeps the requested size at a screen edge, where cutting
@@ -175,7 +183,8 @@ pub struct Region {
 /// first (the hit element, then its parents). The first one that is big
 /// enough to carry context and small enough to still be "the thing pointed
 /// at" wins, padded by [`ELEMENT_PADDING`]. Otherwise a [`DEFAULT_BOX`]
-/// around the pointer. The result is shifted inside the display, not shrunk.
+/// around the pointer. Padding shifts inward for an element on the display.
+/// An element that spans displays is clipped to its visible part instead.
 #[cfg(any(target_os = "macos", test))]
 pub fn choose_region(display: Rect, pointer: (f64, f64), elements: &[Rect]) -> Region {
     let max_area = display.area() * MAX_ELEMENT_FRACTION;
@@ -183,7 +192,17 @@ pub fn choose_region(display: Rect, pointer: (f64, f64), elements: &[Rect]) -> R
         if element.w <= 0.0 || element.h <= 0.0 || !element.contains(pointer) {
             continue;
         }
-        let padded = element.padded(ELEMENT_PADDING);
+        let Some(visible) = element.intersect(display) else {
+            continue;
+        };
+        let padding = element.padded(ELEMENT_PADDING);
+        let padded = if visible == *element {
+            padding.shifted_inside(display)
+        } else {
+            padding
+                .intersect(display)
+                .expect("the visible element has padding")
+        };
         if padded.area() > max_area {
             // Parents only get bigger.
             break;
@@ -192,7 +211,7 @@ pub fn choose_region(display: Rect, pointer: (f64, f64), elements: &[Rect]) -> R
             continue;
         }
         return Region {
-            rect: padded.shifted_inside(display),
+            rect: padded,
             source: RegionSource::Element,
             mark: None,
             header: None,
@@ -827,6 +846,29 @@ mod tests {
         let menu = Rect::new(1300.0, 0.0, 212.0, 300.0);
         let r = choose_region(DISPLAY, (1400.0, 100.0), &[menu]);
         assert_eq!(r.rect, Rect::new(1268.0, 0.0, 244.0, 332.0));
+    }
+
+    #[test]
+    fn a_cross_display_element_crops_only_its_visible_pixels() {
+        let display = Rect::new(-800.0, -100.0, 800.0, 500.0);
+        for scale in [1, 2] {
+            let frame = RgbImage::from_fn(800 * scale, 500 * scale, |x, _| {
+                if x < 250 * scale {
+                    Rgb([49, 151, 134])
+                } else {
+                    Rgb([31, 43, 65])
+                }
+            });
+            let shot = render_pointed(
+                &frame,
+                display,
+                (-660.0, 95.0),
+                &[Rect::new(-970.0, 20.0, 404.0, 150.0)],
+                Budget::STANDARD,
+            );
+            assert_eq!(shot.crop.dimensions(), (250 * scale + 6, 182 * scale + 6));
+            assert_eq!(*shot.crop.get_pixel(3, 3), Rgb([49, 151, 134]));
+        }
     }
 
     #[test]

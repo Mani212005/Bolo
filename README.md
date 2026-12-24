@@ -94,6 +94,7 @@ Grant the following permissions in **System Settings > Privacy & Security**:
 - **Microphone**: For voice dictation audio capture.
 - **Accessibility**: To paste transcribed text directly at your cursor (`Cmd+V`).
 - **Speech Recognition**: For the live words only. macOS asks once, when Bolo starts. Its standard text says audio may be sent to Apple; Bolo only ever asks for on-device recognition. If you say no, everything but the live words works.
+- **Screen & System Audio Recording**: To take the screenshots you circle while dictating. Without it, the dashboard says so.
 - **Input Monitoring**: To hold `Control` and circle something for a screenshot when Accessibility is off.
 
 Without Accessibility, Bolo does not claim to have pasted: it leaves the text on the clipboard, the pill says so (click it to open the right settings page), and the dashboard lists what does not work. The hotkeys keep working, because macOS delivers them to Bolo without any permission and keeps them out of your document. If another app already owns one of them, the dashboard names the hotkey that also types a character.

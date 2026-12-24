@@ -106,8 +106,8 @@ pub fn table_region(
         let Some(visible) = ancestors[t + 1..]
             .iter()
             .filter(|outer| outer.contains(pointer))
-            .try_fold(table, |v, outer| intersect(v, *outer))
-            .and_then(|v| intersect(v, display))
+            .try_fold(table, |v, outer| v.intersect(*outer))
+            .and_then(|v| v.intersect(display))
         else {
             continue;
         };
@@ -182,14 +182,6 @@ fn same_columns(outer: &Rect, inner: &Rect) -> bool {
         && (outer.w - inner.w).abs() <= 2.0 * FRAME_SLACK
         && outer.y <= inner.y + FRAME_SLACK
         && outer.y + outer.h + FRAME_SLACK >= inner.y + inner.h
-}
-
-fn intersect(a: Rect, b: Rect) -> Option<Rect> {
-    let x0 = a.x.max(b.x);
-    let y0 = a.y.max(b.y);
-    let x1 = (a.x + a.w).min(b.x + b.w);
-    let y1 = (a.y + a.h).min(b.y + b.h);
-    (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, x1 - x0, y1 - y0))
 }
 
 /// Full table width from `top` to one row below the pointed row, padded at

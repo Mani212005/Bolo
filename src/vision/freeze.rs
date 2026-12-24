@@ -17,7 +17,7 @@ pub struct Pending<F> {
 }
 
 impl<F: Send + Sync + 'static> Pending<F> {
-    /// Runs `grab` on its own thread; [`Pending::wait`] gives its result.
+    /// Runs `grab` on its own thread; [`Pending::wait_within`] gives its result.
     pub fn start(grab: impl FnOnce() -> Option<F> + Send + 'static) -> Arc<Self> {
         let pending = Arc::new(Self {
             frame: Mutex::new(None),
@@ -30,18 +30,6 @@ impl<F: Send + Sync + 'static> Pending<F> {
             filler.done.notify_all();
         });
         pending
-    }
-
-    /// The grabbed frame, waiting for the grab when it is still running;
-    /// `None` when it failed.
-    pub fn wait(&self) -> Option<Arc<F>> {
-        let mut frame = self.frame.lock().unwrap();
-        loop {
-            if let Some(result) = frame.as_ref() {
-                return result.clone();
-            }
-            frame = self.done.wait(frame).unwrap();
-        }
     }
 }
 
@@ -61,7 +49,7 @@ impl<F> Pending<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     #[test]
     fn a_capture_waits_for_a_grab_still_running() {
@@ -71,9 +59,15 @@ mod tests {
             Some(pressed)
         });
         // The circle finished before the grab did: it still gets that grab.
-        assert_eq!(pending.wait().as_deref(), Some(&pressed));
+        assert_eq!(
+            pending.wait_within(Duration::from_secs(5)).as_deref(),
+            Some(&pressed)
+        );
         // Later captures of the same hold get the same frame.
-        assert_eq!(pending.wait().as_deref(), Some(&pressed));
+        assert_eq!(
+            pending.wait_within(Duration::from_secs(5)).as_deref(),
+            Some(&pressed)
+        );
     }
 
     #[test]
@@ -83,7 +77,10 @@ mod tests {
             Some(1u8)
         });
         assert_eq!(slow.wait_within(Duration::from_millis(20)), None);
-        assert_eq!(slow.wait().as_deref(), Some(&1));
+        assert_eq!(
+            slow.wait_within(Duration::from_secs(5)).as_deref(),
+            Some(&1)
+        );
         assert_eq!(slow.wait_within(Duration::ZERO).as_deref(), Some(&1));
         let failed = Pending::<u8>::start(|| None);
         assert_eq!(failed.wait_within(Duration::from_secs(5)), None);
@@ -92,6 +89,6 @@ mod tests {
     #[test]
     fn a_failed_grab_gives_nothing() {
         let pending = Pending::<u8>::start(|| None);
-        assert_eq!(pending.wait(), None);
+        assert_eq!(pending.wait_within(Duration::from_secs(5)), None);
     }
 }

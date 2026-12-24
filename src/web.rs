@@ -981,7 +981,7 @@ fn state(config_path: &Path, shared: &Arc<Mutex<Shared>>) -> anyhow::Result<Valu
         "pill_live_words": doc.bool_at(&["pill", "live_words"], true),
         // Only macOS has a pill renderer so far.
         "pill_supported": cfg!(target_os = "macos"),
-        "permission_problems": crate::hotkey::permission_problems(),
+        "permission_problems": crate::hotkey::permission_problems(doc.bool_at(&["vision", "enabled"], true)),
         "jev_timeout_ms": doc.int_at(
             &["formatting", "jev", "timeout_ms"],
             crate::jev::DEFAULT_TIMEOUT_MS as i64,
