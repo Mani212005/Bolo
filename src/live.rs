@@ -13,7 +13,7 @@ use crate::daemon::Phase;
 use crate::events::{Event, EventHub};
 use crossbeam_channel::{Receiver, Sender};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -281,6 +281,7 @@ mod tests {
     use crate::config::{PillConfig, PillStyle};
     use crate::events::testing::{connection, next};
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
     use std::time::Duration;
 
     fn said(heard: &[(&str, bool)]) -> String {
@@ -294,7 +295,11 @@ mod tests {
     #[test]
     fn words_correct_themselves() {
         assert_eq!(
-            said(&[("open", false), ("open whisper key", false), ("Open Whisper keyboard", false)]),
+            said(&[
+                ("open", false),
+                ("open whisper key", false),
+                ("Open Whisper keyboard", false)
+            ]),
             "Open Whisper keyboard"
         );
         assert_eq!(said(&[("hello there", false), ("", false)]), "hello there");
@@ -303,20 +308,35 @@ mod tests {
     #[test]
     fn a_new_stretch_goes_on_after_the_old_one() {
         assert_eq!(
-            said(&[("first part", false), ("First part.", true), ("and", false), ("and more", false)]),
+            said(&[
+                ("first part", false),
+                ("First part.", true),
+                ("and", false),
+                ("and more", false)
+            ]),
             "First part. and more"
         );
         // The end of a stretch was not reported.
         assert_eq!(
-            said(&[("one two three four", false), ("five", false), ("five six", false)]),
+            said(&[
+                ("one two three four", false),
+                ("five", false),
+                ("five six", false)
+            ]),
             "one two three four five six"
         );
     }
 
     #[test]
     fn an_ended_stretch_reported_twice_is_there_once() {
-        assert_eq!(said(&[("hello there", true), ("Hello there", true)]), "Hello there");
-        assert_eq!(said(&[("hello", true), ("Hello there", false)]), "Hello there");
+        assert_eq!(
+            said(&[("hello there", true), ("Hello there", true)]),
+            "Hello there"
+        );
+        assert_eq!(
+            said(&[("hello", true), ("Hello there", false)]),
+            "Hello there"
+        );
     }
 
     #[test]
@@ -328,12 +348,20 @@ mod tests {
     }
 
     /// A hub with a pill connected, and a stand-in for the helper.
-    fn lab(name: &str, script: &str, live_words: bool) -> (EventHub, Receiver<serde_json::Value>, PathBuf) {
+    fn lab(
+        name: &str,
+        script: &str,
+        live_words: bool,
+    ) -> (EventHub, Receiver<serde_json::Value>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("bolo-live-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let helper = dir.join(HELPER);
-        std::fs::write(&helper, format!("#!/bin/sh\ncd '{}'\n{script}\n", dir.display())).unwrap();
+        std::fs::write(
+            &helper,
+            format!("#!/bin/sh\ncd '{}'\n{script}\n", dir.display()),
+        )
+        .unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
         let hub = EventHub::spawn(PillConfig {
             style: PillStyle::Small,
@@ -413,7 +441,10 @@ mod tests {
                 hub.hear(&[0; 512], true);
             }
             hub.publish(Event::Phase(Phase::Processing));
-            assert!(start.elapsed() < Duration::from_secs(1), "the audio thread waited");
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "the audio thread waited"
+            );
             until("the helper is gone", || !alive(&dir));
             let _ = std::fs::remove_dir_all(dir);
         }

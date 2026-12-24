@@ -2025,7 +2025,10 @@ fn handle_client_with(
             }
             return Ok(());
         }
-        cmd if ["pill-style", "pill-idle", "pill-words"].iter().any(|c| cmd.starts_with(c)) => {
+        cmd if ["pill-style", "pill-idle", "pill-words"]
+            .iter()
+            .any(|c| cmd.starts_with(c)) =>
+        {
             pill_command(cmd, shared, config_path)
         }
         "quit" => {

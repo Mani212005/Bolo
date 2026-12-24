@@ -59,7 +59,7 @@ impl RestartBudget {
     }
 }
 
-fn locate_helper() -> Option<PathBuf> {
+pub fn locate_helper() -> Option<PathBuf> {
     locate(HELPER)
 }
 
@@ -246,15 +246,24 @@ pub fn change(command: &str, value: Option<&str>) -> Result<Change, &'static str
     let (change, usage) = match command {
         "pill-style" => {
             let style = value.and_then(PillStyle::parse);
-            let change = style.map(|_| Change { style, ..Change::default() });
+            let change = style.map(|_| Change {
+                style,
+                ..Change::default()
+            });
             (change, "usage: pill-style small|large|hidden")
         }
         "pill-words" => (
-            on.map(|_| Change { live_words: on, ..Change::default() }),
+            on.map(|_| Change {
+                live_words: on,
+                ..Change::default()
+            }),
             "usage: pill-words on|off",
         ),
         _ => (
-            on.map(|_| Change { show_when_idle: on, ..Change::default() }),
+            on.map(|_| Change {
+                show_when_idle: on,
+                ..Change::default()
+            }),
             "usage: pill-idle on|off",
         ),
     };
