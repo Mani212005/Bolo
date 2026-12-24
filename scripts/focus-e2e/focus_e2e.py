@@ -138,6 +138,7 @@ class Daemon:
                 [self.bolo, "daemon", "--config", path], cwd=work, env=env, stdout=log, stderr=log
             )
         self.events = []
+        self.heard = 0
         self.wait(lambda: self.connects(), 30, "the daemon to start")
         self.stream = self.connect("subscribe")
         threading.Thread(target=self.read_events, daemon=True).start()
@@ -158,7 +159,9 @@ class Daemon:
     def read_events(self):
         for line in self.stream.makefile():
             event = json.loads(line)
-            if event["type"] != "level":
+            if event["type"] == "level":
+                self.heard += 1
+            else:
                 self.events.append(event)
 
     def command(self, command):
@@ -189,7 +192,9 @@ class Daemon:
         captures = self.log().count("capture_ms=")
         self.command("toggle")
         self.wait(lambda: self.log().count("capture_ms=") > captures, 10, "the microphone")
-        time.sleep(1)
+        # Without any sound in it, the recording ends as "no speech".
+        heard = self.heard
+        self.wait(lambda: self.heard > heard + 20, 10, "sound from the microphone")
         self.command("toggle")
         self.wait(lambda: self.saw(phase="processing"), 10, "the recording to stop")
         time.sleep(0.2)
