@@ -27,9 +27,9 @@ use std::time::{Duration, Instant};
 type CfRef = *const c_void;
 
 /// How long a check waits for the apps to answer.
-const ANSWER: Duration = Duration::from_micros(1500);
+const ANSWER: Duration = Duration::from_micros(2500);
 /// The longest a check may take when it lets the paste go ahead at once.
-const LIMIT: Duration = Duration::from_micros(3000);
+const LIMIT: Duration = Duration::from_micros(4000);
 /// How long it waits the second time, when the first left it unsure and the
 /// alternative is not to paste at all.
 const PATIENCE: Duration = Duration::from_millis(50);
