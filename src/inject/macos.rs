@@ -1,3 +1,4 @@
+use super::focus::{self, Focus, FocusCheck};
 use super::split::split_for_terminal;
 use super::{restore, TextInjector};
 use crate::config::{InjectConfig, TerminalPasteConfig};
@@ -156,13 +157,12 @@ fn detect_frontmost_app_via_osascript() -> (Option<String>, Option<String>) {
     (None, None)
 }
 
-/// Returns an opaque token identifying the frontmost app (`PID:<pid>` from
-/// `NSWorkspace.sharedWorkspace.frontmostApplication`), or `None` when
-/// unavailable. Runs in-process in microseconds so it can guard every piece
-/// of a multi-paste against a focus change.
+/// Returns an opaque token identifying the frontmost app (`PID:<pid>`), or
+/// `None` when unavailable. Runs in-process in microseconds, so it is asked
+/// before the clipboard is written again for the next piece of a paste. The
+/// window itself is checked right before each Cmd+V ([`Focus::check`]).
 pub fn frontmost_app_token() -> Option<String> {
-    let (_bundle_id, _name, pid) = restore::macos_pasteboard::frontmost_app();
-    pid.map(|p| format!("PID:{p}"))
+    focus::front_pid().map(|p| format!("PID:{p}"))
 }
 
 /// Whether to paste into the frontmost app as a terminal: `exclude_apps`
@@ -291,9 +291,34 @@ pub fn check_guard(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InterruptReason {
+    /// The keyboard is no longer in the window the user was speaking into.
     FocusChanged,
+    /// macOS could not say which window has the keyboard.
+    WindowUnknown,
+    /// The user copied something between two pieces.
     ClipboardChanged,
+    /// macOS has not granted Bolo what pressing Cmd+V needs.
+    NoPermission,
+    /// Pressing Cmd+V failed.
+    PasteFailed,
 }
+
+impl InterruptReason {
+    /// The `detail` of the pill's `paste-interrupted` event.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FocusChanged => "focus-changed",
+            Self::WindowUnknown => "window-unknown",
+            Self::ClipboardChanged => "clipboard-changed",
+            Self::NoPermission => "no-permission",
+            Self::PasteFailed => "paste-failed",
+        }
+    }
+}
+
+/// Where the user turns on what pasting needs. Bolo is a bare binary, so macOS
+/// may list the app that started it instead.
+pub const ACCESSIBILITY_FIX: &str = "open System Settings > Privacy & Security > Accessibility and turn on Bolo, or the app that starts it, such as Terminal.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PasteOutcome {
@@ -315,12 +340,26 @@ impl PasteOutcome {
                 total,
                 reason,
             } => Some(match reason {
-                InterruptReason::FocusChanged => format!(
-                    "Focus changed - pasted {pasted} of {total} parts. Alt+I inserts the whole dictation again."
+                InterruptReason::FocusChanged if *pasted > 0 => format!(
+                    "Focus changed - pasted {pasted} of {total} parts. The whole dictation is copied: press Cmd+V where you want it."
                 ),
+                InterruptReason::FocusChanged => {
+                    "You switched windows, so Bolo did not paste. Copied. Press Cmd+V where you want it."
+                        .to_string()
+                }
+                InterruptReason::WindowUnknown => {
+                    "Bolo could not tell which window you were in, so it did not paste. Copied. Press Cmd+V where you want it."
+                        .to_string()
+                }
                 InterruptReason::ClipboardChanged => format!(
                     "Clipboard changed - pasted {pasted} of {total} parts and kept your new copy. Alt+I inserts the whole dictation again."
                 ),
+                InterruptReason::NoPermission => format!(
+                    "Copied, not pasted: macOS has not allowed Bolo to paste. To fix this, {ACCESSIBILITY_FIX} Until then, press Cmd+V where you want the text."
+                ),
+                InterruptReason::PasteFailed => {
+                    "Bolo could not press Cmd+V. Copied. Press Cmd+V where you want it.".to_string()
+                }
             }),
         }
     }
@@ -346,14 +385,18 @@ impl MacOsTextInjector {
         text: &str,
         images: &[PathBuf],
     ) -> anyhow::Result<PasteOutcome> {
-        self.inject_with_images_for_app(text, images, None).await
+        self.inject_into(text, images, None, Focus::now()).await
     }
 
-    pub async fn inject_with_images_for_app(
+    /// Pastes `text` and `images` into `target` only. When the keyboard has
+    /// moved on, or `target` is `None` because it could not be identified, the
+    /// text is left on the clipboard instead.
+    pub async fn inject_into(
         &mut self,
         text: &str,
         images: &[PathBuf],
         active_app: Option<&crate::vocab::ActiveApp>,
+        target: Option<Focus>,
     ) -> anyhow::Result<PasteOutcome> {
         let text = text.to_owned();
         let images = images.to_vec();
@@ -370,6 +413,7 @@ impl MacOsTextInjector {
                 restore_delay_ms,
                 &terminal,
                 predetected_app,
+                target,
             )
         })
         .await?
@@ -570,7 +614,166 @@ pub fn inject_macos_blocking(
         restore_delay_ms,
         terminal_cfg,
         None,
+        Focus::now(),
     )
+}
+
+/// What a paste needs from the Mac, so its rules can be tested without
+/// touching the user's windows or clipboard.
+trait Desktop {
+    /// Whether macOS lets Bolo press Cmd+V.
+    fn may_paste(&mut self) -> bool;
+    /// Whether the keyboard is still where the user was speaking.
+    fn check_target(&mut self) -> FocusCheck;
+    fn front_app(&mut self) -> Option<String>;
+    fn change_count(&mut self) -> Option<i64>;
+    /// Puts one paste on the clipboard.
+    fn write(&mut self, paste: &Paste) -> anyhow::Result<()>;
+    fn press_cmd_v(&mut self) -> anyhow::Result<()>;
+    /// Lets the app read the previous paste before the clipboard changes again.
+    fn settle(&mut self);
+}
+
+struct Mac {
+    target: Option<Focus>,
+    settle: Duration,
+}
+
+impl Desktop for Mac {
+    fn may_paste(&mut self) -> bool {
+        // A stubbed `osascript` presses the keys instead of this process.
+        *OSASCRIPT_SHIMMED || focus::may_paste()
+    }
+
+    fn check_target(&mut self) -> FocusCheck {
+        self.target
+            .as_ref()
+            .map_or(FocusCheck::Unknown, Focus::check)
+    }
+
+    fn front_app(&mut self) -> Option<String> {
+        frontmost_app_token()
+    }
+
+    fn change_count(&mut self) -> Option<i64> {
+        restore::get_clipboard_change_count()
+    }
+
+    fn write(&mut self, paste: &Paste) -> anyhow::Result<()> {
+        match paste {
+            Paste::Text(s) => copy_text(s),
+            Paste::ImagePath { text, path } => {
+                // Past the wait the path is pasted anyway; it then stays plain text.
+                wait_for_file(path);
+                copy_text(text)
+            }
+            Paste::Image(path) => {
+                anyhow::ensure!(
+                    wait_for_file(path),
+                    "screenshot image not found at {}",
+                    path.display()
+                );
+                copy_image(path)
+            }
+        }
+    }
+
+    fn press_cmd_v(&mut self) -> anyhow::Result<()> {
+        send_paste_chord()
+    }
+
+    fn settle(&mut self) {
+        std::thread::sleep(self.settle);
+    }
+}
+
+/// Pastes `pastes` in order, each only while the keyboard is where the user
+/// was speaking. When it cannot go on, `whole` is left on the clipboard for the
+/// user to paste, except over something they copied meanwhile.
+fn deliver(
+    desktop: &mut dyn Desktop,
+    pastes: &[Paste],
+    whole: Option<&Paste>,
+    clipboard: &mut restore::ClipboardStateMachine,
+) -> anyhow::Result<PasteOutcome> {
+    let stop = |desktop: &mut dyn Desktop, pasted, reason| {
+        if let Some(whole) = whole {
+            desktop.write(whole)?;
+        }
+        Ok(PasteOutcome::Interrupted {
+            pasted,
+            total: pastes.len(),
+            reason,
+        })
+    };
+    if !desktop.may_paste() {
+        return stop(desktop, 0, InterruptReason::NoPermission);
+    }
+    let initial_front = if pastes.len() > 1 {
+        desktop.front_app()
+    } else {
+        None
+    };
+    let mut last_cc: Option<i64> = None;
+    for (index, paste) in pastes.iter().enumerate() {
+        if index > 0 {
+            desktop.settle();
+            match check_guard(
+                initial_front.as_deref(),
+                desktop.front_app().as_deref(),
+                last_cc,
+                desktop.change_count(),
+            ) {
+                Guard::Continue => {}
+                Guard::FocusChanged => {
+                    return stop(desktop, index, InterruptReason::FocusChanged);
+                }
+                Guard::ClipboardChanged => {
+                    return Ok(PasteOutcome::Interrupted {
+                        pasted: index,
+                        total: pastes.len(),
+                        reason: InterruptReason::ClipboardChanged,
+                    });
+                }
+            }
+        }
+
+        if let Err(e) = desktop.write(paste) {
+            if matches!(paste, Paste::Image(_)) {
+                eprintln!("[inject] screenshot image paste failed (soft failure): {e:#}");
+                continue;
+            }
+            return Err(e);
+        }
+        last_cc = desktop.change_count();
+        clipboard.record_paste(last_cc);
+
+        // Last thing before the key press, so nothing slow comes between them.
+        match desktop.check_target() {
+            FocusCheck::Same => {}
+            FocusCheck::Changed => return stop(desktop, index, InterruptReason::FocusChanged),
+            FocusCheck::Unknown => return stop(desktop, index, InterruptReason::WindowUnknown),
+        }
+        if let Err(e) = desktop.press_cmd_v() {
+            if matches!(paste, Paste::Image(_)) {
+                eprintln!("[inject] screenshot image paste failed (soft failure): {e:#}");
+                continue;
+            }
+            eprintln!("[inject] Cmd+V failed: {e:#}");
+            return stop(desktop, index, InterruptReason::PasteFailed);
+        }
+    }
+    Ok(PasteOutcome::Done)
+}
+
+/// What one Cmd+V by the user should paste when Bolo could not: the whole text,
+/// with the screenshot paths a terminal would have got.
+fn whole_paste(text: &str, images: &[PathBuf], target: Target) -> Option<Paste> {
+    match target {
+        Target::Terminal => single_terminal_paste(text, images),
+        Target::Other if text.is_empty() => images.last().cloned().map(Paste::Image),
+        Target::Other => Some(Paste::Text(text.to_string())),
+    }
 }
 
 fn inject_macos_blocking_with_app(
@@ -580,6 +783,7 @@ fn inject_macos_blocking_with_app(
     restore_delay_ms: u64,
     terminal_cfg: &TerminalPasteConfig,
     predetected_app: Option<(Option<String>, Option<String>)>,
+    focus: Option<Focus>,
 ) -> anyhow::Result<PasteOutcome> {
     let (bundle_id, app_name) = predetected_app.unwrap_or_else(detect_frontmost_app_info);
     let is_terminal = is_terminal_target(bundle_id.as_deref(), app_name.as_deref(), terminal_cfg);
@@ -598,83 +802,20 @@ fn inject_macos_blocking_with_app(
     if restore_clipboard {
         sm.record_snapshot(restore::snapshot_clipboard());
     }
-
-    let initial_front = if pastes.len() > 1 {
-        frontmost_app_token()
-    } else {
-        None
-    };
     let settle = Duration::from_millis(if is_terminal {
         terminal_cfg.settle_ms
     } else {
         100
     });
-
-    let mut last_cc: Option<i64> = None;
-    let mut outcome = PasteOutcome::Done;
-    for (index, paste) in pastes.iter().enumerate() {
-        if index > 0 {
-            // Let the app read the previous paste before the clipboard changes again.
-            std::thread::sleep(settle);
-            let guard = check_guard(
-                initial_front.as_deref(),
-                frontmost_app_token().as_deref(),
-                last_cc,
-                restore::get_clipboard_change_count(),
-            );
-            let reason = match guard {
-                Guard::Continue => None,
-                Guard::FocusChanged => Some(InterruptReason::FocusChanged),
-                Guard::ClipboardChanged => Some(InterruptReason::ClipboardChanged),
-            };
-            if let Some(reason) = reason {
-                outcome = PasteOutcome::Interrupted {
-                    pasted: index,
-                    total: pastes.len(),
-                    reason,
-                };
-                break;
-            }
-        }
-
-        let written = match paste {
-            Paste::Text(s) => copy_text(s),
-            Paste::ImagePath { text, path } => {
-                // Past the wait the path is pasted anyway; it then stays plain text.
-                wait_for_file(path);
-                copy_text(text)
-            }
-            Paste::Image(path) => {
-                if wait_for_file(path) {
-                    copy_image(path)
-                } else {
-                    Err(anyhow::anyhow!(
-                        "screenshot image not found at {}",
-                        path.display()
-                    ))
-                }
-            }
-        };
-        if let Err(e) = written {
-            if matches!(paste, Paste::Image(_)) {
-                eprintln!("[inject] screenshot image paste failed (soft failure): {e:#}");
-                continue;
-            }
-            return Err(e);
-        }
-
-        let cc = restore::get_clipboard_change_count();
-        sm.record_paste(cc);
-        last_cc = cc;
-
-        if let Err(e) = send_paste_chord() {
-            if matches!(paste, Paste::Image(_)) {
-                eprintln!("[inject] screenshot image paste failed (soft failure): {e:#}");
-                continue;
-            }
-            return Err(e);
-        }
-    }
+    let outcome = deliver(
+        &mut Mac {
+            target: focus,
+            settle,
+        },
+        &pastes,
+        whole_paste(text, images, target).as_ref(),
+        &mut sm,
+    )?;
 
     eprintln!(
         "[inject] target={} app={:?} pastes={} settle_ms={} outcome={}",
@@ -691,14 +832,11 @@ fn inject_macos_blocking_with_app(
 
     // Restore the original clipboard asynchronously after the target app reads
     // the paste, unless the user (or another dictation) changed the clipboard.
-    let clipboard_changed = matches!(
-        outcome,
-        PasteOutcome::Interrupted {
-            reason: InterruptReason::ClipboardChanged,
-            ..
-        }
-    );
-    if restore_clipboard && !clipboard_changed && sm.should_restore(last_cc) {
+    // After an interrupted paste the clipboard holds what the user needs next.
+    if restore_clipboard
+        && outcome == PasteOutcome::Done
+        && matches!(sm.state(), restore::RestoreState::Pasted { .. })
+    {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(restore_delay_ms));
             let curr_cc = restore::get_clipboard_change_count();
@@ -1125,6 +1263,174 @@ mod tests {
         );
     }
 
+    /// A Mac with fakes for the windows, the clipboard and the keyboard.
+    struct FakeMac {
+        permitted: bool,
+        /// The target check before each Cmd+V; the last answer repeats.
+        checks: Vec<FocusCheck>,
+        /// The user copies something after this many pastes.
+        user_copies_after: Option<usize>,
+        cmd_v_works: bool,
+        clipboard: Paste,
+        change_count: i64,
+        /// What each Cmd+V pasted.
+        pasted: Vec<Paste>,
+    }
+
+    impl FakeMac {
+        fn new(checks: &[FocusCheck]) -> Self {
+            Self {
+                permitted: true,
+                checks: checks.to_vec(),
+                user_copies_after: None,
+                cmd_v_works: true,
+                clipboard: Paste::Text("the user's own copy".into()),
+                change_count: 1,
+                pasted: Vec::new(),
+            }
+        }
+
+        fn deliver(&mut self, pastes: &[Paste], whole: &Paste) -> PasteOutcome {
+            let mut clipboard = restore::ClipboardStateMachine::new();
+            deliver(self, pastes, Some(whole), &mut clipboard).unwrap()
+        }
+    }
+
+    impl Desktop for FakeMac {
+        fn may_paste(&mut self) -> bool {
+            self.permitted
+        }
+        fn check_target(&mut self) -> FocusCheck {
+            if self.checks.len() > 1 {
+                self.checks.remove(0)
+            } else {
+                self.checks[0]
+            }
+        }
+        fn front_app(&mut self) -> Option<String> {
+            // Two windows of one app: the app token alone never changes.
+            Some("PID:1".into())
+        }
+        fn change_count(&mut self) -> Option<i64> {
+            Some(self.change_count)
+        }
+        fn write(&mut self, paste: &Paste) -> anyhow::Result<()> {
+            self.clipboard = paste.clone();
+            self.change_count += 1;
+            Ok(())
+        }
+        fn press_cmd_v(&mut self) -> anyhow::Result<()> {
+            anyhow::ensure!(self.cmd_v_works, "no key events");
+            self.pasted.push(self.clipboard.clone());
+            Ok(())
+        }
+        fn settle(&mut self) {
+            if self.user_copies_after == Some(self.pasted.len()) {
+                self.clipboard = Paste::Text("copied meanwhile".into());
+                self.change_count += 1;
+            }
+        }
+    }
+
+    fn pieces() -> (Vec<Paste>, Paste) {
+        let pieces = ["one ", "two ", "three"].map(|t| Paste::Text(t.into()));
+        (pieces.to_vec(), Paste::Text("one two three".into()))
+    }
+
+    fn stopped(pasted: usize, total: usize, reason: InterruptReason) -> PasteOutcome {
+        PasteOutcome::Interrupted {
+            pasted,
+            total,
+            reason,
+        }
+    }
+
+    #[test]
+    fn every_piece_is_pasted_while_the_window_keeps_the_keyboard() {
+        let (pieces, whole) = pieces();
+        let mut mac = FakeMac::new(&[FocusCheck::Same]);
+        assert_eq!(mac.deliver(&pieces, &whole), PasteOutcome::Done);
+        assert_eq!(mac.pasted, pieces);
+    }
+
+    #[test]
+    fn a_single_paste_is_checked_too() {
+        // The user switched windows while the speech was being transcribed.
+        let whole = Paste::Text("private words".into());
+        for (check, reason) in [
+            (FocusCheck::Changed, InterruptReason::FocusChanged),
+            (FocusCheck::Unknown, InterruptReason::WindowUnknown),
+        ] {
+            let mut mac = FakeMac::new(&[check]);
+            let outcome = mac.deliver(std::slice::from_ref(&whole), &whole);
+            assert_eq!(outcome, stopped(0, 1, reason));
+            assert!(mac.pasted.is_empty(), "pasted into the wrong window");
+            assert_eq!(mac.clipboard, whole, "the text waits for Cmd+V");
+        }
+    }
+
+    #[test]
+    fn a_window_change_between_pieces_stops_the_paste() {
+        let (pieces, whole) = pieces();
+        let mut mac = FakeMac::new(&[FocusCheck::Same, FocusCheck::Changed]);
+        let outcome = mac.deliver(&pieces, &whole);
+        assert_eq!(outcome, stopped(1, 3, InterruptReason::FocusChanged));
+        assert_eq!(mac.pasted, pieces[..1]);
+        assert_eq!(mac.clipboard, whole, "all of it, not the unpasted piece");
+    }
+
+    #[test]
+    fn without_permission_nothing_is_reported_as_pasted() {
+        let (pieces, whole) = pieces();
+        let mut mac = FakeMac::new(&[FocusCheck::Same]);
+        mac.permitted = false;
+        let outcome = mac.deliver(&pieces, &whole);
+        assert_eq!(outcome, stopped(0, 3, InterruptReason::NoPermission));
+        assert!(mac.pasted.is_empty());
+        assert_eq!(mac.clipboard, whole);
+        let notice = outcome.notice().unwrap();
+        assert!(notice.contains("Accessibility") && notice.contains("Cmd+V"));
+    }
+
+    #[test]
+    fn a_failed_cmd_v_leaves_the_text_on_the_clipboard() {
+        let (pieces, whole) = pieces();
+        let mut mac = FakeMac::new(&[FocusCheck::Same]);
+        mac.cmd_v_works = false;
+        let outcome = mac.deliver(&pieces, &whole);
+        assert_eq!(outcome, stopped(0, 3, InterruptReason::PasteFailed));
+        assert_eq!(mac.clipboard, whole);
+    }
+
+    #[test]
+    fn a_copy_the_user_makes_between_pieces_is_kept() {
+        let (pieces, whole) = pieces();
+        let mut mac = FakeMac::new(&[FocusCheck::Same]);
+        mac.user_copies_after = Some(2);
+        let outcome = mac.deliver(&pieces, &whole);
+        assert_eq!(outcome, stopped(2, 3, InterruptReason::ClipboardChanged));
+        assert_eq!(mac.clipboard, Paste::Text("copied meanwhile".into()));
+    }
+
+    #[test]
+    fn what_waits_on_the_clipboard_is_what_the_target_would_have_got() {
+        let imgs = paths(&["context-1.png", "context-2.png"]);
+        assert_eq!(
+            whole_paste("Explain", &imgs[..1], Target::Terminal),
+            Some(Paste::Text(
+                "Explain \"/tmp/session/context-1.png\"".to_string()
+            ))
+        );
+        assert_eq!(
+            whole_paste("Explain", &imgs, Target::Other),
+            Some(Paste::Text("Explain".to_string()))
+        );
+        assert_eq!(
+            whole_paste("", &imgs, Target::Other),
+            Some(Paste::Image(imgs[1].clone()))
+        );
+    }
+
     #[test]
     fn test_paste_outcome_notices() {
         assert_eq!(PasteOutcome::Done.notice(), None);
@@ -1135,7 +1441,7 @@ mod tests {
         };
         assert_eq!(
             focus.notice().unwrap(),
-            "Focus changed - pasted 3 of 9 parts. Alt+I inserts the whole dictation again."
+            "Focus changed - pasted 3 of 9 parts. The whole dictation is copied: press Cmd+V where you want it."
         );
         let clip = PasteOutcome::Interrupted {
             pasted: 2,

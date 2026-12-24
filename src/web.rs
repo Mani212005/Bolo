@@ -791,6 +791,7 @@ fn state(config_path: &Path, shared: &Arc<Mutex<Shared>>) -> anyhow::Result<Valu
         "pill_show_when_idle": doc.bool_at(&["pill", "show_when_idle"], true),
         // Only macOS has a pill renderer so far.
         "pill_supported": cfg!(target_os = "macos"),
+        "permission_problems": crate::hotkey::permission_problems(),
         "jev_timeout_ms": doc.int_at(
             &["formatting", "jev", "timeout_ms"],
             crate::jev::DEFAULT_TIMEOUT_MS as i64,

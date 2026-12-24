@@ -2,6 +2,7 @@ use super::HotkeyListener;
 use anyhow::Result;
 use std::cell::Cell;
 use std::os::raw::c_void;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 type CGEventRef = *mut c_void;
@@ -83,8 +84,11 @@ extern "C" {
     static kCFRunLoopCommonModes: *const c_void;
 }
 
+type Callback = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 struct TapContext {
-    callback: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    callback: Callback,
+    keys: Keys,
     port: CFMachPortRef,
     /// Touched only on the tap's own run-loop thread.
     hold: Cell<ControlHold>,
@@ -220,6 +224,108 @@ pub(crate) fn match_hotkey(keycode: i64, flags: u64, autorepeat: i64) -> Option<
     }
 }
 
+/// Who takes the hotkeys off the keyboard, so that they do not also type into
+/// the user's document ("√" for Option+V).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Keys {
+    /// The event tap, which may drop key presses: Accessibility is granted.
+    Tap,
+    /// macOS itself, for these commands ([`system_keys`]). A tap that may only
+    /// listen sees the same presses and must leave them alone.
+    System(Vec<&'static str>),
+}
+
+/// What the tap does with a key press.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyPress {
+    /// Not Bolo's, or macOS already delivered it as a hotkey.
+    Pass,
+    Run(&'static str),
+}
+
+pub(crate) fn key_pressed(keys: &Keys, keycode: i64, flags: u64, autorepeat: i64) -> KeyPress {
+    match (match_hotkey(keycode, flags, autorepeat), keys) {
+        (None, _) => KeyPress::Pass,
+        (Some(cmd), Keys::System(taken)) if taken.contains(&cmd) => KeyPress::Pass,
+        (Some(cmd), _) => KeyPress::Run(cmd),
+    }
+}
+
+/// How the hotkeys work right now, for the dashboard.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Status {
+    /// The hotkeys that also type into the user's document.
+    leaking: Vec<&'static str>,
+    /// The hotkeys that do nothing.
+    dead: Vec<&'static str>,
+    /// Holding Control and circling cannot capture the screen.
+    no_circle: bool,
+}
+
+static STATUS: Mutex<Status> = Mutex::new(Status {
+    leaking: Vec::new(),
+    dead: Vec::new(),
+    no_circle: false,
+});
+
+/// What does not work because macOS has not allowed it, and how to fix it, in
+/// words for the user. Empty when all is well.
+pub fn problems() -> Vec<String> {
+    describe(crate::inject::focus::may_paste(), &STATUS.lock().unwrap())
+}
+
+fn describe(may_paste: bool, status: &Status) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !may_paste {
+        problems.push(
+            "Bolo cannot paste. Your dictations are copied: press Cmd+V where you want them."
+                .to_string(),
+        );
+    }
+    if !status.leaking.is_empty() {
+        problems.push(format!(
+            "These shortcuts work but also type into your document: {}.",
+            status.leaking.join(", ")
+        ));
+    }
+    if !status.dead.is_empty() {
+        problems.push(format!(
+            "These shortcuts do not work: {}.",
+            status.dead.join(", ")
+        ));
+    }
+    if status.no_circle {
+        problems.push("Holding Control and circling cannot capture the screen.".to_string());
+    }
+    if !problems.is_empty() {
+        problems.push(format!(
+            "To fix this: {} Then restart Bolo.",
+            crate::inject::macos::ACCESSIBILITY_FIX
+        ));
+    }
+    problems
+}
+
+/// The status without Accessibility, when macOS took the hotkeys in `taken`
+/// and a tap can (`listening`) or cannot see the rest.
+fn degraded_status(taken: &[&'static str], listening: bool) -> Status {
+    let missed: Vec<&'static str> = system_keys::HOTKEYS
+        .iter()
+        .filter(|key| !taken.contains(&key.cmd))
+        .map(|key| key.label)
+        .collect();
+    let (leaking, dead) = if listening {
+        (missed, Vec::new())
+    } else {
+        (Vec::new(), missed)
+    };
+    Status {
+        leaking,
+        dead,
+        no_circle: !listening,
+    }
+}
+
 pub(crate) fn is_mouse_modifier_active(flags: u64) -> bool {
     (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0
 }
@@ -338,8 +444,15 @@ unsafe extern "C" fn event_tap_callback(
         let flags = CGEventGetFlags(event);
         let autorepeat = CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_AUTOREPEAT);
 
-        if let Some(cmd) = match_hotkey(keycode, flags, autorepeat) {
-            eprintln!("[macos-hotkey] {cmd} matched -> swallowing event");
+        if let KeyPress::Run(cmd) = key_pressed(&ctx.keys, keycode, flags, autorepeat) {
+            eprintln!(
+                "[macos-hotkey] {cmd} matched -> {}",
+                if ctx.keys == Keys::Tap {
+                    "swallowing event"
+                } else {
+                    "listen-only, the key also reaches the app"
+                }
+            );
             (ctx.callback)(cmd);
             return std::ptr::null_mut();
         }
@@ -358,72 +471,267 @@ impl MacOsHotkeyListener {
 
 impl HotkeyListener for MacOsHotkeyListener {
     fn start(&self, callback: Box<dyn Fn(&str) -> bool + Send + Sync>) -> Result<()> {
+        let callback: Callback = Arc::from(callback);
         std::thread::spawn(move || {
-            unsafe {
-                // Event mask: KeyDown, modifier changes (Control) and mouse movements/drags
-                let event_mask: u64 = (1 << K_CG_EVENT_KEY_DOWN)
-                    | (1 << K_CG_EVENT_FLAGS_CHANGED)
-                    | (1 << K_CG_EVENT_MOUSE_MOVED)
-                    | (1 << K_CG_EVENT_LEFT_MOUSE_DRAGGED)
-                    | (1 << K_CG_EVENT_RIGHT_MOUSE_DRAGGED);
-
-                let ctx_box = Box::new(TapContext {
-                    callback,
-                    port: std::ptr::null_mut(),
-                    hold: Cell::new(ControlHold::default()),
-                });
-                let ctx_raw = Box::into_raw(ctx_box);
-
-                let mut port = CGEventTapCreate(
-                    K_CG_SESSION_EVENT_TAP,
-                    K_CG_HEAD_INSERT_EVENT_TAP,
-                    K_CG_EVENT_TAP_OPTION_DEFAULT,
-                    event_mask,
-                    event_tap_callback,
-                    ctx_raw as *mut c_void,
-                );
-
-                let listen_only = port.is_null();
-                if listen_only {
-                    // Without Accessibility: hotkeys are not swallowed and the
-                    // Control-press freeze cannot keep moves from the apps.
-                    port = CGEventTapCreate(
-                        K_CG_SESSION_EVENT_TAP,
-                        K_CG_HEAD_INSERT_EVENT_TAP,
-                        K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
-                        event_mask,
-                        event_tap_callback,
-                        ctx_raw as *mut c_void,
-                    );
-                }
-
-                if port.is_null() {
-                    eprintln!("[macos-hotkey] CGEventTapCreate failed - ensure Accessibility permissions are granted to Bolo in macOS System Settings");
-                    return;
-                }
-
-                (*ctx_raw).port = port;
-
-                let source = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
-                if source.is_null() {
-                    eprintln!("[macos-hotkey] CFMachPortCreateRunLoopSource failed");
-                    return;
-                }
-
-                let run_loop = CFRunLoopGetCurrent();
-                CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
-                CGEventTapEnable(port, true);
-
-                eprintln!(
-                    "[macos-hotkey] native CGEventTap active ({}) with kernel-level autorepeat filtering (Ctrl+Space, Opt+V, Opt+P, Opt+I)",
-                    if listen_only { "listen-only" } else { "active" }
-                );
-
-                CFRunLoopRun();
+            if run_tap(K_CG_EVENT_TAP_OPTION_DEFAULT, Keys::Tap, &callback) {
+                return;
+            }
+            // Without Accessibility a tap can only listen: it cannot swallow
+            // the hotkeys, and the Control-press freeze cannot keep moves from
+            // the apps. macOS's own hotkeys need no permission and are taken
+            // off the keyboard, so they stand in for the tap.
+            let taken = system_keys::start(system_keys::HOTKEYS, Arc::clone(&callback));
+            eprintln!(
+                "[macos-hotkey] Accessibility is not granted; macOS delivers {} of {} hotkeys",
+                taken.len(),
+                system_keys::HOTKEYS.len()
+            );
+            *STATUS.lock().unwrap() = degraded_status(&taken, true);
+            if !run_tap(
+                K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                Keys::System(taken.clone()),
+                &callback,
+            ) {
+                eprintln!("[macos-hotkey] no event tap - ensure Accessibility permissions are granted to Bolo in macOS System Settings");
+                *STATUS.lock().unwrap() = degraded_status(&taken, false);
             }
         });
 
         Ok(())
+    }
+}
+
+/// Watches the keyboard and pointer on this thread for good; returns false if
+/// macOS does not allow this kind of tap.
+fn run_tap(options: u32, keys: Keys, callback: &Callback) -> bool {
+    // Event mask: KeyDown, modifier changes (Control) and mouse movements/drags
+    let event_mask: u64 = (1 << K_CG_EVENT_KEY_DOWN)
+        | (1 << K_CG_EVENT_FLAGS_CHANGED)
+        | (1 << K_CG_EVENT_MOUSE_MOVED)
+        | (1 << K_CG_EVENT_LEFT_MOUSE_DRAGGED)
+        | (1 << K_CG_EVENT_RIGHT_MOUSE_DRAGGED);
+    unsafe {
+        let ctx_raw = Box::into_raw(Box::new(TapContext {
+            callback: Arc::clone(callback),
+            keys,
+            port: std::ptr::null_mut(),
+            hold: Cell::new(ControlHold::default()),
+        }));
+        let port = CGEventTapCreate(
+            K_CG_SESSION_EVENT_TAP,
+            K_CG_HEAD_INSERT_EVENT_TAP,
+            options,
+            event_mask,
+            event_tap_callback,
+            ctx_raw as *mut c_void,
+        );
+        if port.is_null() {
+            drop(Box::from_raw(ctx_raw));
+            return false;
+        }
+        (*ctx_raw).port = port;
+
+        let source = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
+        if source.is_null() {
+            eprintln!("[macos-hotkey] CFMachPortCreateRunLoopSource failed");
+            return false;
+        }
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+        CGEventTapEnable(port, true);
+        eprintln!(
+            "[macos-hotkey] native CGEventTap active ({}) with kernel-level autorepeat filtering (Ctrl+Space, Opt+V, Opt+P, Opt+I)",
+            if options == K_CG_EVENT_TAP_OPTION_LISTEN_ONLY { "listen-only" } else { "active" }
+        );
+        CFRunLoopRun();
+    }
+    true
+}
+
+/// Hotkeys registered with macOS (`RegisterEventHotKey`). They need no
+/// permission, and macOS keeps the key press from the app in front.
+mod system_keys {
+    use super::*;
+
+    pub(super) struct HotKey {
+        pub cmd: &'static str,
+        /// As shown to the user.
+        pub label: &'static str,
+        pub keycode: u32,
+        pub modifiers: u32,
+    }
+
+    const OPTION: u32 = 1 << 11;
+    const CONTROL: u32 = 1 << 12;
+
+    /// The hotkeys of [`match_hotkey`].
+    pub(super) const HOTKEYS: &[HotKey] = &[
+        HotKey {
+            cmd: "toggle",
+            label: "Control+Space",
+            keycode: KEY_SPACE as u32,
+            modifiers: CONTROL,
+        },
+        HotKey {
+            cmd: "quick-splice",
+            label: "Option+V",
+            keycode: KEY_V as u32,
+            modifiers: OPTION,
+        },
+        HotKey {
+            cmd: "pause",
+            label: "Option+P",
+            keycode: KEY_P as u32,
+            modifiers: OPTION,
+        },
+        HotKey {
+            cmd: "insert-last",
+            label: "Option+I",
+            keycode: KEY_I as u32,
+            modifiers: OPTION,
+        },
+    ];
+
+    type EventRef = *mut c_void;
+    type TargetRef = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct HotKeyId {
+        signature: u32,
+        id: u32,
+    }
+
+    #[repr(C)]
+    struct EventType {
+        class: u32,
+        kind: u32,
+    }
+
+    type Handler = unsafe extern "C" fn(*mut c_void, EventRef, *mut c_void) -> i32;
+
+    const CLASS_KEYBOARD: u32 = u32::from_be_bytes(*b"keyb");
+    const HOT_KEY_PRESSED: u32 = 5;
+    const PARAM_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+    const TYPE_HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
+    const SIGNATURE: u32 = u32::from_be_bytes(*b"bolo");
+    const FOREVER: f64 = -1.0;
+
+    #[link(name = "Carbon", kind = "framework")]
+    extern "C" {
+        fn GetEventDispatcherTarget() -> TargetRef;
+        fn InstallEventHandler(
+            target: TargetRef,
+            handler: Handler,
+            count: usize,
+            types: *const EventType,
+            user_data: *mut c_void,
+            out: *mut *mut c_void,
+        ) -> i32;
+        fn RegisterEventHotKey(
+            keycode: u32,
+            modifiers: u32,
+            id: HotKeyId,
+            target: TargetRef,
+            options: u32,
+            out: *mut *mut c_void,
+        ) -> i32;
+        fn ReceiveNextEvent(
+            count: usize,
+            types: *const EventType,
+            timeout: f64,
+            pull: u8,
+            out: *mut EventRef,
+        ) -> i32;
+        fn SendEventToEventTarget(event: EventRef, target: TargetRef) -> i32;
+        fn ReleaseEvent(event: EventRef);
+        fn GetEventParameter(
+            event: EventRef,
+            name: u32,
+            kind: u32,
+            actual_kind: *mut u32,
+            size: usize,
+            actual_size: *mut usize,
+            out: *mut c_void,
+        ) -> i32;
+    }
+
+    struct Registered {
+        keys: &'static [HotKey],
+        callback: Callback,
+    }
+
+    unsafe extern "C" fn pressed(_: *mut c_void, event: EventRef, user_data: *mut c_void) -> i32 {
+        let registered = &*(user_data as *const Registered);
+        let mut id = HotKeyId::default();
+        let status = GetEventParameter(
+            event,
+            PARAM_DIRECT_OBJECT,
+            TYPE_HOT_KEY_ID,
+            std::ptr::null_mut(),
+            std::mem::size_of::<HotKeyId>(),
+            std::ptr::null_mut(),
+            &mut id as *mut HotKeyId as *mut c_void,
+        );
+        if status == 0 && id.signature == SIGNATURE {
+            if let Some(key) = registered.keys.get(id.id as usize) {
+                eprintln!("[macos-hotkey] {} delivered by macOS", key.cmd);
+                (registered.callback)(key.cmd);
+            }
+        }
+        status
+    }
+
+    /// Registers `keys` and serves them on their own thread. Returns the
+    /// commands macOS accepted; another app may already own a key.
+    pub(super) fn start(keys: &'static [HotKey], callback: Callback) -> Vec<&'static str> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let target = GetEventDispatcherTarget();
+            let kind = EventType {
+                class: CLASS_KEYBOARD,
+                kind: HOT_KEY_PRESSED,
+            };
+            let context = Box::into_raw(Box::new(Registered { keys, callback }));
+            let status = InstallEventHandler(
+                target,
+                pressed,
+                1,
+                &kind,
+                context as *mut c_void,
+                std::ptr::null_mut(),
+            );
+            if status != 0 {
+                eprintln!("[macos-hotkey] cannot receive hotkeys (error {status})");
+                return;
+            }
+            let mut taken = Vec::new();
+            for (id, key) in keys.iter().enumerate() {
+                let id = HotKeyId {
+                    signature: SIGNATURE,
+                    id: id as u32,
+                };
+                let mut out = std::ptr::null_mut();
+                let status =
+                    RegisterEventHotKey(key.keycode, key.modifiers, id, target, 0, &mut out);
+                if status == 0 {
+                    taken.push(key.cmd);
+                } else {
+                    eprintln!(
+                        "[macos-hotkey] macOS refused {} (error {status})",
+                        key.label
+                    );
+                }
+            }
+            let _ = tx.send(taken);
+            loop {
+                let mut event = std::ptr::null_mut();
+                if ReceiveNextEvent(0, std::ptr::null(), FOREVER, 1, &mut event) == 0 {
+                    SendEventToEventTarget(event, target);
+                    ReleaseEvent(event);
+                }
+            }
+        });
+        rx.recv().unwrap_or_default()
     }
 }
 
@@ -532,6 +840,80 @@ mod tests {
 
         // Unrelated key should not match
         assert_eq!(match_hotkey(12, K_CG_EVENT_FLAG_MASK_CONTROL, 0), None);
+    }
+
+    #[test]
+    fn listen_only_leaves_hotkeys_macos_delivers_alone() {
+        let press = |keys: &Keys, key| key_pressed(keys, key, K_CG_EVENT_FLAG_MASK_ALTERNATE, 0);
+        // An active tap runs and swallows them itself.
+        assert_eq!(press(&Keys::Tap, KEY_V), KeyPress::Run("quick-splice"));
+        // Running them here too would toggle, pause or splice twice.
+        let all = Keys::System(system_keys::HOTKEYS.iter().map(|k| k.cmd).collect());
+        for key in [KEY_V, KEY_P, KEY_I] {
+            assert_eq!(press(&all, key), KeyPress::Pass);
+        }
+        // One macOS refused still works, though it leaks.
+        let some = Keys::System(vec!["toggle", "pause"]);
+        assert_eq!(press(&some, KEY_V), KeyPress::Run("quick-splice"));
+        assert_eq!(press(&some, KEY_P), KeyPress::Pass);
+    }
+
+    #[test]
+    #[ignore = "press Option+J in a scratch text field within 5 s; it must type nothing"]
+    fn macos_delivers_a_registered_hotkey() {
+        const PROBE: &[system_keys::HotKey] = &[system_keys::HotKey {
+            cmd: "probe",
+            label: "Option+J",
+            keycode: 38,
+            modifiers: 1 << 11,
+        }];
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let taken = system_keys::start(
+            PROBE,
+            Arc::new(move |cmd| tx.lock().unwrap().send(cmd.to_string()).is_ok()),
+        );
+        assert_eq!(taken, ["probe"]);
+        eprintln!("ready");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), "probe");
+        assert!(
+            rx.recv_timeout(Duration::from_secs(1)).is_err(),
+            "ran twice"
+        );
+    }
+
+    #[test]
+    fn macos_is_given_the_same_hotkeys_the_tap_matches() {
+        const CARBON_CONTROL: u32 = 1 << 12;
+        for key in system_keys::HOTKEYS {
+            let flags = if key.modifiers == CARBON_CONTROL {
+                K_CG_EVENT_FLAG_MASK_CONTROL
+            } else {
+                K_CG_EVENT_FLAG_MASK_ALTERNATE
+            };
+            assert_eq!(match_hotkey(key.keycode.into(), flags, 0), Some(key.cmd));
+        }
+    }
+
+    #[test]
+    fn the_status_names_the_hotkeys_that_leak_or_do_nothing() {
+        let all: Vec<_> = system_keys::HOTKEYS.iter().map(|k| k.cmd).collect();
+        assert_eq!(degraded_status(&all, true), Status::default());
+        let without_v = ["toggle", "pause", "insert-last"];
+        let listening = degraded_status(&without_v, true);
+        assert_eq!(listening.leaking, ["Option+V"]);
+        assert!(listening.dead.is_empty() && !listening.no_circle);
+        let deaf = degraded_status(&without_v, false);
+        assert_eq!(deaf.dead, ["Option+V"]);
+        assert!(deaf.leaking.is_empty() && deaf.no_circle);
+
+        assert!(describe(true, &Status::default()).is_empty());
+        let leaks = describe(true, &listening);
+        assert_eq!(leaks.len(), 2);
+        assert!(leaks[0].contains("also type into your document: Option+V."));
+        let all_wrong = describe(false, &deaf);
+        assert_eq!(all_wrong.len(), 4);
+        assert!(all_wrong[3].contains("Accessibility"));
     }
 
     use super::testing::{recorded_circle, Recorded};

@@ -16,6 +16,14 @@ pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+/// What macOS has not allowed Bolo to do, in words for the user.
+pub fn permission_problems() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    return macos::problems();
+    #[cfg(not(target_os = "macos"))]
+    Vec::new()
+}
+
 pub fn get_listener() -> Box<dyn HotkeyListener> {
     #[cfg(target_os = "linux")]
     return Box::new(linux::LinuxHotkeyListener::new());

@@ -1380,6 +1380,32 @@ mod perf_bench {
 
             println!("BENCH macos_frontmost_app_ms={frontmost_ms:.3}");
             println!("BENCH macos_frontmost_token_ms={token_ms:.3}");
+            if let Some(target) = crate::inject::focus::Focus::now() {
+                let mut same = 0;
+                let mut checks: Vec<f64> = (0..1000)
+                    .map(|_| {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        let t0 = Instant::now();
+                        let answer = target.check();
+                        let took = t0.elapsed().as_secs_f64() * 1e3;
+                        same += (answer == crate::inject::focus::FocusCheck::Same) as u32;
+                        took
+                    })
+                    .collect();
+                checks.sort_by(f64::total_cmp);
+                println!(
+                    "BENCH macos_paste_target_check_ms p50={:.3} p99={:.3} max={:.3} same={same}/1000",
+                    checks[499], checks[989], checks[999]
+                );
+                for _ in 0..3 {
+                    let t0 = Instant::now();
+                    black_box(target.app());
+                    println!(
+                        "BENCH macos_paste_target_app_ms={:.3}",
+                        t0.elapsed().as_secs_f64() * 1e3
+                    );
+                }
+            }
             println!("BENCH macos_clipboard_change_count_us={cc_us:.1}");
         }
     }
