@@ -1879,7 +1879,8 @@ pub(crate) enum Toggle {
     Stopping,
     /// Recording, within 800 ms of the start: ignored.
     Debounced,
-    /// Paused: the dictation so far is being transcribed.
+    /// Paused, or a pause still settling: the dictation so far is being
+    /// transcribed.
     Finishing,
     /// Already transcribing.
     Busy,
