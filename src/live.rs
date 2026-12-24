@@ -120,19 +120,28 @@ struct Session {
 impl Session {
     fn run(&self, rx: &Receiver<Msg>) {
         let mut ears = None;
+        // The dictation that still needs its helper.
+        let (mut waiting, mut started) = (None, None);
         for msg in rx {
             match msg {
                 Msg::Phase(Phase::Recording, dictation) => {
-                    if ears.is_none() && self.hub.pill_visible() && self.hub.pill().live_words {
-                        ears = self.listen(dictation);
+                    if started != Some(dictation) {
+                        waiting = Some(dictation);
                     }
                 }
                 Msg::Phase(Phase::Paused, _) => {}
                 Msg::Phase(..) => {
+                    waiting = None;
                     ears = None;
                     self.reap();
                 }
                 Msg::Heard(chunk) => {
+                    // Asked again at every chunk: a pill that was just installed
+                    // can take seconds to appear.
+                    if waiting.is_some() && self.hub.pill_visible() && self.hub.pill().live_words {
+                        started = waiting.take();
+                        ears = started.and_then(|dictation| self.listen(dictation));
+                    }
                     let Some(pipe) = &mut ears else { continue };
                     let bytes: Vec<u8> = chunk.iter().flat_map(|s| s.to_le_bytes()).collect();
                     if pipe.write_all(&bytes).is_err() {
@@ -436,10 +445,44 @@ mod tests {
     }
 
     #[test]
+    fn a_pill_that_appears_late_still_gets_the_words() {
+        // The first start of a newly installed pill can take seconds.
+        let (hub, _rx, dir) = lab(
+            "late",
+            r#"echo x >> starts; echo '{"text":"hello there","ended":false}'; exec cat > /dev/null"#,
+            true,
+        );
+        let pill = hub.pill();
+        hub.set_pill(PillConfig {
+            style: PillStyle::Hidden,
+            ..pill.clone()
+        });
+        hub.publish(Event::Phase(Phase::Recording));
+        hub.hear(&[0; 512], true);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!dir.join("starts").exists(), "nothing could show them yet");
+        hub.set_pill(pill);
+        until("the helper runs", || {
+            hub.hear(&[0; 512], true);
+            dir.join("starts").exists()
+        });
+        // Once for a dictation, however long it is.
+        hub.publish(Event::Phase(Phase::Paused));
+        hub.publish(Event::Phase(Phase::Recording));
+        hub.hear(&[0; 512], true);
+        std::thread::sleep(Duration::from_millis(200));
+        let starts = std::fs::read_to_string(dir.join("starts")).unwrap();
+        assert_eq!(starts.lines().count(), 1);
+        hub.publish(Event::Phase(Phase::Idle));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_helper_that_hangs_or_dies_holds_nothing_up() {
         for script in ["echo $$ > pid; exec sleep 60", "echo $$ > pid; exit 1"] {
             let (hub, _rx, dir) = lab("hangs", script, true);
             hub.publish(Event::Phase(Phase::Recording));
+            hub.hear(&[0; 512], true);
             until("the helper runs", || dir.join("pid").exists());
             let start = Instant::now();
             for _ in 0..BACKLOG * 4 {

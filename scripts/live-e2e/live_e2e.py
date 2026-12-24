@@ -31,6 +31,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -41,7 +42,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "focus-e2e"))
 sys.dont_write_bytecode = True
-from focus_e2e import wait_for_quiet  # noqa: E402
+from focus_e2e import idle_seconds, wait_for_quiet  # noqa: E402
 
 SENTENCE = (
     "Please open the project board and move the login task to review. Then write a short note for "
@@ -182,7 +183,7 @@ def main():
     ap.add_argument("--model", default="small.en", help="a local model that is already installed")
     ap.add_argument("--style", default="small", choices=["small", "large"])
     ap.add_argument("--voice", default="Samantha")
-    ap.add_argument("--volume", type=int, default=45)
+    ap.add_argument("--volume", type=int, default=35)
     ap.add_argument("--play", help="a WAV to play instead of the sentence; prints only numbers")
     ap.add_argument("--record", help="record the TextEdit window to this .mov")
     ap.add_argument("--quiet", type=float, default=30, help="seconds the Mac must be unused")
@@ -202,9 +203,12 @@ def main():
     open(document, "w").close()
     volume = re.search(r"output volume:(\d+).*output muted:(\w+)", out("osascript", "-e", "get volume settings"))
     was_open = bool(out("pgrep", "-x", "TextEdit").strip())
+    front = None
     bolo = camera = None
+    used = True
     try:
         wait_for_quiet(args.quiet)
+        front = out(tool, "front").strip()
         subprocess.run(["open", "-a", "TextEdit", document], check=True)
         wait(lambda: "no window" not in out(tool, "place", name), 20, "the TextEdit window")
         x, y, w, h, *position = out(tool, "place", name).split()
@@ -212,31 +216,37 @@ def main():
         time.sleep(4)  # the pill appears, and the model loads
         wait_for_quiet(min(args.quiet, 5))
         out(tool, "place", name)
-        wait(lambda: out(tool, "front").strip() == "TextEdit", 5, "TextEdit to get the keyboard")
+        wait(lambda: out(tool, "front") == out("pgrep", "-x", "TextEdit"), 5, "TextEdit to get the keyboard")
         subprocess.run(["osascript", "-e", f"set volume output volume {args.volume} without output muted"])
         if args.record:
             camera = subprocess.Popen(
-                ["screencapture", "-v", "-x", f"-R{x},{y},{w},{h}", args.record], stdin=subprocess.PIPE
+                ["screencapture", "-v", "-x", f"-R{x},{y},{w},{h}", args.record]
             )
             time.sleep(1.5)
         bolo.command("toggle")
         wait(lambda: bolo.seen(type="level"), 10, "sound from the microphone")
         time.sleep(0.4)
-        began = time.monotonic()
+        quiet_from, began = idle_seconds(), time.monotonic()
         player = subprocess.Popen(["afplay", sound])
         helper = 0
         while player.poll() is None:
+            if idle_seconds() < quiet_from:
+                player.kill()
+                raise RuntimeError("the Mac was used: stopped at once")
             helper = max(helper, memory_mb("bolo-live") + memory_mb("localspeechrecognition"))
             time.sleep(0.2)
         ended = time.monotonic()
         time.sleep(0.7)
         before = out(tool, "read", name)
+        # Read before Bolo presses Cmd+V, which counts as use.
+        used = idle_seconds() < quiet_from
         bolo.command("toggle")
         stopped = time.monotonic()
         wait(lambda: bolo.seen(type="outcome"), 90, "an outcome")
         done, outcome = bolo.seen(type="outcome")[0]
         time.sleep(1.5)
         after = out(tool, "read", name)
+        used = used or out(tool, "front") != out("pgrep", "-x", "TextEdit")
         shown = [(t, e["text"]) for t, e in bolo.seen(type="words")]
         with open(bolo.history) as f:
             history = [json.loads(line)["text"] for line in f]
@@ -256,21 +266,30 @@ def main():
         if not args.play:
             print(f"        live:  {shown[-1][1] if shown else ''}\n        final: {history[0] if history else ''}")
     finally:
-        if camera:
-            time.sleep(1)
-            camera.stdin.write(b"q")
-            camera.stdin.close()
-            camera.wait(30)
-        if bolo:
-            if failures:
-                print(re.sub(r'"[^"]*"', '"..."', bolo.log())[-1500:])
-            bolo.close()
         muted = "with" if volume.group(2) == "true" else "without"
         subprocess.run(["osascript", "-e", f"set volume output volume {volume.group(1)} {muted} output muted"])
+        if camera:
+            time.sleep(1)
+            camera.send_signal(signal.SIGINT)  # it finishes the file
+            try:
+                camera.wait(30)
+            except subprocess.TimeoutExpired:
+                camera.kill()
+            if used and os.path.exists(args.record):
+                os.remove(args.record)  # it may show the user's own windows
+                print("        the Mac was used meanwhile: the video is deleted, run it again")
+        if bolo:
+            if failures:
+                log = [line for line in bolo.log().splitlines() if "[live]" in line or "[bolo-live]" in line or "[pill]" in line]
+                print("\n".join(log) or "no live words lines in the log")
+                print("phases:", [e["phase"] for _, e in bolo.seen(type="phase")])
+            bolo.close()
         if was_open:
             out(tool, "close", name)
         else:
             subprocess.run(["pkill", "-x", "TextEdit"])
+        if front:
+            out(tool, "give", front)
         shutil.rmtree(scratch, ignore_errors=True)
     sys.exit(1 if failures else 0)
 

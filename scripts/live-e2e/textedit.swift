@@ -1,7 +1,8 @@
 // Drives one TextEdit window through Accessibility for live_e2e.py.
 //   textedit place <file name>   moves the window to a known place, prints "x y w h uuid-of-display"
 //   textedit read <file name>    prints the text in it
-//   textedit front               prints the name of the app that has the keyboard
+//   textedit front               prints the process id of the app that has the keyboard
+//   textedit give <process id>   gives the keyboard to that app
 //   textedit close <file name>   closes it
 import ApplicationServices
 import Cocoa
@@ -27,8 +28,20 @@ func window(_ title: String) -> AXUIElement? {
 }
 let arguments = CommandLine.arguments
 if arguments[1] == "front" {
-    print(NSWorkspace.shared.frontmostApplication?.localizedName ?? "")
+    print(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
     exit(0)
+}
+/// Also brings the app's Space forward, which a full-screen app may hide.
+func bringForward(_ pid: pid_t) {
+    AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+}
+if arguments[1] == "give" {
+    bringForward(pid_t(arguments[2])!)
+    exit(0)
+}
+if arguments[1] == "place", let app = textEdit() {
+    bringForward(app.processIdentifier)
+    Thread.sleep(forTimeInterval: 1)  // the Space slides in
 }
 guard let target = window((arguments[2] as NSString).deletingPathExtension) else {
     print("no window")
@@ -42,7 +55,6 @@ case "place":
     AXUIElementSetAttributeValue(target, kAXSizeAttribute as CFString, AXValueCreate(.cgSize, &size)!)
     AXUIElementSetAttributeValue(target, kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &origin)!)
     AXUIElementPerformAction(target, kAXRaiseAction as CFString)
-    textEdit()?.activate(options: [])
     AXValueGetValue(value(target, kAXPositionAttribute) as! AXValue, .cgPoint, &origin)
     AXValueGetValue(value(target, kAXSizeAttribute) as! AXValue, .cgSize, &size)
     let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as! NSNumber
