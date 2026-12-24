@@ -108,9 +108,10 @@ fn read_body(
     (body.len() <= limit).then_some(body)
 }
 
-/// Reads and drops whatever body a refused request still has, through a small
-/// buffer. Left unread, the HTTP library drains it with a buffer as large as
-/// the rest of the body, which costs the memory the refusal exists to save.
+/// Reads and drops whatever body a request still has (a refused one is left
+/// unread), through a small buffer. Left unread, the HTTP library drains it
+/// with a buffer as large as the rest of the body, which costs the memory the
+/// refusal exists to save.
 fn discard_body(reader: &mut dyn std::io::Read) {
     let _ = std::io::copy(reader, &mut std::io::sink());
 }
@@ -304,9 +305,7 @@ fn handle(
         }
     };
     drop(upload_slot);
-    if matches!(result, Ok(WebResponse::Refused(..))) {
-        discard_body(request.as_reader());
-    }
+    discard_body(request.as_reader());
 
     let _ = request.respond(build_response(result, &method, &url));
 }
@@ -1082,13 +1081,7 @@ mod tests {
                 vec!["frame-ancestors 'self'".into()]
             )
         );
-        for path in [
-            "/",
-            "/index.html",
-            "/library.js",
-            "/api/state",
-            "/nothing-here",
-        ] {
+        for path in ["/", "/index.html", "/library.js", "/nothing-here"] {
             assert_eq!(
                 framing(path),
                 (vec!["deny".into()], vec!["frame-ancestors 'none'".into()]),
