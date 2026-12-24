@@ -514,9 +514,9 @@ mod tests {
             "never-ready",
             &format!("[ \"$n\" = 1 ] && exec sleep 600\necho ready >&2\nwhile read line; do {REPLY}; done"),
         );
+        let t0 = Instant::now();
         let stt = FasterWhisperStt::with_launcher("fake", launcher, quick(100, 1_000)).unwrap();
         wait_for_start(&fake, 1);
-        let t0 = Instant::now();
         let err = stt.inner.request("/nonexistent.wav", 1.0).unwrap_err();
         assert!(
             err.to_string().contains("did not answer"),
@@ -524,7 +524,7 @@ mod tests {
         );
         let waited = t0.elapsed();
         assert!(
-            waited >= Duration::from_millis(900) && waited < Duration::from_secs(5),
+            waited >= Duration::from_millis(1_000) && waited < Duration::from_secs(5),
             "gave up after {waited:?}"
         );
         assert!(!alive(&fake.pid(1)));
