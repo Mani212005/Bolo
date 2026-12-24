@@ -1772,6 +1772,10 @@ fn freeze(
         frame
     });
     s.frozen = Some(Arc::clone(&pending));
+    // A new hold may circle the spot the last one did.
+    if let Some(detector) = s.vision_detector.as_mut() {
+        detector.reset();
+    }
     drop(s);
     pending.wait_within(confirm).is_some()
 }
@@ -2437,6 +2441,34 @@ mod tests {
             "ok"
         );
         assert!(!frozen(&shared));
+    }
+
+    #[test]
+    fn the_same_spot_can_be_circled_again_in_a_new_hold() {
+        let (shared, _hub, mut cfg) = daemon_state();
+        cfg.vision.enabled = true;
+        {
+            let mut s = shared.lock().unwrap();
+            s.set_phase(Phase::Recording);
+            s.vision_session_dir = Some(std::env::temp_dir().join("bolo-same-spot-test"));
+            s.vision_detector = Some(crate::vision::CircleGestureDetector::new(
+                cfg.vision.min_angle_degrees,
+            ));
+        }
+        let circled = |start: f64| {
+            let mut s = shared.lock().unwrap();
+            let detector = s.vision_detector.as_mut().unwrap();
+            (0..=48).any(|i| {
+                let turn = f64::from(i) / 48.0;
+                let angle = turn * std::f64::consts::TAU;
+                let point = (400.0 + 60.0 * angle.cos(), 300.0 + 60.0 * angle.sin());
+                detector.add(point, start + turn).is_some()
+            })
+        };
+        assert!(circled(0.0));
+        assert!(!circled(3.0), "going round on in one hold is one capture");
+        freeze(&shared, &cfg, || None, Duration::ZERO);
+        assert!(circled(6.0));
     }
 
     #[cfg(target_os = "macos")]
