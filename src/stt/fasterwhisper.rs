@@ -397,8 +397,9 @@ mod tests {
                 std::process::id()
             ));
             std::fs::create_dir_all(&dir).unwrap();
+            // `starts` last and in one step: a test must never read it half written.
             let body = format!(
-                "n=$(( $(cat starts 2>/dev/null || echo 0) + 1 ))\necho $n > starts\necho $$ >> pids\n{script}"
+                "n=$(( $(cat starts 2>/dev/null || echo 0) + 1 ))\necho $$ >> pids\necho $n > new && mv new starts\n{script}"
             );
             let cwd = dir.clone();
             let launcher: Launcher = Box::new(move || {
