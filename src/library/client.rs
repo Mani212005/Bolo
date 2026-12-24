@@ -133,9 +133,15 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let t = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut buf = vec![0u8; 4096];
-            let n = s.read(&mut buf).unwrap();
-            let got = String::from_utf8_lossy(&buf[..n]).to_string();
+            // The head and body arrive in separate writes; read until both are in.
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !got.ends_with(b"\r\n\r\n{\"a\":1}") {
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "client closed before sending the whole request");
+                got.extend_from_slice(&buf[..n]);
+            }
+            let got = String::from_utf8_lossy(&got).to_string();
             s.write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok")
                 .unwrap();
             got
