@@ -113,6 +113,9 @@ pub(crate) struct Shared {
     finish_after_pause: bool,
     /// Signalled when a pending pause settles.
     pause_settled: Arc<Condvar>,
+    /// The latest dictation that gave the pipeline something to deliver
+    /// (speech, or text to insert); 0 means none yet.
+    gave_pieces: u64,
     /// Control channel into the active endpointer, while recording.
     pub(crate) control_tx: Option<Sender<Control>>,
     /// When the starting toggle arrived, for the toggle→capture metric.
@@ -331,10 +334,9 @@ fn outcome_event(kind: &'static str, detail: &'static str, chars: Option<usize>)
     }
 }
 
-/// Ends a session that never reached the pipeline (no mic, endpointer error):
+/// Ends a session that has nothing to deliver (no mic, endpointer error):
 /// report why, then go idle.
-fn end_session(shared: &Arc<Mutex<Shared>>, closing: Event) {
-    let mut s = shared.lock().unwrap();
+fn end_session(s: &mut Shared, closing: Event) {
     s.events.publish(closing);
     s.set_phase(Phase::Idle);
     s.toggle_t0 = None;
@@ -354,9 +356,9 @@ fn mic_opened(s: &mut Shared, control_tx: Sender<Control>) {
 }
 
 /// The audio thread could not capture for dictation `session` (`kind` says
-/// why: the microphone did not open, or the endpointer failed). The
-/// pipeline ends the dictation: the speech it already has is delivered,
-/// never left over for the next one.
+/// why: the microphone did not open, or the endpointer failed). A dictation
+/// with nothing to deliver just ends; otherwise the pipeline ends it: the
+/// speech it already has is delivered, never left over for the next one.
 fn audio_failed(
     shared: &Arc<Mutex<Shared>>,
     pipeline_tx: &Sender<PipelineMsg>,
@@ -365,10 +367,29 @@ fn audio_failed(
 ) {
     let mut s = shared.lock().unwrap();
     s.control_tx = None;
+    s.settle_pause();
+    if s.gave_pieces != session {
+        end_session(&mut s, outcome_event(kind, "", None));
+        return;
+    }
     s.toggle_t0 = None;
     s.set_phase(Phase::Processing);
-    s.settle_pause();
     let _ = pipeline_tx.send(PipelineMsg::Failed { session, kind });
+}
+
+/// Queues `text` for the paused dictation, after the speech it has so far.
+fn insert_text(
+    s: &mut Shared,
+    pipeline_tx: &Sender<PipelineMsg>,
+    text: String,
+) -> anyhow::Result<()> {
+    s.gave_pieces = s.session;
+    pipeline_tx
+        .send(PipelineMsg::Insert {
+            session: s.session,
+            text,
+        })
+        .context("pipeline gone")
 }
 
 /// The audio thread hands one endpointer result of dictation `session` to the
@@ -392,6 +413,9 @@ fn hand_over(
     let audio_id = checkpoint.hand_over();
     if let StopReason::Splice(ref clip_text) = utt.reason {
         let text = clip_text.clone();
+        if utt.speech_ms > 0 || !text.trim().is_empty() {
+            shared.lock().unwrap().gave_pieces = session;
+        }
         // 1. Spoken audio before splice point is sent for background transcription
         if pipeline_tx
             .send(PipelineMsg::Segment {
@@ -412,12 +436,16 @@ fn hand_over(
     if utt.reason == StopReason::Pause {
         // The speech goes first, then the pause is acknowledged: anything
         // the paused dictation does next is queued after it.
+        let spoke = utt.speech_ms > 0;
         let _ = pipeline_tx.send(PipelineMsg::Segment {
             session,
             utt,
             audio_id,
         });
         let mut s = shared.lock().unwrap();
+        if spoke {
+            s.gave_pieces = session;
+        }
         s.control_tx = None;
         s.toggle_t0 = None;
         if s.finish_after_pause {
@@ -960,7 +988,7 @@ fn run_pipeline(
                 }
                 sessions.finished = id;
                 if session.pieces.is_empty() {
-                    end_session(shared, outcome_event(kind, "", None));
+                    end_session(&mut shared.lock().unwrap(), outcome_event(kind, "", None));
                     continue;
                 }
                 eprintln!("[daemon] recording ended ({kind}); delivering what was said");
@@ -2102,12 +2130,7 @@ fn handle_client_with(
                     if let Some(text) = read_clipboard() {
                         if !text.trim().is_empty() && snapshot.as_ref() != Some(&text) {
                             let n = text.chars().count();
-                            pipeline_tx
-                                .send(PipelineMsg::Insert {
-                                    session: s.session,
-                                    text,
-                                })
-                                .context("pipeline gone")?;
+                            insert_text(&mut s, pipeline_tx, text)?;
                             notify(cfg, &format!("Inserted {n} chars from clipboard"));
                         }
                     }
@@ -2143,12 +2166,7 @@ fn handle_client_with(
                         // check doesn't insert the same text twice.
                         s.clip_snapshot = Some(text.clone());
                         // Sent while still paused, so it lands before a finish.
-                        pipeline_tx
-                            .send(PipelineMsg::Insert {
-                                session: s.session,
-                                text,
-                            })
-                            .context("pipeline gone")?;
+                        insert_text(&mut s, pipeline_tx, text)?;
                         drop(s);
                         notify(cfg, &format!("Inserted {n} chars from clipboard"));
                         "ok inserted".to_string()
@@ -2159,7 +2177,7 @@ fn handle_client_with(
             }
         }
         "quick-splice" => {
-            let s = shared.lock().unwrap();
+            let mut s = shared.lock().unwrap();
             match s.phase {
                 Phase::Recording => {
                     if let Some(text) = read_clipboard() {
@@ -2176,12 +2194,7 @@ fn handle_client_with(
                 Phase::Paused => {
                     if let Some(text) = read_clipboard() {
                         let n = text.chars().count();
-                        pipeline_tx
-                            .send(PipelineMsg::Insert {
-                                session: s.session,
-                                text,
-                            })
-                            .context("pipeline gone")?;
+                        insert_text(&mut s, pipeline_tx, text)?;
                         drop(s);
                         notify(cfg, &format!("Inserted {n} chars from clipboard"));
                         "ok inserted".to_string()
@@ -3379,18 +3392,67 @@ mod tests {
     }
 
     #[test]
-    fn failed_sessions_report_why_then_go_idle() {
+    fn a_failure_with_nothing_said_reports_why_then_goes_idle() {
+        for kind in ["mic-unavailable", "error"] {
+            let (shared, hub, _cfg) = daemon_state();
+            let (pipeline_tx, pipeline_rx) = crossbeam_channel::unbounded();
+            {
+                let mut s = shared.lock().unwrap();
+                s.session = 2;
+                s.gave_pieces = 1;
+                s.set_phase(Phase::Recording);
+            }
+            let events = subscribe(&hub);
+
+            audio_failed(&shared, &pipeline_tx, 2, kind);
+
+            assert_eq!(
+                next(&events),
+                json!({ "type": "outcome", "kind": kind, "detail": "" })
+            );
+            assert_eq!(next(&events), json!({ "type": "phase", "phase": "idle" }));
+            assert!(pipeline_rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn a_failed_resume_hands_the_speech_before_the_pause_to_the_pipeline() {
         let (shared, hub, _cfg) = daemon_state();
+        let (pipeline_tx, pipeline_rx) = crossbeam_channel::unbounded();
+        {
+            let mut s = shared.lock().unwrap();
+            s.session = 4;
+            s.set_phase(Phase::Recording);
+            s.pause_pending = true;
+        }
+        assert!(!hand_over(
+            &shared,
+            &pipeline_tx,
+            4,
+            Ok(speech(StopReason::Pause)),
+            checkpoint(),
+        ));
+        assert!(matches!(
+            pipeline_rx.try_recv(),
+            Ok(PipelineMsg::Segment { session: 4, .. })
+        ));
+        // Resumed; the microphone does not open again.
         shared.lock().unwrap().set_phase(Phase::Recording);
         let events = subscribe(&hub);
 
-        end_session(&shared, outcome_event("mic-unavailable", "", None));
+        audio_failed(&shared, &pipeline_tx, 4, "mic-unavailable");
 
         assert_eq!(
             next(&events),
-            json!({ "type": "outcome", "kind": "mic-unavailable", "detail": "" })
+            json!({ "type": "phase", "phase": "processing" })
         );
-        assert_eq!(next(&events), json!({ "type": "phase", "phase": "idle" }));
+        assert!(matches!(
+            pipeline_rx.try_recv(),
+            Ok(PipelineMsg::Failed {
+                session: 4,
+                kind: "mic-unavailable"
+            })
+        ));
     }
 
     #[test]
@@ -3683,7 +3745,9 @@ mod tests {
         /// Runs test `name` again in a child process with a scratch HOME and
         /// shims on PATH, so each pasted dictation lands on its own line of
         /// `$HOME/pastes.log` and nothing reads the real clipboard. Says
-        /// whether this is that child, which runs the test body.
+        /// whether this is that child, which runs the test body. Nothing it
+        /// writes lands outside the scratch HOME: recordings and history go
+        /// under HOME.
         fn in_scratch_home(name: &str) -> bool {
             if std::env::var_os(CHILD).is_some() {
                 return true;
