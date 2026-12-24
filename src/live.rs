@@ -509,8 +509,10 @@ mod tests {
     }
 
     /// Plays recordings at their own pace through the real helper, then makes
-    /// the final text, with and without live words. Prints numbers only, never
-    /// what was said.
+    /// the final text, once with live words and once without, in turns first.
+    /// Whisper is not always of one mind about unclear speech, so the last
+    /// column tells whether it agrees with itself without live words. Prints
+    /// numbers only, never what was said.
     ///
     ///   BOLO_LIVE_HELPER=".../Bolo Live Words.app/Contents/MacOS/bolo-live" \
     ///     BOLO_LIVE_SAMPLES=dir BOLO_LIVE_MODEL=small.en \
@@ -556,46 +558,62 @@ mod tests {
             .filter(|path| path.extension().is_some_and(|e| e == "wav"))
             .collect();
         files.sort();
-        println!("| recording | seconds | first words s | longest wait s | words shown | rewritten | differs from final | final ms without | final ms with | same final |");
-        println!("|---|---|---|---|---|---|---|---|---|---|");
-        for path in files {
+        println!("| recording | seconds | first words s | longest wait s | words shown | rewritten | differs from final | final ms without | final ms with | same final | same without |");
+        println!("|---|---|---|---|---|---|---|---|---|---|---|");
+        for (turn, path) in files.into_iter().enumerate() {
             let wav = std::fs::read(&path).unwrap();
             let samples: Vec<i16> = hound::WavReader::new(&wav[..])
                 .unwrap()
                 .into_samples()
                 .map(Result::unwrap)
                 .collect();
-            final_text(&wav); // warm
-            let (plain, plain_ms) = final_text(&wav);
-
+            let (before, _) = final_text(&wav);
             let speech = vad.speech_chunks(&samples);
             let chunk_s = VAD_CHUNK_SIZE as f64 / 16_000.0;
             let onset = speech.iter().position(|&s| s).unwrap_or(0) as f64 * chunk_s;
-            while rx.try_recv().is_ok() {}
-            let start = Instant::now();
-            hub.publish(Event::Phase(Phase::Recording));
-            let mut seen: Vec<(f64, Vec<String>)> = Vec::new();
-            let mut listen = |until: f64| loop {
-                let now = start.elapsed().as_secs_f64();
-                let Ok(event) = rx.recv_timeout(Duration::from_secs_f64((until - now).max(0.0)))
-                else {
-                    break;
+            let play = |live_words: bool| {
+                hub.set_pill(PillConfig {
+                    live_words,
+                    ..hub.pill()
+                });
+                std::thread::sleep(Duration::from_secs(1));
+                while rx.try_recv().is_ok() {}
+                let start = Instant::now();
+                hub.publish(Event::Phase(Phase::Recording));
+                let mut seen: Vec<(f64, Vec<String>)> = Vec::new();
+                let mut listen = |until: f64| loop {
+                    let now = start.elapsed().as_secs_f64();
+                    let Ok(event) =
+                        rx.recv_timeout(Duration::from_secs_f64((until - now).max(0.0)))
+                    else {
+                        break;
+                    };
+                    if event["type"] == "words" {
+                        let words = event["text"].as_str().unwrap().split_whitespace();
+                        seen.push((
+                            start.elapsed().as_secs_f64(),
+                            words.map(String::from).collect(),
+                        ));
+                    }
                 };
-                if event["type"] == "words" {
-                    let words = event["text"].as_str().unwrap().split_whitespace();
-                    seen.push((
-                        start.elapsed().as_secs_f64(),
-                        words.map(String::from).collect(),
-                    ));
+                for (i, chunk) in samples.chunks_exact(VAD_CHUNK_SIZE).enumerate() {
+                    listen((i + 1) as f64 * chunk_s);
+                    hub.hear(chunk, speech[i]);
                 }
+                hub.publish(Event::Phase(Phase::Processing));
+                let (text, ms) = final_text(&wav);
+                hub.publish(Event::Phase(Phase::Idle));
+                (seen, text, ms)
             };
-            for (i, chunk) in samples.chunks_exact(VAD_CHUNK_SIZE).enumerate() {
-                listen((i + 1) as f64 * chunk_s);
-                hub.hear(chunk, speech[i]);
-            }
-            hub.publish(Event::Phase(Phase::Processing));
-            let (with, with_ms) = final_text(&wav);
-            hub.publish(Event::Phase(Phase::Idle));
+            let live_first = turn % 2 == 0;
+            let first = play(live_first);
+            let second = play(!live_first);
+            let ((seen, with, with_ms), (_, plain, plain_ms)) = if live_first {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            let yes = |same: bool| if same { "yes" } else { "no" };
 
             let mut rewritten = 0;
             for pair in seen.windows(2) {
@@ -613,14 +631,15 @@ mod tests {
                 .fold(0.0, f64::max);
             let shown = seen.last().map_or(&[][..], |(_, words)| &words[..]);
             println!(
-                "| {} | {:.0} | {} | {longest:.1} | {} | {rewritten} | {:.0}% | {plain_ms} | {with_ms} | {} |",
+                "| {} | {:.0} | {} | {longest:.1} | {} | {rewritten} | {:.0}% | {plain_ms} | {with_ms} | {} | {} |",
                 path.file_stem().unwrap().to_string_lossy(),
                 samples.len() as f64 / 16_000.0,
                 seen.first()
                     .map_or("none".into(), |(at, _)| format!("{:.2}", at - onset)),
                 shown.len(),
                 difference(&shown.join(" "), &with) * 100.0,
-                if plain == with { "yes" } else { "no" },
+                yes(plain == with),
+                yes(plain == before),
             );
         }
     }
