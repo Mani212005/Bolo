@@ -41,6 +41,8 @@ const HOTKEY_ACTIONS: [(&str, &str); 3] = [
 
 pub enum WebResponse {
     Html(String),
+    /// A page the dashboard shows in its own frame: only its origin may frame it.
+    FramedHtml(String),
     Js(String),
     /// The library process's own JSON answer, passed through with its status.
     Library(u16, Vec<u8>),
@@ -175,7 +177,12 @@ pub fn serve(
             );
             let mut request = request;
             discard_body(request.as_reader());
-            let _ = request.respond(refusal(429, "busy: too many requests at once"));
+            let (method, url) = (request.method().to_string(), request.url().to_string());
+            let _ = request.respond(build_response(
+                Ok(WebResponse::Refused(429, "busy: too many requests at once")),
+                &method,
+                &url,
+            ));
             continue;
         };
         let config_path = config_path.clone();
@@ -311,19 +318,26 @@ fn build_response(
     method: &str,
     url: &str,
 ) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+    let (frame_options, frame_ancestors) = match result {
+        Ok(WebResponse::FramedHtml(_)) => ("SAMEORIGIN", "frame-ancestors 'self'"),
+        _ => ("DENY", "frame-ancestors 'none'"),
+    };
     let response = match result {
-        Ok(WebResponse::Html(html)) => tiny_http::Response::from_string(html)
-            .with_header(
-                tiny_http::Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap(),
-            )
-            .with_header(
-                tiny_http::Header::from_bytes(
-                    "Cache-Control",
-                    "no-store, no-cache, must-revalidate",
+        Ok(WebResponse::Html(html) | WebResponse::FramedHtml(html)) => {
+            tiny_http::Response::from_string(html)
+                .with_header(
+                    tiny_http::Header::from_bytes("Content-Type", "text/html; charset=utf-8")
+                        .unwrap(),
                 )
-                .unwrap(),
-            )
-            .with_header(tiny_http::Header::from_bytes("Pragma", "no-cache").unwrap()),
+                .with_header(
+                    tiny_http::Header::from_bytes(
+                        "Cache-Control",
+                        "no-store, no-cache, must-revalidate",
+                    )
+                    .unwrap(),
+                )
+                .with_header(tiny_http::Header::from_bytes("Pragma", "no-cache").unwrap())
+        }
         Ok(WebResponse::Js(js)) => tiny_http::Response::from_string(js)
             .with_header(
                 tiny_http::Header::from_bytes("Content-Type", "text/javascript; charset=utf-8")
@@ -402,16 +416,15 @@ fn build_response(
         }
     };
     // Other sites' pages may not even embed these (an <img> or <audio> leaks
-    // sizes and durations without reading the bytes), and no page may frame
-    // the dashboard to trick a click on its buttons.
+    // sizes and durations without reading the bytes), and no other site may
+    // frame the dashboard to trick a click on its buttons.
     response
         .with_header(
             tiny_http::Header::from_bytes("Cross-Origin-Resource-Policy", "same-origin").unwrap(),
         )
-        .with_header(tiny_http::Header::from_bytes("X-Frame-Options", "DENY").unwrap())
+        .with_header(tiny_http::Header::from_bytes("X-Frame-Options", frame_options).unwrap())
         .with_header(
-            tiny_http::Header::from_bytes("Content-Security-Policy", "frame-ancestors 'none'")
-                .unwrap(),
+            tiny_http::Header::from_bytes("Content-Security-Policy", frame_ancestors).unwrap(),
         )
 }
 
@@ -442,7 +455,7 @@ pub(crate) fn route(
         return Ok(WebResponse::Html(APP_HTML.to_string()));
     }
     if (method == "GET" || method == "HEAD") && clean_path == "/library" {
-        return Ok(WebResponse::Html(LIBRARY_HTML.to_string()));
+        return Ok(WebResponse::FramedHtml(LIBRARY_HTML.to_string()));
     }
     if (method == "GET" || method == "HEAD") && clean_path == "/library.js" {
         return Ok(WebResponse::Js(LIBRARY_JS.to_string()));
@@ -1023,23 +1036,63 @@ mod tests {
 
     #[test]
     fn no_page_may_frame_the_dashboard() {
-        let answers = || {
-            [
-                Ok(WebResponse::Html("<html></html>".into())),
-                Ok(WebResponse::Json(json!({}))),
-                Ok(WebResponse::Audio(Vec::new())),
-                Ok(WebResponse::NotFound),
-                Ok(WebResponse::Forbidden),
-                Ok(WebResponse::Refused(429, "busy")),
-                Err(anyhow::anyhow!("broken")),
-            ]
-        };
-        for answer in answers() {
+        let answers = [
+            Ok(WebResponse::Html("<html></html>".into())),
+            Ok(WebResponse::Js(String::new())),
+            Ok(WebResponse::Library(200, Vec::new())),
+            Ok(WebResponse::Json(json!({}))),
+            Ok(WebResponse::Text(String::new())),
+            Ok(WebResponse::Audio(Vec::new())),
+            Ok(WebResponse::Image(Vec::new())),
+            Ok(WebResponse::NotFound),
+            Ok(WebResponse::Forbidden),
+            Ok(WebResponse::Refused(429, "busy")),
+            Err(anyhow::anyhow!("broken")),
+        ];
+        for answer in answers {
             let response = build_response(answer, "GET", "/");
             assert_eq!(header(&response, "X-Frame-Options"), ["DENY"]);
             assert_eq!(
                 header(&response, "Content-Security-Policy"),
                 ["frame-ancestors 'none'"]
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_dashboard_may_frame_the_library_page() {
+        let port = spawn_dashboard(scratch_config("framing"));
+        let framing = |path: &str| {
+            let (head, _) = lib_get(port, path);
+            assert!(head.starts_with("HTTP/1.1 "), "{head}");
+            let lines: Vec<String> = head.lines().map(str::to_ascii_lowercase).collect();
+            let value = |name: &str| -> Vec<String> {
+                lines
+                    .iter()
+                    .filter_map(|l| l.strip_prefix(name))
+                    .map(|v| v.trim().to_string())
+                    .collect()
+            };
+            (value("x-frame-options:"), value("content-security-policy:"))
+        };
+        assert_eq!(
+            framing("/library"),
+            (
+                vec!["sameorigin".into()],
+                vec!["frame-ancestors 'self'".into()]
+            )
+        );
+        for path in [
+            "/",
+            "/index.html",
+            "/library.js",
+            "/api/state",
+            "/nothing-here",
+        ] {
+            assert_eq!(
+                framing(path),
+                (vec!["deny".into()], vec!["frame-ancestors 'none'".into()]),
+                "{path}"
             );
         }
     }
