@@ -301,6 +301,16 @@ fn handle(
         discard_body(request.as_reader());
     }
 
+    let _ = request.respond(build_response(result, &method, &url));
+}
+
+/// The HTTP response for a route's answer, with the headers every response
+/// carries.
+fn build_response(
+    result: anyhow::Result<WebResponse>,
+    method: &str,
+    url: &str,
+) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
     let response = match result {
         Ok(WebResponse::Html(html)) => tiny_http::Response::from_string(html)
             .with_header(
@@ -366,10 +376,8 @@ fn handle(
                     tiny_http::Header::from_bytes("Content-Length", len.to_string()).unwrap(),
                 )
                 .with_header(tiny_http::Header::from_bytes("Accept-Ranges", "bytes").unwrap())
-                .with_header(
-                    tiny_http::Header::from_bytes("Cache-Control", "public, max-age=86400")
-                        .unwrap(),
-                )
+                // A recording is private: no browser or proxy keeps a copy.
+                .with_header(tiny_http::Header::from_bytes("Cache-Control", "no-store").unwrap())
         }
         Ok(WebResponse::Image(bytes)) => {
             let len = bytes.len();
@@ -378,10 +386,8 @@ fn handle(
                 .with_header(
                     tiny_http::Header::from_bytes("Content-Length", len.to_string()).unwrap(),
                 )
-                .with_header(
-                    tiny_http::Header::from_bytes("Cache-Control", "public, max-age=86400")
-                        .unwrap(),
-                )
+                // A screenshot is private: no browser or proxy keeps a copy.
+                .with_header(tiny_http::Header::from_bytes("Cache-Control", "no-store").unwrap())
         }
         Ok(WebResponse::NotFound) => {
             tiny_http::Response::from_string("not found").with_status_code(404)
@@ -396,11 +402,17 @@ fn handle(
         }
     };
     // Other sites' pages may not even embed these (an <img> or <audio> leaks
-    // sizes and durations without reading the bytes).
-    let response = response.with_header(
-        tiny_http::Header::from_bytes("Cross-Origin-Resource-Policy", "same-origin").unwrap(),
-    );
-    let _ = request.respond(response);
+    // sizes and durations without reading the bytes), and no page may frame
+    // the dashboard to trick a click on its buttons.
+    response
+        .with_header(
+            tiny_http::Header::from_bytes("Cross-Origin-Resource-Policy", "same-origin").unwrap(),
+        )
+        .with_header(tiny_http::Header::from_bytes("X-Frame-Options", "DENY").unwrap())
+        .with_header(
+            tiny_http::Header::from_bytes("Content-Security-Policy", "frame-ancestors 'none'")
+                .unwrap(),
+        )
 }
 
 fn refusal(status: u16, why: &str) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
@@ -983,6 +995,52 @@ mod tests {
                 latency_ms: 0,
                 skipped_audio: false,
             })
+        }
+    }
+
+    fn header(
+        response: &tiny_http::Response<std::io::Cursor<Vec<u8>>>,
+        name: &'static str,
+    ) -> Vec<String> {
+        response
+            .headers()
+            .iter()
+            .filter(|h| h.field.equiv(name))
+            .map(|h| h.value.as_str().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn private_media_is_never_cached() {
+        for media in [
+            WebResponse::Audio(b"RIFF".to_vec()),
+            WebResponse::Image(b"PNG".to_vec()),
+        ] {
+            let response = build_response(Ok(media), "GET", "/api/media");
+            assert_eq!(header(&response, "Cache-Control"), ["no-store"]);
+        }
+    }
+
+    #[test]
+    fn no_page_may_frame_the_dashboard() {
+        let answers = || {
+            [
+                Ok(WebResponse::Html("<html></html>".into())),
+                Ok(WebResponse::Json(json!({}))),
+                Ok(WebResponse::Audio(Vec::new())),
+                Ok(WebResponse::NotFound),
+                Ok(WebResponse::Forbidden),
+                Ok(WebResponse::Refused(429, "busy")),
+                Err(anyhow::anyhow!("broken")),
+            ]
+        };
+        for answer in answers() {
+            let response = build_response(answer, "GET", "/");
+            assert_eq!(header(&response, "X-Frame-Options"), ["DENY"]);
+            assert_eq!(
+                header(&response, "Content-Security-Policy"),
+                ["frame-ancestors 'none'"]
+            );
         }
     }
 
