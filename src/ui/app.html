@@ -1519,13 +1519,15 @@
     }
   }
 
-  // Poll state periodically
+  // Poll state periodically. History comes back only when it changed since
+  // the revision this page shows, so an idle dashboard costs almost nothing.
   setInterval(async () => {
     try {
-      const data = await api("state");
-      const hasChanged = JSON.stringify(data.history || []) !== JSON.stringify(state.history || []);
+      const data = await api(`poll?history_rev=${encodeURIComponent(state.history_rev || "")}`);
+      const hasChanged = Array.isArray(data.history);
       state.status = data.status;
-      state.history = data.history || [];
+      state.history_rev = data.history_rev;
+      if (hasChanged) state.history = data.history;
       // The pill's own menu and `bolo pill-style` change these too.
       state.pill_style = data.pill_style;
       state.pill_show_when_idle = data.pill_show_when_idle;

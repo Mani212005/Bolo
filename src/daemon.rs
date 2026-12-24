@@ -568,7 +568,7 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                     .toggle_t0
                     .unwrap_or_else(Instant::now);
                 crate::sound::play_since(crate::sound::Cue::Start, pressed);
-                let (audio_tx, audio_rx) = crossbeam_channel::unbounded::<Vec<f32>>();
+                let (audio_tx, audio_rx) = crate::audio::capture_channel();
                 let (control_tx, control_rx) = crossbeam_channel::unbounded::<Control>();
                 // A dead microphone ends the segment like a stop, keeping what it heard.
                 let fault_tx = control_tx.clone();

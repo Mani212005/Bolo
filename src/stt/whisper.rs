@@ -192,7 +192,8 @@ enum Decode {
 }
 
 impl WhisperStt {
-    async fn decode(&self, wav_bytes: Vec<u8>, mode: Decode) -> anyhow::Result<Transcript> {
+    async fn decode(&self, wav_bytes: &[u8], mode: Decode) -> anyhow::Result<Transcript> {
+        let samples = wav_bytes_to_f32(wav_bytes)?;
         let ctx = Arc::clone(&self.ctx);
         let state_slot = Arc::clone(&self.state);
         let model = self.model.clone();
@@ -200,7 +201,6 @@ impl WhisperStt {
         let threads = self.threads;
         // whisper.cpp inference is compute-bound and synchronous.
         tokio::task::spawn_blocking(move || {
-            let samples = wav_bytes_to_f32(&wav_bytes)?;
             let audio_s = samples.len() as f64 / crate::config::PIPELINE_SAMPLE_RATE as f64;
 
             let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
@@ -276,11 +276,11 @@ impl WhisperStt {
 
 #[async_trait::async_trait]
 impl SttProvider for WhisperStt {
-    async fn transcribe(&self, wav_bytes: Vec<u8>) -> anyhow::Result<Transcript> {
+    async fn transcribe(&self, wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
         self.decode(wav_bytes, Decode::Timestamped).await
     }
 
-    async fn retranscribe(&self, wav_bytes: Vec<u8>) -> anyhow::Result<Transcript> {
+    async fn retranscribe(&self, wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
         self.decode(wav_bytes, Decode::Plain).await
     }
 

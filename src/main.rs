@@ -193,7 +193,7 @@ fn main() -> anyhow::Result<()> {
     // Fail fast (missing API key / missing model) before recording anything.
     let stt = stt::make_provider(&cfg)?;
 
-    let (audio_tx, audio_rx) = crossbeam_channel::unbounded::<Vec<f32>>();
+    let (audio_tx, audio_rx) = audio::capture_channel();
     let (control_tx, control_rx) = crossbeam_channel::unbounded::<vad::Control>();
 
     // cpal Stream is !Send: create it here and keep it alive on this thread
@@ -611,7 +611,7 @@ mod regression_audit_tests {
     struct DummyStt;
     #[async_trait::async_trait]
     impl SttProvider for DummyStt {
-        async fn transcribe(&self, _wav_bytes: Vec<u8>) -> anyhow::Result<Transcript> {
+        async fn transcribe(&self, _wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
             Ok(Transcript {
                 text: "test".to_string(),
                 raw_json: "{}".to_string(),

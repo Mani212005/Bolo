@@ -340,11 +340,11 @@ pub(crate) fn temp_wav_path_in(dir: &std::path::Path) -> PathBuf {
 
 #[async_trait::async_trait]
 impl SttProvider for FasterWhisperStt {
-    async fn transcribe(&self, wav_bytes: Vec<u8>) -> anyhow::Result<Transcript> {
+    async fn transcribe(&self, wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
         let audio_s = (wav_bytes.len().saturating_sub(44)) as f64
             / (2.0 * crate::config::PIPELINE_SAMPLE_RATE as f64);
         let wav_path = generate_temp_wav_path();
-        crate::userdata::write_private_file(&wav_path, &wav_bytes)
+        crate::userdata::write_private_file(&wav_path, wav_bytes)
             .with_context(|| format!("cannot write {}", wav_path.display()))?;
         let inner = Arc::clone(&self.inner);
         let t0 = Instant::now();

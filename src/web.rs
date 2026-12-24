@@ -12,12 +12,27 @@ use crate::stt::SttProvider;
 use anyhow::Context;
 use crossbeam_channel::Sender;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const APP_HTML: &str = include_str!("ui/app.html");
 const LIBRARY_HTML: &str = include_str!("ui/library.html");
 const LIBRARY_JS: &str = include_str!("ui/library.js");
+/// Largest audio upload: a 30-minute 16 kHz mono WAV (the recording cap) is
+/// 57.6 MB. A bigger upload gets 413 before its body is read into memory.
+const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Largest body of any other request (settings, vocabulary, scratchpad).
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Uploads transcribing at once; each holds its whole file in memory. More
+/// get 429 before their body is read.
+const MAX_UPLOADS: usize = 2;
+/// Requests handled at once, each on its own thread (mic test and enhance
+/// block for seconds). More get 429 instead of another thread.
+const MAX_IN_FLIGHT: usize = 32;
+/// How long the dashboard keeps its last rows.
+const HISTORY_ROWS: usize = 100;
 const HOTKEY_ACTIONS: [(&str, &str); 3] = [
     ("toggle", "Bolo toggle"),
     ("pause", "Bolo pause"),
@@ -35,6 +50,67 @@ pub enum WebResponse {
     Image(Vec<u8>),
     NotFound,
     Forbidden,
+    /// Refused before the work started (413 too large, 429 too busy).
+    Refused(u16, &'static str),
+}
+
+/// One of a limited number of slots, released on drop.
+struct Slot(&'static AtomicUsize);
+
+impl Slot {
+    fn take(counter: &'static AtomicUsize, limit: usize) -> Option<Self> {
+        counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self(counter))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static UPLOADS: AtomicUsize = AtomicUsize::new(0);
+
+fn is_upload(method: &str, url: &str) -> bool {
+    method == "POST" && url.split('?').next() == Some("/api/upload-transcribe")
+}
+
+/// The most body bytes a request may carry.
+fn body_limit(method: &str, url: &str) -> usize {
+    if is_upload(method, url) {
+        MAX_UPLOAD_BYTES
+    } else {
+        MAX_BODY_BYTES
+    }
+}
+
+/// Reads at most `limit` bytes of body; `None` means the body is larger.
+fn read_body(
+    reader: &mut dyn std::io::Read,
+    declared: Option<usize>,
+    limit: usize,
+) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    if declared.is_some_and(|len| len > limit) {
+        return None;
+    }
+    let mut body = Vec::with_capacity(declared.unwrap_or(0));
+    let _ = reader.take(limit as u64 + 1).read_to_end(&mut body);
+    (body.len() <= limit).then_some(body)
+}
+
+/// Reads and drops whatever body a refused request still has, through a small
+/// buffer. Left unread, the HTTP library drains it with a buffer as large as
+/// the rest of the body, which costs the memory the refusal exists to save.
+fn discard_body(reader: &mut dyn std::io::Read) {
+    let _ = std::io::copy(reader, &mut std::io::sink());
 }
 
 fn percent_decode(input: &str) -> String {
@@ -91,6 +167,17 @@ pub fn serve(
     );
     eprintln!("[web] settings & history dashboard on http://127.0.0.1:{port}");
     for request in server.incoming_requests() {
+        let Some(slot) = Slot::take(&IN_FLIGHT, MAX_IN_FLIGHT) else {
+            eprintln!(
+                "[web] refused {} {}: {MAX_IN_FLIGHT} requests already in flight",
+                request.method(),
+                request.url()
+            );
+            let mut request = request;
+            discard_body(request.as_reader());
+            let _ = request.respond(refusal(429, "busy: too many requests at once"));
+            continue;
+        };
         let config_path = config_path.clone();
         let shared = Arc::clone(&shared);
         let cfg = cfg.clone();
@@ -99,6 +186,7 @@ pub fn serve(
         let stt = Arc::clone(&stt);
         // Thread per request: mic-test and enhance block for seconds.
         std::thread::spawn(move || {
+            let _slot = slot;
             handle(
                 request,
                 port,
@@ -158,31 +246,60 @@ fn handle(
         port,
     );
 
-    let result = if allowed {
-        let mut body_bytes = Vec::new();
-        if let Some(len) = request.body_length() {
-            body_bytes.resize(len, 0);
-            let _ = request.as_reader().read_exact(&mut body_bytes);
-        } else {
-            let _ = request.as_reader().read_to_end(&mut body_bytes);
-        }
-        let body_str = String::from_utf8_lossy(&body_bytes).to_string();
-        route(
-            &method,
-            &url,
-            &body_str,
-            &body_bytes,
-            config_path,
-            shared,
-            cfg,
-            start_tx,
-            pipeline_tx,
-            stt,
-        )
-    } else {
+    let upload = is_upload(&method, &url);
+    let upload_slot = upload.then(|| Slot::take(&UPLOADS, MAX_UPLOADS));
+    let result = if !allowed {
         eprintln!("[web] refused {method} {url}: not from the dashboard's own origin");
         Ok(WebResponse::Forbidden)
+    } else if matches!(upload_slot, Some(None)) {
+        eprintln!("[web] refused {method} {url}: {MAX_UPLOADS} uploads already transcribing");
+        Ok(WebResponse::Refused(
+            429,
+            "busy: other uploads are still transcribing, try again shortly",
+        ))
+    } else {
+        let limit = body_limit(&method, &url);
+        let declared = request.body_length();
+        match read_body(request.as_reader(), declared, limit) {
+            None => {
+                eprintln!(
+                    "[web] refused {method} {url}: body over {limit} bytes (declared {declared:?})"
+                );
+                Ok(WebResponse::Refused(
+                    413,
+                    if upload {
+                        "too large: audio uploads are limited to 64 MB (30 minutes of 16 kHz mono)"
+                    } else {
+                        "too large"
+                    },
+                ))
+            }
+            Some(body_bytes) => {
+                // An upload is audio, never text: no lossy text copy of it.
+                let body_str = if upload {
+                    Cow::Borrowed("")
+                } else {
+                    String::from_utf8_lossy(&body_bytes)
+                };
+                route(
+                    &method,
+                    &url,
+                    &body_str,
+                    &body_bytes,
+                    config_path,
+                    shared,
+                    cfg,
+                    start_tx,
+                    pipeline_tx,
+                    stt,
+                )
+            }
+        }
     };
+    drop(upload_slot);
+    if matches!(result, Ok(WebResponse::Refused(..))) {
+        discard_body(request.as_reader());
+    }
 
     let response = match result {
         Ok(WebResponse::Html(html)) => tiny_http::Response::from_string(html)
@@ -272,6 +389,7 @@ fn handle(
         Ok(WebResponse::Forbidden) => {
             tiny_http::Response::from_string("forbidden").with_status_code(403)
         }
+        Ok(WebResponse::Refused(status, why)) => refusal(status, why),
         Err(e) => {
             eprintln!("[web] {method} {url} failed: {e:#}");
             tiny_http::Response::from_string(format!("{e:#}")).with_status_code(500)
@@ -283,6 +401,15 @@ fn handle(
         tiny_http::Header::from_bytes("Cross-Origin-Resource-Policy", "same-origin").unwrap(),
     );
     let _ = request.respond(response);
+}
+
+fn refusal(status: u16, why: &str) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+    let response = tiny_http::Response::from_string(why).with_status_code(status);
+    if status == 429 {
+        response.with_header(tiny_http::Header::from_bytes("Retry-After", "1").unwrap())
+    } else {
+        response
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -320,6 +447,16 @@ pub(crate) fn route(
     }
     if method == "GET" && clean_path == "/api/state" {
         return Ok(WebResponse::Json(state(config_path, shared)?));
+    }
+    if method == "GET" && clean_path == "/api/poll" {
+        let client_rev = query_str
+            .split('&')
+            .find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                (k == "history_rev").then(|| percent_decode(v))
+            })
+            .unwrap_or_default();
+        return Ok(WebResponse::Json(poll(config_path, shared, &client_rev)?));
     }
     if (method == "GET" || method == "HEAD") && clean_path.starts_with("/api/audio") {
         let id = if !query_str.is_empty() {
@@ -403,11 +540,11 @@ pub(crate) fn route(
     if method == "POST" && clean_path == "/api/upload-transcribe" {
         anyhow::ensure!(!body_bytes.is_empty(), "empty audio file");
         let active_app = crate::vocab::detect_frontmost_app();
-        let runtime = tokio::runtime::Runtime::new()?;
-        let stt = Arc::clone(stt);
-        let wav_vec = body_bytes.to_vec();
-        let transcript =
-            runtime.block_on(async move { crate::stt::transcribe_speech(&*stt, wav_vec).await })?;
+        // One thread, not a worker per core, for each upload.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let transcript = runtime.block_on(crate::stt::transcribe_speech(&**stt, body_bytes))?;
         let text = transcript
             .map(|t| t.text.trim().to_string())
             .unwrap_or_default();
@@ -752,7 +889,31 @@ fn read_hotkeys() -> Value {
     Value::Object(out)
 }
 
+/// What the open dashboard asks for every second: status, the pill settings
+/// the pill's own menu can change, and history only when it changed.
+fn poll(
+    config_path: &Path,
+    shared: &Arc<Mutex<Shared>>,
+    client_rev: &str,
+) -> anyhow::Result<Value> {
+    let doc = ConfigDoc::load(config_path)?;
+    let status = shared.lock().unwrap().phase.as_str().to_string();
+    let (history_rev, history) = crate::userdata::history_since(client_rev, HISTORY_ROWS);
+    let mut out = json!({
+        "status": status,
+        "pill_style": doc.str_at(&["pill", "style"], PillConfig::default().style.as_str()),
+        "pill_show_when_idle": doc.bool_at(&["pill", "show_when_idle"], true),
+        "history_rev": history_rev,
+    });
+    if let Some(history) = history {
+        out["history"] = Value::Array(history);
+    }
+    Ok(out)
+}
+
 fn state(config_path: &Path, shared: &Arc<Mutex<Shared>>) -> anyhow::Result<Value> {
+    // Read before the rows, so a write in between shows up on the next poll.
+    let history_rev = crate::userdata::history_rev();
     let doc = ConfigDoc::load(config_path)?;
     let status = shared.lock().unwrap().phase.as_str().to_string();
     let enhance_prompt = crate::userdata::enhance_prompt().unwrap_or_default();
@@ -800,7 +961,8 @@ fn state(config_path: &Path, shared: &Arc<Mutex<Shared>>) -> anyhow::Result<Valu
         // Kept for older dashboard builds that still read this name.
         "has_openrouter_api_key": jev_target.is_some(),
         "scratchpad": crate::userdata::read_scratchpad(),
-        "history": crate::userdata::read_history(100),
+        "history": crate::userdata::read_history(HISTORY_ROWS),
+        "history_rev": history_rev,
         "models": MODELS.iter().map(|(m, s)| json!({ "name": m, "speed": s })).collect::<Vec<_>>(),
     }))
 }
@@ -814,7 +976,7 @@ mod tests {
     struct DummyStt;
     #[async_trait::async_trait]
     impl SttProvider for DummyStt {
-        async fn transcribe(&self, _wav_bytes: Vec<u8>) -> anyhow::Result<Transcript> {
+        async fn transcribe(&self, _wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
             Ok(Transcript {
                 text: "test".to_string(),
                 raw_json: "{}".to_string(),
@@ -822,6 +984,48 @@ mod tests {
                 skipped_audio: false,
             })
         }
+    }
+
+    #[test]
+    fn a_body_over_its_limit_is_refused_without_reading_it_all() {
+        let body = vec![7u8; 10];
+        assert_eq!(read_body(&mut &body[..], Some(10), 10), Some(body.clone()));
+        // Declared too large: nothing is read.
+        let mut reader = &body[..];
+        assert_eq!(read_body(&mut reader, Some(11), 10), None);
+        assert_eq!(reader.len(), 10);
+        // No length (chunked): reading stops one byte past the limit.
+        let mut reader = &body[..];
+        assert_eq!(read_body(&mut reader, None, 4), None);
+        assert_eq!(reader.len(), 5);
+        assert_eq!(read_body(&mut &body[..], None, 10), Some(body));
+    }
+
+    #[test]
+    fn uploads_get_the_recording_cap_and_other_requests_a_small_one() {
+        assert_eq!(
+            body_limit("POST", "/api/upload-transcribe"),
+            MAX_UPLOAD_BYTES
+        );
+        assert_eq!(
+            body_limit("POST", "/api/upload-transcribe?x=1"),
+            MAX_UPLOAD_BYTES
+        );
+        assert_eq!(body_limit("PUT", "/api/scratchpad"), MAX_BODY_BYTES);
+        // A 30-minute recording at the pipeline rate fits.
+        const { assert!(1_800 * 16_000 * 2 + 44 <= MAX_UPLOAD_BYTES) };
+    }
+
+    #[test]
+    fn slots_run_out_and_come_back() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let a = Slot::take(&COUNT, 2).unwrap();
+        let b = Slot::take(&COUNT, 2).unwrap();
+        assert!(Slot::take(&COUNT, 2).is_none());
+        drop(a);
+        let c = Slot::take(&COUNT, 2).unwrap();
+        drop((b, c));
+        assert_eq!(COUNT.load(Ordering::Acquire), 0);
     }
 
     #[test]
