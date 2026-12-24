@@ -256,9 +256,8 @@ fn add_segment(
 }
 
 /// Recovers leftover drafts and checkpoints in the background.
-fn spawn_recovery(stt: &Arc<dyn crate::stt::SttProvider>, cfg: &Config) {
+fn spawn_recovery(stt: &Arc<dyn crate::stt::SttProvider>) {
     let stt = Arc::clone(stt);
-    let cfg = cfg.clone();
     let spawned = std::thread::Builder::new()
         .name("bolo-recovery".into())
         .spawn(move || {
@@ -275,17 +274,6 @@ fn spawn_recovery(stt: &Arc<dyn crate::stt::SttProvider>, cfg: &Config) {
                     "[recovery] dictations={} pending={}",
                     report.dictations, report.pending
                 );
-            }
-            match report.dictations {
-                0 => {}
-                1 => notify(
-                    &cfg,
-                    "Recovered an interrupted dictation - it is in History",
-                ),
-                n => notify(
-                    &cfg,
-                    &format!("Recovered {n} interrupted dictations - they are in History"),
-                ),
             }
         });
     if let Err(e) = spawned {
@@ -763,7 +751,7 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
     let mut capped = false;
 
     // Whatever a crash or a failed session left behind goes to the history.
-    spawn_recovery(&stt, &cfg);
+    spawn_recovery(&stt);
 
     for msg in pipeline_rx.iter() {
         match msg {
@@ -797,7 +785,7 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                         std::mem::take(&mut capped),
                     );
                     if left_for_recovery {
-                        spawn_recovery(&stt, &cfg);
+                        spawn_recovery(&stt);
                     }
                 }
             }
@@ -815,7 +803,7 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                     std::mem::take(&mut capped),
                 );
                 if left_for_recovery {
-                    spawn_recovery(&stt, &cfg);
+                    spawn_recovery(&stt);
                 }
             }
             PipelineMsg::InsertLast(text) => {
@@ -856,7 +844,6 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                             duration_s: None,
                             images: None,
                             context: crate::userdata::HistoryContext::from_app(active_app.as_ref()),
-                            recovered: false,
                         });
                         if let Err(e) = saved {
                             eprintln!("[history] save failed: {e}");
@@ -1309,7 +1296,6 @@ fn finalize(
                 piece_breaks: &piece_breaks,
                 ..crate::userdata::HistoryContext::from_app(active_app.as_ref())
             },
-            recovered: false,
         });
         if let Err(e) = &history {
             eprintln!("[history] save failed: {e}");
@@ -1353,7 +1339,9 @@ fn finalize(
     if let Some(Err(e)) = &saved {
         notify(
             cfg,
-            &format!("Could not save to History ({e}) - Bolo will retry"),
+            &format!(
+                "Could not save to History ({e}). The dictation is kept and goes to History when Bolo next starts or after the next failed dictation"
+            ),
         );
     }
     match &outcome {
@@ -1381,23 +1369,20 @@ fn finalize(
             eprintln!("[daemon] session failed: {e:#}");
             notify(
                 cfg,
-                &format!("Error: {e}. The recording is kept; Bolo will retry it"),
+                &format!(
+                    "Error: {e}. The recording is kept and goes to History when Bolo next starts or after the next failed dictation"
+                ),
             );
         }
     }
     // The draft goes once its words are in the history, or when there were
     // none to keep; otherwise recovery picks it up.
-    let left_for_recovery = match (&outcome, draft) {
-        (_, None) => false,
-        (Ok(Ending::Silence | Ending::NotCaught), Some(draft)) => {
-            draft.complete();
-            false
+    let left_for_recovery = match draft {
+        None => false,
+        Some(draft) if in_history || matches!(outcome, Ok(Ending::Silence | Ending::NotCaught)) => {
+            !draft.complete()
         }
-        (_, Some(draft)) if in_history => {
-            draft.complete();
-            false
-        }
-        (_, Some(draft)) => {
+        Some(draft) => {
             draft.release();
             true
         }
@@ -2969,7 +2954,6 @@ mod tests {
         assert_eq!(rows.len(), 1, "{logs}");
         assert_eq!(rows[0]["text"], WORDS);
         assert_eq!(rows[0]["audio_id"], "rec_6000");
-        assert_eq!(rows[0]["recovered"], true);
         assert!(home
             .join(".local/share/bolo/recordings/rec_6000.wav")
             .exists());
@@ -2988,15 +2972,19 @@ mod tests {
             let stt: Arc<dyn crate::stt::SttProvider> =
                 Arc::new(crate::stt::tests::ScriptedStt::new(vec![
                     crate::stt::tests::transcript(WORDS),
+                    crate::stt::tests::transcript(WORDS),
                 ]));
-            // The speech was checkpointed while it was recorded.
-            let segment = tone_segment();
-            let mut checkpoint = crate::recovery::Checkpoint::new("rec_7000".into());
-            checkpoint.append(&segment.samples_16k);
-            let audio_id = checkpoint.hand_over();
+            // Two segments (a pause between them), each checkpointed while
+            // it was recorded.
             let mut session = Session::default();
-            add_segment(&runtime, &mut session, &stt, segment, audio_id);
-            finalize(
+            for id in ["rec_7000", "rec_7001"] {
+                let segment = tone_segment();
+                let mut checkpoint = crate::recovery::Checkpoint::new(id.into());
+                checkpoint.append(&segment.samples_16k);
+                let audio_id = checkpoint.hand_over();
+                add_segment(&runtime, &mut session, &stt, segment, audio_id);
+            }
+            let left = finalize(
                 &runtime,
                 &mut session,
                 &mut Injectors::new(&cfg),
@@ -3004,16 +2992,23 @@ mod tests {
                 &shared,
                 false,
             );
-            // The checkpoint outlives the failed WAV write.
+            assert!(left, "the unsaved recordings are left for recovery");
+            // The checkpoints outlive the failed WAV writes.
             let home = PathBuf::from(home_var.unwrap());
-            assert!(home
-                .join(".local/share/bolo/recovery/rec_7000.pcm")
-                .exists());
+            for id in ["rec_7000", "rec_7001"] {
+                assert!(home
+                    .join(format!(".local/share/bolo/recovery/{id}.pcm"))
+                    .exists());
+            }
             // Once the recordings folder can be written again, recovery
-            // restores the recording; the history already has the words.
+            // restores both recordings; the history already has the words,
+            // so nothing is transcribed or added again.
             std::fs::remove_file(home.join(".local/share/bolo/recordings")).unwrap();
-            let none = crate::stt::tests::ScriptedStt::new(Vec::new());
-            let report = runtime.block_on(crate::recovery::recover_pending(&none));
+            let engine = crate::stt::tests::ScriptedStt::new(vec![crate::stt::tests::transcript(
+                "Words heard twice.",
+            )]);
+            let report = runtime.block_on(crate::recovery::recover_pending(&engine));
+            assert!(engine.calls.lock().unwrap().is_empty());
             assert_eq!(report, crate::recovery::Recovered::default());
             return;
         }
@@ -3044,9 +3039,13 @@ mod tests {
         );
         let rows = history_rows(&home);
         assert_eq!(rows.len(), 1, "{logs}");
-        assert_eq!(rows[0]["text"], WORDS);
-        let wav = std::fs::read(home.join(".local/share/bolo/recordings/rec_7000.wav")).unwrap();
-        assert_eq!(wav, encode_wav_bytes(&tone_segment().samples_16k).unwrap());
+        assert_eq!(rows[0]["id"], "rec_7001");
+        assert!(rows[0]["text"].as_str().unwrap().contains(WORDS), "{logs}");
+        for id in ["rec_7000", "rec_7001"] {
+            let wav =
+                std::fs::read(home.join(format!(".local/share/bolo/recordings/{id}.wav"))).unwrap();
+            assert_eq!(wav, encode_wav_bytes(&tone_segment().samples_16k).unwrap());
+        }
         assert_eq!(recovery_files(&home), Vec::<String>::new());
         std::fs::remove_dir_all(home).unwrap();
     }

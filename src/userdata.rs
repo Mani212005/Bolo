@@ -147,9 +147,6 @@ struct HistoryEntry<'a> {
     images: Option<Vec<String>>,
     #[serde(flatten)]
     context: HistoryContext<'a>,
-    /// Rebuilt from a crashed or failed session by [`crate::recovery`].
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    recovered: bool,
 }
 
 // Lock a separate inode because replacing the history leaves open descriptors
@@ -175,7 +172,6 @@ pub struct HistoryRecord<'a> {
     pub duration_s: Option<f64>,
     pub images: Option<&'a [PathBuf]>,
     pub context: HistoryContext<'a>,
-    pub recovered: bool,
 }
 
 /// Appends a row to the history, reporting a failed write to the caller.
@@ -198,33 +194,8 @@ pub fn save_history(record: HistoryRecord<'_>) -> io::Result<()> {
                 .collect()
         }),
         context: record.context,
-        recovered: record.recovered,
     };
     append_history_entry(&data_dir(), &entry)
-}
-
-/// [`save_history`] for callers that can only log a failure.
-pub fn append_history(
-    kind: &str,
-    text: &str,
-    audio_id: Option<&str>,
-    duration_s: Option<f64>,
-    images: Option<&[PathBuf]>,
-    context: HistoryContext<'_>,
-) {
-    let saved = save_history(HistoryRecord {
-        id: None,
-        kind,
-        text,
-        audio_id,
-        duration_s,
-        images,
-        context,
-        recovered: false,
-    });
-    if let Err(e) = saved {
-        eprintln!("[history] append failed: {e}");
-    }
 }
 
 /// Whether the history already has a row with this id. A missing history
@@ -638,7 +609,6 @@ mod history_row_tests {
                 bundle_id: Some("org.example.app"),
                 piece_breaks: &breaks,
             },
-            recovered: false,
         };
         append_history_entry(&dir, &entry).unwrap();
         let (rows, skipped) = read_history_rows(&path).unwrap();

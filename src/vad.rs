@@ -386,6 +386,7 @@ mod tests {
         after: impl FnOnce(&crossbeam_channel::Sender<Control>),
     ) -> (Utterance, Vec<i16>, Duration) {
         let (audio_tx, audio_rx) = crossbeam_channel::unbounded();
+        let queued = audio_rx.clone();
         let (control_tx, control_rx) = crossbeam_channel::unbounded();
         let worker = std::thread::spawn(move || {
             let mut resources = EndpointerResources::new().unwrap();
@@ -409,6 +410,15 @@ mod tests {
         for block in tone.chunks(160) {
             audio_tx.send(block.to_vec()).unwrap();
         }
+        // Once the endpointer has taken every block, it finishes the last one
+        // before it next looks at the control channel: `after` acts on a
+        // fully processed stream, however slowly the worker started.
+        let until = Instant::now() + Duration::from_secs(60);
+        while !queued.is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(queued.is_empty(), "the endpointer never took the audio");
+        drop(queued);
         let t0 = Instant::now();
         after(&control_tx);
         let (utt, seen) = worker.join().unwrap();
@@ -421,7 +431,6 @@ mod tests {
     #[test]
     fn a_microphone_fault_ends_the_utterance_and_keeps_what_was_heard() {
         let (utt, seen, _) = endpoint_tone(1.0, Duration::from_secs(60), |control| {
-            std::thread::sleep(Duration::from_millis(300));
             control
                 .send(Control::Fault("device unplugged".to_string()))
                 .unwrap();

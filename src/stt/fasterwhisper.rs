@@ -4,6 +4,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -32,8 +33,9 @@ struct Deadlines {
     /// loading, whichever is later.
     reply_base: Duration,
     per_audio_second: f64,
-    /// Loading the model, from the sidecar's start to its "ready" line. The
-    /// first start downloads the model, so this one is generous.
+    /// Loading a cached model, from the sidecar's start to its "ready" line.
+    /// A first-time model download (the sidecar says "downloading") has no
+    /// deadline: it takes as long as the network needs.
     load: Duration,
 }
 
@@ -63,6 +65,8 @@ struct Sidecar {
     started: Instant,
     /// When the sidecar printed "ready" (the model is loaded).
     ready: Arc<OnceLock<Instant>>,
+    /// The sidecar printed "downloading": the model is not cached yet.
+    downloading: Arc<AtomicBool>,
 }
 
 impl Sidecar {
@@ -89,13 +93,19 @@ impl Sidecar {
             .context("failed to start the sidecar reader")?;
         let ready = Arc::new(OnceLock::new());
         let ready_writer = Arc::clone(&ready);
+        let downloading = Arc::new(AtomicBool::new(false));
+        let downloading_writer = Arc::clone(&downloading);
         std::thread::Builder::new()
             .name("bolo-fw-stderr".into())
             .spawn(move || {
                 // The sidecar's own log, passed through to the daemon log.
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    if line.trim() == "ready" {
-                        let _ = ready_writer.set(Instant::now());
+                    match line.trim() {
+                        "ready" => {
+                            let _ = ready_writer.set(Instant::now());
+                        }
+                        "downloading" => downloading_writer.store(true, Ordering::Release),
+                        _ => {}
                     }
                     eprintln!("{line}");
                 }
@@ -108,6 +118,7 @@ impl Sidecar {
             replies,
             started: Instant::now(),
             ready,
+            downloading,
         })
     }
 
@@ -140,6 +151,7 @@ impl Sidecar {
                         return Err(SidecarFault::Stalled(waited));
                     }
                 }
+                None if self.downloading.load(Ordering::Acquire) => {}
                 None => {
                     let loading = self.started.elapsed();
                     if loading >= deadlines.load {
@@ -495,16 +507,48 @@ mod tests {
     }
 
     #[test]
-    fn a_sidecar_that_never_loads_times_out_at_the_load_deadline() {
-        let (fake, launcher) =
-            FakeSidecar::new("never-ready", "while read line; do exec sleep 600; done");
+    fn a_stalled_cached_load_times_out_at_the_load_deadline_and_restarts() {
+        // The model is cached (no "downloading"), but loading it hangs
+        // without a word.
+        let (fake, launcher) = FakeSidecar::new(
+            "never-ready",
+            &format!("[ \"$n\" = 1 ] && exec sleep 600\necho ready >&2\nwhile read line; do {REPLY}; done"),
+        );
         let stt = FasterWhisperStt::with_launcher("fake", launcher, quick(100, 1_000)).unwrap();
         wait_for_start(&fake, 1);
         let t0 = Instant::now();
-        assert!(stt.inner.request("/nonexistent.wav", 1.0).is_err());
-        assert!(t0.elapsed() < Duration::from_secs(5));
+        let err = stt.inner.request("/nonexistent.wav", 1.0).unwrap_err();
+        assert!(
+            err.to_string().contains("did not answer"),
+            "unexpected error: {err:#}"
+        );
+        let waited = t0.elapsed();
+        assert!(
+            waited >= Duration::from_millis(900) && waited < Duration::from_secs(5),
+            "gave up after {waited:?}"
+        );
         assert!(!alive(&fake.pid(1)));
         wait_for_start(&fake, 2);
+        let (text, _) = stt.inner.request("/nonexistent.wav", 1.0).unwrap();
+        assert_eq!(text, "hello again");
+    }
+
+    #[test]
+    fn a_slow_first_model_download_outlasts_the_load_deadline() {
+        // The model is not cached: the download runs well past the load
+        // deadline, printing progress now and then, and then loads.
+        let (fake, launcher) = FakeSidecar::new(
+            "download",
+            &format!(
+                "echo downloading >&2\nfor i in 1 2 3 4 5; do sleep 0.5; echo \"fetched $i/5\" >&2; done\necho ready >&2\nwhile read line; do {REPLY}; done"
+            ),
+        );
+        let stt = FasterWhisperStt::with_launcher("fake", launcher, quick(500, 1_000)).unwrap();
+        let t0 = Instant::now();
+        let (text, _) = stt.inner.request("/nonexistent.wav", 1.0).unwrap();
+        assert_eq!(text, "hello again");
+        assert!(t0.elapsed() >= Duration::from_millis(2_000));
+        assert_eq!(fake.starts(), 1);
     }
 
     #[test]

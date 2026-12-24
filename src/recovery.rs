@@ -283,18 +283,33 @@ impl Draft {
         }
     }
 
-    /// The dictation is in the history (or there was nothing to keep).
-    pub fn complete(self) {
+    /// The dictation is in the history (or there was nothing to keep). Speech
+    /// whose WAV failed to save is still only checkpointed: then the draft is
+    /// released instead, so [`recover_pending`] restores the recordings
+    /// without adding the words again, and this returns false.
+    pub fn complete(self) -> bool {
+        if self
+            .audio_ids()
+            .any(|audio_id| checkpoint_path(audio_id).exists())
+        {
+            self.release();
+            return false;
+        }
         match fs::remove_file(self.path()) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => eprintln!("[recovery] cannot remove draft {}: {e}", self.id),
         }
         self.release_files();
+        true
     }
 
-    /// The session failed: leave its files for [`recover_pending`].
+    /// The session failed: save what is known and leave its files for
+    /// [`recover_pending`].
     pub fn release(self) {
+        if let Err(e) = self.save() {
+            eprintln!("[recovery] draft save failed: {e}");
+        }
         eprintln!("[recovery] draft {} kept for recovery", self.id);
         self.release_files();
     }
@@ -350,7 +365,6 @@ fn save_recovered(id: &str, text: &str, audio_id: Option<&str>, duration_s: f64)
         duration_s: Some(duration_s),
         images: None,
         context: crate::userdata::HistoryContext::from_app(None),
-        recovered: true,
     })
 }
 
@@ -452,10 +466,6 @@ async fn recover_checkpoint(audio_id: &str, stt: &dyn SttProvider) -> anyhow::Re
     let pcm = fs::read(checkpoint_path(audio_id))?;
     let (wav, duration_s) = pcm_to_wav(&pcm)?;
     crate::userdata::save_recording_wav(audio_id, &wav)?;
-    // A dictation already in the history whose recording failed to save.
-    if crate::userdata::history_has_id(audio_id)? {
-        return Ok(Step::Done { saved: false });
-    }
     match transcribe(stt, wav).await {
         Ok(Some(text)) if !text.is_empty() => {
             save_recovered(audio_id, &text, Some(audio_id), duration_s)?;
@@ -691,7 +701,6 @@ mod tests {
         assert_eq!(rows[0]["text"], WORDS);
         assert_eq!(rows[0]["id"], "rec_1000");
         assert_eq!(rows[0]["audio_id"], "rec_1000");
-        assert_eq!(rows[0]["recovered"], true);
         assert_eq!(rows[0]["duration_s"], 1.0);
         let wav = home.join(".local/share/bolo/recordings/rec_1000.wav");
         assert_eq!(wav_samples(&wav), tone());
@@ -754,7 +763,6 @@ mod tests {
         assert_eq!(rows[0]["text"], "First part.\n\nlet x = 1;\n\nSecond part.");
         assert_eq!(rows[0]["id"], "rec_2001");
         assert_eq!(rows[0]["duration_s"], 2.0);
-        assert_eq!(rows[0]["recovered"], true);
         let left: Vec<_> = fs::read_dir(home.join(".local/share/bolo/recovery"))
             .unwrap()
             .collect();
@@ -778,7 +786,6 @@ mod tests {
                 duration_s: Some(1.0),
                 images: None,
                 context: crate::userdata::HistoryContext::from_app(None),
-                recovered: false,
             })
             .unwrap();
             draft.release();
