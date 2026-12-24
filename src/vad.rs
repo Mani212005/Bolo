@@ -2,11 +2,17 @@ use crate::config::{VadConfig, PIPELINE_SAMPLE_RATE, VAD_CHUNK_SIZE};
 use crate::resample::StreamResampler;
 use anyhow::Context;
 use crossbeam_channel::Receiver;
+use std::time::Duration;
 use voice_activity_detector::VoiceActivityDetector;
 
 /// Milliseconds represented by one VAD chunk (512 samples @ 16kHz = 32ms).
 const CHUNK_MS: u64 = (VAD_CHUNK_SIZE as u64 * 1000) / PIPELINE_SAMPLE_RATE as u64;
 const TRACE_EVERY_CHUNKS: u64 = 10;
+/// A live input stream delivers a buffer every few milliseconds; none for
+/// this long means the microphone stopped (unplugged, or its stream died
+/// without saying so). Long enough for a Bluetooth headset to switch
+/// profiles before its first samples.
+const STREAM_STALL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopReason {
@@ -17,6 +23,8 @@ pub enum StopReason {
     Pause,
     /// Segment cut mid-speech to splice clipboard without dropping audio stream.
     Splice(String),
+    /// The microphone failed mid-recording; what was heard is kept.
+    Fault(String),
 }
 
 impl StopReason {
@@ -27,6 +35,7 @@ impl StopReason {
             StopReason::MaxCap => "maxcap",
             StopReason::Pause => "pause",
             StopReason::Splice(_) => "splice",
+            StopReason::Fault(_) => "fault",
         }
     }
 }
@@ -47,6 +56,8 @@ pub enum Control {
     ForceStop,
     Pause,
     CutSegment(String),
+    /// The input stream reported a fatal error.
+    Fault(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +120,14 @@ impl EndpointerResources {
 ///
 /// `on_level` is called once per 32 ms chunk with the chunk's mic level (0..1)
 /// and whether the VAD heard speech in it, for the live meter.
+///
+/// `on_speech` receives the utterance's samples as they are added to it, in
+/// order and preroll included, so a caller can checkpoint speech while it is
+/// recorded. The chunk that ends an utterance on silence is only in the
+/// returned utterance.
+///
+/// A fatal stream error ([`Control::Fault`]) or no audio for [`STREAM_STALL`]
+/// ends the utterance with [`StopReason::Fault`], keeping what was heard.
 pub fn run_endpointer(
     audio_rx: Receiver<Vec<f32>>,
     control_rx: Receiver<Control>,
@@ -116,6 +135,7 @@ pub fn run_endpointer(
     input_rate: u32,
     endpointing: bool,
     on_level: &dyn Fn(f32, bool),
+    on_speech: &mut dyn FnMut(&[i16]),
 ) -> anyhow::Result<Utterance> {
     let mut resources = EndpointerResources::new()?;
     run_endpointer_with(
@@ -125,11 +145,13 @@ pub fn run_endpointer(
         input_rate,
         endpointing,
         on_level,
+        on_speech,
         &mut resources,
     )
 }
 
 /// Same as [`run_endpointer`], reusing pre-initialized VAD and resampler state.
+#[allow(clippy::too_many_arguments)]
 pub fn run_endpointer_with(
     audio_rx: Receiver<Vec<f32>>,
     control_rx: Receiver<Control>,
@@ -137,7 +159,33 @@ pub fn run_endpointer_with(
     input_rate: u32,
     endpointing: bool,
     on_level: &dyn Fn(f32, bool),
+    on_speech: &mut dyn FnMut(&[i16]),
     resources: &mut EndpointerResources,
+) -> anyhow::Result<Utterance> {
+    endpoint(
+        audio_rx,
+        control_rx,
+        config,
+        input_rate,
+        endpointing,
+        on_level,
+        on_speech,
+        resources,
+        STREAM_STALL,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn endpoint(
+    audio_rx: Receiver<Vec<f32>>,
+    control_rx: Receiver<Control>,
+    config: &VadConfig,
+    input_rate: u32,
+    endpointing: bool,
+    on_level: &dyn Fn(f32, bool),
+    on_speech: &mut dyn FnMut(&[i16]),
+    resources: &mut EndpointerResources,
+    stream_stall: Duration,
 ) -> anyhow::Result<Utterance> {
     resources.prepare(input_rate)?;
     let vad = &mut resources.vad;
@@ -147,6 +195,8 @@ pub fn run_endpointer_with(
     let preroll_samples = (config.preroll_ms * PIPELINE_SAMPLE_RATE as u64 / 1000) as usize;
     let mut preroll: Vec<i16> = Vec::with_capacity(preroll_samples + VAD_CHUNK_SIZE);
     let mut utterance: Vec<i16> = Vec::new();
+    // How much of `utterance` went to `on_speech`.
+    let mut checkpointed: usize = 0;
     let mut chunk_buf: Vec<i16> = Vec::with_capacity(VAD_CHUNK_SIZE * 4);
     let mut chunk_pos: usize = 0;
 
@@ -211,6 +261,10 @@ pub fn run_endpointer_with(
                     }
                     Ok(Control::CutSegment(text)) => {
                         return Ok(finish(StopReason::Splice(text), native_samples, preroll, utterance, speech_ms, total_ms));
+                    }
+                    Ok(Control::Fault(why)) => {
+                        eprintln!("[vad] microphone fault: {why}");
+                        return Ok(finish(StopReason::Fault(why), native_samples, preroll, utterance, speech_ms, total_ms));
                     }
                     Err(_) => {}
                 }
@@ -283,6 +337,11 @@ pub fn run_endpointer_with(
                         trace(total_ms, prob, state, speech_ms, silence_ms);
                     }
 
+                    if utterance.len() > checkpointed {
+                        on_speech(&utterance[checkpointed..]);
+                        checkpointed = utterance.len();
+                    }
+
                     if total_ms >= config.max_utterance_ms {
                         return Ok(finish(StopReason::MaxCap, native_samples, preroll, utterance, speech_ms, total_ms));
                     }
@@ -292,6 +351,109 @@ pub fn run_endpointer_with(
                     chunk_pos = 0;
                 }
             }
+            default(stream_stall) => {
+                let why = format!("no audio from the microphone for {}s", stream_stall.as_secs_f32());
+                eprintln!("[vad] microphone fault: {why}");
+                return Ok(finish(StopReason::Fault(why), native_samples, preroll, utterance, speech_ms, total_ms));
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Every chunk counts as speech, so all audio lands in the utterance.
+    fn always_speech() -> VadConfig {
+        VadConfig {
+            speech_threshold: -1.0,
+            endpoint_silence_ms: 3000,
+            min_speech_ms: 300,
+            preroll_ms: 300,
+            max_utterance_ms: 60_000,
+            auto_endpoint: false,
+        }
+    }
+
+    /// Runs the endpointer on its own thread over `seconds` of a synthetic
+    /// tone, then lets `after` act on the control channel or leave the stream
+    /// silent. Returns the utterance and everything `on_speech` saw.
+    fn endpoint_tone(
+        seconds: f32,
+        stall: Duration,
+        after: impl FnOnce(&crossbeam_channel::Sender<Control>),
+    ) -> (Utterance, Vec<i16>, Duration) {
+        let (audio_tx, audio_rx) = crossbeam_channel::unbounded();
+        let queued = audio_rx.clone();
+        let (control_tx, control_rx) = crossbeam_channel::unbounded();
+        let worker = std::thread::spawn(move || {
+            let mut resources = EndpointerResources::new().unwrap();
+            let mut seen = Vec::new();
+            let utt = endpoint(
+                audio_rx,
+                control_rx,
+                &always_speech(),
+                PIPELINE_SAMPLE_RATE,
+                false,
+                &|_, _| {},
+                &mut |samples| seen.extend_from_slice(samples),
+                &mut resources,
+                stall,
+            )
+            .unwrap();
+            (utt, seen)
+        });
+        let total = (seconds * PIPELINE_SAMPLE_RATE as f32) as usize;
+        let tone: Vec<f32> = (0..total).map(|i| (i as f32 * 0.07).sin() * 0.3).collect();
+        for block in tone.chunks(160) {
+            audio_tx.send(block.to_vec()).unwrap();
+        }
+        // Once the endpointer has taken every block, it finishes the last one
+        // before it next looks at the control channel: `after` acts on a
+        // fully processed stream, however slowly the worker started.
+        let until = Instant::now() + Duration::from_secs(60);
+        while !queued.is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(queued.is_empty(), "the endpointer never took the audio");
+        drop(queued);
+        let t0 = Instant::now();
+        after(&control_tx);
+        let (utt, seen) = worker.join().unwrap();
+        // The audio sender lives until here: only the watchdog or a control
+        // message can have ended the utterance.
+        drop(audio_tx);
+        (utt, seen, t0.elapsed())
+    }
+
+    #[test]
+    fn a_microphone_fault_ends_the_utterance_and_keeps_what_was_heard() {
+        let (utt, seen, _) = endpoint_tone(1.0, Duration::from_secs(60), |control| {
+            control
+                .send(Control::Fault("device unplugged".to_string()))
+                .unwrap();
+        });
+        assert_eq!(
+            utt.reason,
+            StopReason::Fault("device unplugged".to_string())
+        );
+        assert!(utt.speech_ms >= 900, "speech_ms={}", utt.speech_ms);
+        // Everything heard was offered for checkpointing, in order.
+        assert_eq!(seen, utt.samples_16k);
+    }
+
+    #[test]
+    fn a_stream_that_stops_delivering_audio_is_a_fault() {
+        let (utt, seen, waited) = endpoint_tone(1.0, Duration::from_millis(400), |_| {});
+        assert!(
+            matches!(&utt.reason, StopReason::Fault(why) if why.contains("no audio")),
+            "{:?}",
+            utt.reason
+        );
+        assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+        assert!(utt.speech_ms >= 900);
+        assert_eq!(seen, utt.samples_16k);
     }
 }

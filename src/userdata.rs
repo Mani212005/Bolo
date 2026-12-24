@@ -163,35 +163,48 @@ fn lock_history(dir: &Path) -> io::Result<File> {
     Ok(lock)
 }
 
-pub fn append_history(
-    kind: &str,
-    text: &str,
-    audio_id: Option<&str>,
-    duration_s: Option<f64>,
-    images: Option<&[PathBuf]>,
-    context: HistoryContext<'_>,
-) {
+/// One history row to write. `id` defaults to `audio_id`, then to a fresh id.
+pub struct HistoryRecord<'a> {
+    pub id: Option<&'a str>,
+    pub kind: &'a str,
+    pub text: &'a str,
+    pub audio_id: Option<&'a str>,
+    pub duration_s: Option<f64>,
+    pub images: Option<&'a [PathBuf]>,
+    pub context: HistoryContext<'a>,
+}
+
+/// Appends a row to the history, reporting a failed write to the caller.
+pub fn save_history(record: HistoryRecord<'_>) -> io::Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     let generated_id = format!("rec_{}", now.as_millis());
     let entry = HistoryEntry {
-        id: audio_id.unwrap_or(&generated_id),
+        id: record.id.or(record.audio_id).unwrap_or(&generated_id),
         ts: now.as_secs(),
-        kind,
-        text,
-        audio_id,
-        duration_s,
-        images: images.map(|paths| {
+        kind: record.kind,
+        text: record.text,
+        audio_id: record.audio_id,
+        duration_s: record.duration_s,
+        images: record.images.map(|paths| {
             paths
                 .iter()
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect()
         }),
-        context,
+        context: record.context,
     };
-    if let Err(e) = append_history_entry(&data_dir(), &entry) {
-        eprintln!("[history] append failed: {e}");
+    append_history_entry(&data_dir(), &entry)
+}
+
+/// Whether the history already has a row with this id. A missing history
+/// file has none.
+pub fn history_has_id(id: &str) -> io::Result<bool> {
+    match read_history_rows(&history_path()) {
+        Ok((rows, _)) => Ok(rows.iter().any(|row| row.bolo_id.as_deref() == Some(id))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
 }
 

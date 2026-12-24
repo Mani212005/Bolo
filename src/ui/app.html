@@ -2458,6 +2458,7 @@
           body: buffer,
           headers: { "Content-Type": "audio/wav" }
         });
+        if (!res.ok) throw new Error(await res.text());
         const out = await res.json();
         toast(`Transcribed: "${out.text}"`);
         loadState();

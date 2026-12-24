@@ -13,6 +13,7 @@ mod jev;
 mod library;
 mod mictest;
 mod pill;
+mod recovery;
 mod resample;
 mod sound;
 mod spoken_list;
@@ -235,6 +236,7 @@ fn main() -> anyhow::Result<()> {
             input_rate,
             endpointing,
             &|_, _| {},
+            &mut |_| {},
         )
     });
     let utterance = worker

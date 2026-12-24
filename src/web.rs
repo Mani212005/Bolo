@@ -417,15 +417,18 @@ pub(crate) fn route(
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
             let audio_id = format!("upload_{now_ms}");
-            let _ = crate::userdata::save_recording_wav(&audio_id, body_bytes);
-            crate::userdata::append_history(
-                "uploaded",
-                &text,
-                Some(&audio_id),
-                None,
-                None,
-                crate::userdata::HistoryContext::from_app(active_app.as_ref()),
-            );
+            crate::userdata::save_recording_wav(&audio_id, body_bytes)
+                .with_context(|| format!("could not save the recording {audio_id}"))?;
+            crate::userdata::save_history(crate::userdata::HistoryRecord {
+                id: None,
+                kind: "uploaded",
+                text: &text,
+                audio_id: Some(&audio_id),
+                duration_s: None,
+                images: None,
+                context: crate::userdata::HistoryContext::from_app(active_app.as_ref()),
+            })
+            .context("could not save to History")?;
         }
         return Ok(WebResponse::Json(json!({ "ok": true, "text": text })));
     }
@@ -569,14 +572,16 @@ pub(crate) fn route(
         let active_app = crate::vocab::detect_frontmost_app();
         let runtime = tokio::runtime::Runtime::new()?;
         let enhanced = runtime.block_on(crate::enhance::enhance(&cfg.enhance, body))?;
-        crate::userdata::append_history(
-            "enhanced",
-            &enhanced,
-            None,
-            None,
-            None,
-            crate::userdata::HistoryContext::from_app(active_app.as_ref()),
-        );
+        crate::userdata::save_history(crate::userdata::HistoryRecord {
+            id: None,
+            kind: "enhanced",
+            text: &enhanced,
+            audio_id: None,
+            duration_s: None,
+            images: None,
+            context: crate::userdata::HistoryContext::from_app(active_app.as_ref()),
+        })
+        .context("could not save to History")?;
         shared.lock().unwrap().last_text = Some(enhanced.clone());
         return Ok(WebResponse::Json(json!({ "text": enhanced })));
     }
@@ -950,6 +955,62 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn an_upload_whose_recording_cannot_be_saved_is_an_error() {
+        const CHILD: &str = "BOLO_TEST_WEB_UPLOAD";
+        if std::env::var_os(CHILD).is_some() {
+            let (start_tx, _start_rx) = unbounded();
+            let (pipeline_tx, _pipeline_rx) = unbounded();
+            let stt: Arc<dyn SttProvider> = Arc::new(DummyStt);
+            let shared = Arc::new(Mutex::new(Shared::default()));
+            let cfg = Config::load(std::path::Path::new("config.toml")).unwrap();
+            let wav = crate::stt::groq::encode_wav_bytes(&[0i16; 1600]).unwrap();
+            let res = route(
+                "POST",
+                "/api/upload-transcribe",
+                "",
+                &wav,
+                Path::new("config.toml"),
+                &shared,
+                &cfg,
+                &start_tx,
+                &pipeline_tx,
+                &stt,
+            );
+            match res {
+                Err(e) => assert!(
+                    format!("{e:#}").contains("could not save the recording"),
+                    "{e:#}"
+                ),
+                Ok(_) => panic!("a failed recording write must not answer ok"),
+            }
+            return;
+        }
+        let home = scratch_dir("upload");
+        // A file where the recordings folder belongs: the WAV write fails.
+        let data = home.join(".local/share/bolo");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("recordings"), "").unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "web::tests::an_upload_whose_recording_cannot_be_saved_is_an_error",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!data.join("history.jsonl").exists());
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
