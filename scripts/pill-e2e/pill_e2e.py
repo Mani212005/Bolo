@@ -523,7 +523,7 @@ def run_style_checks(lab, before_front, before_name):
     check(reply == "ok pill large idle on", f"pill-style large is accepted ({reply!r})")
     cfg = lab.wait_event(lambda e: e.get("type") == "config")
     check(
-        cfg == {"type": "config", "style": "large", "show_idle": True},
+        cfg == {"type": "config", "style": "large", "show_idle": True, "live_words": True},
         f"subscribers get a config event ({cfg})",
     )
     with open(lab.config_path) as f:
