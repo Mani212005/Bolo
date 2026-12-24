@@ -327,52 +327,62 @@ pub fn read_history_rows(path: &Path) -> std::io::Result<(Vec<HistoryRow>, usize
 }
 
 /// Removes one history row. Recordings are never deleted: the WAV a row points
-/// at stays on disk. Rows may share an id, so only the first match goes.
-pub fn delete_history_item(id: &str) -> io::Result<bool> {
-    delete_history_item_in(&data_dir(), id)
+/// at stays on disk. Rows may share an id, so `ts` and `text`, when given, must
+/// match too; of the rows that match, only the newest goes.
+pub fn delete_history_item(id: &str, ts: Option<u64>, text: Option<&str>) -> io::Result<bool> {
+    delete_history_item_in(&data_dir(), id, ts, text)
 }
 
-fn delete_history_item_in(dir: &Path, id: &str) -> io::Result<bool> {
+fn delete_history_item_in(
+    dir: &Path,
+    id: &str,
+    ts: Option<u64>,
+    text: Option<&str>,
+) -> io::Result<bool> {
     let _lock = lock_history(dir)?;
     let path = dir.join("history.jsonl");
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
+    let content = match fs::read_to_string(&path) {
+        Ok(content) => content,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    let mut found = false;
-    let remaining: Vec<&str> = text
-        .lines()
+    let mut lines: Vec<&str> = content.lines().collect();
+    let Some(target) = lines
+        .iter()
         .enumerate()
-        .filter_map(|(i, l)| {
-            if !found {
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(l) {
-                    let item_id = val
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .map(String::from)
-                        .unwrap_or_else(|| {
-                            let ts = val.get("ts").and_then(|t| t.as_u64()).unwrap_or(0);
-                            format!("hist_{ts}_{i}")
-                        });
-                    if item_id == id {
-                        found = true;
-                        return None;
-                    }
-                }
-            }
-            Some(l)
-        })
-        .collect();
-
-    if found {
-        let temp = stage_history_replacement(dir, &remaining)?;
-        if let Err(e) = fs::rename(&temp, &path) {
-            let _ = remove_if_present(&temp);
-            return Err(e);
-        }
+        .rev()
+        .find(|(i, l)| history_line_matches(*i, l, id, ts, text))
+        .map(|(i, _)| i)
+    else {
+        return Ok(false);
+    };
+    lines.remove(target);
+    let temp = stage_history_replacement(dir, &lines)?;
+    if let Err(e) = fs::rename(&temp, &path) {
+        let _ = remove_if_present(&temp);
+        return Err(e);
     }
-    Ok(found)
+    Ok(true)
+}
+
+fn history_line_matches(
+    line: usize,
+    raw: &str,
+    id: &str,
+    ts: Option<u64>,
+    text: Option<&str>,
+) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    let row_ts = val.get("ts").and_then(|t| t.as_u64());
+    let row_id = match val.get("id").and_then(|v| v.as_str()) {
+        Some(row_id) => row_id.to_string(),
+        None => format!("hist_{}_{line}", row_ts.unwrap_or(0)),
+    };
+    row_id == id
+        && ts.is_none_or(|ts| row_ts == Some(ts))
+        && text.is_none_or(|text| val.get("text").and_then(|v| v.as_str()) == Some(text))
 }
 
 /// Writes the replacement while the caller holds the history lock.
@@ -608,7 +618,7 @@ mod history_row_tests {
         assert_eq!(rows[0].bolo_id, None);
         assert_eq!(rows[0].text, "old prompt");
         assert_eq!(rows[1].text, text);
-        assert!(delete_history_item_in(&dir, "hist_1_0").unwrap());
+        assert!(delete_history_item_in(&dir, "hist_1_0", None, None).unwrap());
         let row: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(row["app"], "Example App");
         assert_eq!(row["bundle_id"], "org.example.app");
@@ -663,7 +673,7 @@ mod history_row_tests {
             format!("{CRASH_KEEP}\n")
         );
 
-        assert!(delete_history_item_in(&dir, "drop").unwrap());
+        assert!(delete_history_item_in(&dir, "drop", None, None).unwrap());
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             format!("{CRASH_KEEP}\n")
@@ -706,26 +716,90 @@ mod history_row_tests {
         names
     }
 
+    fn texts_left(dir: &Path) -> Vec<String> {
+        let (rows, _) = read_history_rows(&dir.join("history.jsonl")).unwrap();
+        rows.into_iter().map(|r| r.text).collect()
+    }
+
     #[test]
-    fn deleting_a_history_row_keeps_every_recording_and_every_other_row() {
-        let dir = seed_history_with_recordings("keep-on-delete");
-        assert!(delete_history_item_in(&dir, "rec_2").unwrap());
+    fn deleting_the_newer_of_two_rows_sharing_an_id_keeps_the_older() {
+        let dir = seed_history_with_recordings("delete-newer");
+        assert!(delete_history_item_in(&dir, "rec_2", Some(3), Some("two again")).unwrap());
+        assert_eq!(texts_left(&dir), ["one", "two", "three"]);
         assert_eq!(
             recordings_left(&dir),
             ["rec_1.wav", "rec_2.wav", "rec_3.wav"],
             "a recording was deleted with its history row"
         );
-        let (rows, _) = read_history_rows(&dir.join("history.jsonl")).unwrap();
-        let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deleting_the_older_of_two_rows_sharing_an_id_keeps_the_newer() {
+        let dir = seed_history_with_recordings("delete-older");
+        assert!(delete_history_item_in(&dir, "rec_2", Some(2), Some("two")).unwrap());
+        assert_eq!(texts_left(&dir), ["one", "two again", "three"]);
+        assert!(!delete_history_item_in(&dir, "rec_2", Some(2), Some("two")).unwrap());
+        assert_eq!(texts_left(&dir), ["one", "two again", "three"]);
         assert_eq!(
-            texts,
-            ["one", "two again", "three"],
-            "only the first row with that id may go"
+            recordings_left(&dir),
+            ["rec_1.wav", "rec_2.wav", "rec_3.wav"],
+            "a recording was deleted with its history row"
         );
-        // The second row with the same id is still deletable on its own.
-        assert!(delete_history_item_in(&dir, "rec_2").unwrap());
-        assert!(!delete_history_item_in(&dir, "rec_2").unwrap());
-        assert_eq!(recordings_left(&dir).len(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_id_only_delete_removes_only_the_newest_row_with_that_id() {
+        let dir = seed_history_with_recordings("delete-id-only");
+        assert!(delete_history_item_in(&dir, "rec_2", None, None).unwrap());
+        assert_eq!(texts_left(&dir), ["one", "two", "three"]);
+        assert!(delete_history_item_in(&dir, "rec_2", None, None).unwrap());
+        assert_eq!(texts_left(&dir), ["one", "three"]);
+        assert!(!delete_history_item_in(&dir, "rec_2", None, None).unwrap());
+        assert_eq!(
+            recordings_left(&dir),
+            ["rec_1.wav", "rec_2.wav", "rec_3.wav"],
+            "a recording was deleted with its history row"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_delete_with_a_mismatched_ts_or_text_removes_nothing() {
+        let dir = seed_history_with_recordings("delete-mismatch");
+        assert!(!delete_history_item_in(&dir, "rec_2", Some(4), None).unwrap());
+        assert!(!delete_history_item_in(&dir, "rec_2", Some(2), Some("two again")).unwrap());
+        assert_eq!(texts_left(&dir), ["one", "two", "two again", "three"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_visible_card_never_removes_an_older_row_outside_the_window() {
+        let dir = scratch_dir("delete-window");
+        let mut content = String::from(r#"{"id":"dup","ts":1,"text":"hidden"}"#);
+        content.push('\n');
+        for n in 0..99 {
+            content.push_str(&format!(
+                r#"{{"id":"fill_{n}","ts":{},"text":"filler {n}"}}"#,
+                n + 2
+            ));
+            content.push('\n');
+        }
+        content.push_str(r#"{"id":"dup","ts":200,"text":"clicked"}"#);
+        content.push('\n');
+        fs::write(dir.join("history.jsonl"), &content).unwrap();
+
+        let (rows, _) = parse_history_rows(&content);
+        let visible = &rows[rows.len() - 100..];
+        assert!(visible.iter().all(|r| r.text != "hidden"));
+        let card = visible.iter().find(|r| r.text == "clicked").unwrap();
+
+        assert!(delete_history_item_in(&dir, "dup", Some(card.ts), Some(&card.text)).unwrap());
+        let left = texts_left(&dir);
+        assert_eq!(left.len(), 100);
+        assert_eq!(left[0], "hidden");
+        assert!(!left.iter().any(|t| t == "clicked"));
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -385,7 +385,7 @@ mod tests {
         std::fs::write(s2.join("context.md"), "recent small")?;
         set_session_age(&s2, 60)?;
 
-        // Test pruning with max_bytes set to 50 KB (forces s1 deletion since s1 is 100 KB)
+        // s1 is older than the 7-day limit, so the age check removes it before the 50 KB quota runs
         let removed = prune_sessions(&sessions_dir, 7 * 86400, 50 * 1024)?;
         assert_eq!(removed, 1);
         assert!(!s1.exists());

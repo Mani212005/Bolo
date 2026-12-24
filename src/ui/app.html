@@ -2074,7 +2074,10 @@
       card.querySelector('[data-action="delete"]').onclick = async () => {
         if (confirm("Delete this transcription from your history? Its audio recording is kept on disk.")) {
           try {
-            await api(`history?id=${encodeURIComponent(item.id)}`, { method: "DELETE" });
+            let query = `id=${encodeURIComponent(item.id)}`;
+            if (typeof item.ts === "number") query += `&ts=${item.ts}`;
+            if (typeof item.text === "string") query += `&text=${encodeURIComponent(item.text)}`;
+            await api(`history?${query}`, { method: "DELETE" });
             toast("Transcription deleted. Recording kept.");
             loadState();
           } catch (err) {
