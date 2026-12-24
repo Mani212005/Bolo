@@ -50,7 +50,7 @@ jobs:
                   rust=true ;;
               esac
               case "$f" in
-                src/ui/BoloPill.swift|scripts/check_desktop_safety.py|scripts/pill-e2e/*|.github/workflows/checks.yml)
+                src/ui/BoloPill.swift|src/ui/BoloLive.*|scripts/check_desktop_safety.py|scripts/pill-e2e/*|.github/workflows/checks.yml)
                   pill=true ;;
               esac
               case "$f" in
@@ -158,3 +158,7 @@ jobs:
           mkdir "$scratch/snapshots"
           "$scratch/bolo-pill" --snapshot "$scratch/snapshots"
           test -s "$scratch/snapshots/pill-states.png"
+          xcrun swiftc -O src/ui/BoloLive.swift -o "$scratch/bolo-live" \
+            -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker src/ui/BoloLive.plist
+          # A runner never has the permission: the helper must say so and leave, not hang.
+          if "$scratch/bolo-live" < /dev/null; then exit 1; fi
