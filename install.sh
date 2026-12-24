@@ -8,7 +8,6 @@ REPO="$(cd "$(dirname "$0")" && pwd)"
 CONF_DIR="$HOME/.config/bolo"
 OS="$(uname -s)"
 
-# Determine preferred install binary directory
 if [ -d "$HOME/.cargo/bin" ]; then
     BIN_DIR="$HOME/.cargo/bin"
 else
@@ -85,45 +84,31 @@ fi
 say "Building Bolo (release)…"
 ( cd "$REPO" && cargo build --release )
 
-# Install to ~/.local/bin and ~/.cargo/bin
 mkdir -p "$HOME/.local/bin" "$CONF_DIR"
-cp "$REPO/target/release/bolo" "$HOME/.local/bin/bolo"
-if [ "$OS" = "Darwin" ]; then
-    codesign --force --deep -s - "$HOME/.local/bin/bolo"
-fi
-say "Installed $HOME/.local/bin/bolo"
 
-if [ -d "$HOME/.cargo/bin" ]; then
-    ln -sf "$HOME/.local/bin/bolo" "$HOME/.cargo/bin/bolo"
-    say "Linked $HOME/.cargo/bin/bolo -> $HOME/.local/bin/bolo"
-fi
+install_program() {
+    cp "$REPO/target/release/$1" "$HOME/.local/bin/$1"
+    if [ "$OS" = "Darwin" ]; then
+        codesign --force --deep -s - "$HOME/.local/bin/$1"
+    fi
+    say "Installed $HOME/.local/bin/$1"
+    if [ -d "$HOME/.cargo/bin" ]; then
+        ln -sf "$HOME/.local/bin/$1" "$HOME/.cargo/bin/$1"
+        say "Linked $HOME/.cargo/bin/$1 -> $HOME/.local/bin/$1"
+    fi
+}
 
+install_program bolo
 if [ "$OS" = "Darwin" ]; then
     say "Compiling native Cocoa popup app (bolo-ui)…"
     swiftc -O "$REPO/src/ui/BoloApp.swift" -o "$REPO/target/release/bolo-ui" -framework Cocoa -framework WebKit
-    cp "$REPO/target/release/bolo-ui" "$HOME/.local/bin/bolo-ui"
-    codesign --force --deep -s - "$HOME/.local/bin/bolo-ui"
-    say "Installed $HOME/.local/bin/bolo-ui"
-    if [ -d "$HOME/.cargo/bin" ]; then
-        ln -sf "$HOME/.local/bin/bolo-ui" "$HOME/.cargo/bin/bolo-ui"
-        say "Linked $HOME/.cargo/bin/bolo-ui -> $HOME/.local/bin/bolo-ui"
-    fi
-fi
+    install_program bolo-ui
 
-if [ "$OS" = "Darwin" ]; then
     say "Compiling the recording pill (bolo-pill)…"
     swiftc -O "$REPO/src/ui/BoloPill.swift" -o "$REPO/target/release/bolo-pill" -framework Cocoa -framework QuartzCore
     # bolo starts bolo-pill from next to its own binary, so install both side by side.
-    cp "$REPO/target/release/bolo-pill" "$HOME/.local/bin/bolo-pill"
-    codesign --force --deep -s - "$HOME/.local/bin/bolo-pill"
-    say "Installed $HOME/.local/bin/bolo-pill"
-    if [ -d "$HOME/.cargo/bin" ]; then
-        ln -sf "$HOME/.local/bin/bolo-pill" "$HOME/.cargo/bin/bolo-pill"
-        say "Linked $HOME/.cargo/bin/bolo-pill -> $HOME/.local/bin/bolo-pill"
-    fi
-fi
+    install_program bolo-pill
 
-if [ "$OS" = "Darwin" ]; then
     say "Compiling the live words helper…"
     "$REPO/scripts/build-live.sh" "$HOME/.local/bin"
     say "Installed $HOME/.local/bin/Bolo Live Words.app"
@@ -152,13 +137,11 @@ fi
 
 # ---------------------------------------------------------------- platform integration
 if [ "$OS" = "Linux" ]; then
-    # GNOME Hotkeys
     if command -v gsettings >/dev/null 2>&1 && [ "${XDG_CURRENT_DESKTOP:-}" != "${XDG_CURRENT_DESKTOP#*GNOME}" -o "${XDG_CURRENT_DESKTOP:-}" = "GNOME" ]; then
         say "Registering GNOME hotkeys (Ctrl+Space, Alt+P, Alt+I)…"
         "$REPO/scripts/install-hotkey.sh" || warn "hotkey registration failed — run scripts/install-hotkey.sh manually"
     fi
 
-    # Systemd Service
     if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
         mkdir -p "$HOME/.config/systemd/user"
         cp "$REPO/scripts/bolo.service" "$HOME/.config/systemd/user/bolo.service"
@@ -168,7 +151,6 @@ if [ "$OS" = "Linux" ]; then
         say "Daemon installed as user service: systemctl --user status bolo"
     fi
 
-    # App Entry
     mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/scalable/apps"
     cp "$REPO/assets/bolo.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/bolo.svg" 2>/dev/null || true
     if [ -f "$REPO/scripts/bolo-settings.desktop" ]; then
