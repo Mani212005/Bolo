@@ -62,6 +62,7 @@ model = "llama-3.3-70b-versatile"
 # With the pill showing, Bolo skips its "Listening / Paused / Transcribing" banners; result and error banners stay.
 style = "small"                     # "small" | "large" (waveform, timer, Pause, Stop) | "hidden" (start sound and banners only)
 show_when_idle = true               # keep a tiny handle on screen; click it to start dictating
+live_words = true                   # show your words while you speak (Apple's on-device recognition; a preview only, never pasted)
 
 [ui]
 # Settings app (bolo settings), served by the daemon on 127.0.0.1 only.

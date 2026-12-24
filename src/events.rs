@@ -14,12 +14,13 @@
 
 use crate::config::{PillConfig, PillStyle};
 use crate::daemon::Phase;
+use crate::live::Live;
 use crossbeam_channel::{Receiver, Sender};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// Protocol version, sent in `hello`.
@@ -48,6 +49,8 @@ pub enum Event {
     },
     /// The pill settings changed (dashboard, `bolo pill-style`, or the pill's own menu).
     Config(PillConfig),
+    /// Everything said so far in this dictation, as a preview.
+    Words(String),
 }
 
 impl Event {
@@ -75,7 +78,9 @@ impl Event {
                 "type": "config",
                 "style": pill.style.as_str(),
                 "show_idle": pill.show_when_idle,
+                "live_words": pill.live_words,
             }),
+            Event::Words(text) => json!({ "type": "words", "text": text }),
         }
     }
 }
@@ -88,6 +93,7 @@ fn hello(phase: Phase, pill: &PillConfig) -> Value {
         "phase": phase.as_str(),
         "style": pill.style.as_str(),
         "show_idle": pill.show_when_idle,
+        "live_words": pill.live_words,
     })
 }
 
@@ -131,6 +137,7 @@ pub struct EventHub {
     pill_clients: Arc<AtomicUsize>,
     /// The live pill settings.
     pill: Arc<Mutex<PillConfig>>,
+    live: Arc<OnceLock<Live>>,
 }
 
 impl EventHub {
@@ -154,12 +161,17 @@ impl EventHub {
     /// Applies new pill settings and tells every subscriber. Returns false when
     /// nothing changed.
     pub fn set_pill(&self, pill: PillConfig) -> bool {
+        let asks;
         {
             let mut current = self.pill.lock().unwrap();
             if *current == pill {
                 return false;
             }
+            asks = pill.live_words && !current.live_words;
             *current = pill.clone();
+        }
+        if asks {
+            self.ask_live_permission();
         }
         self.publish(Event::Config(pill));
         true
@@ -174,7 +186,21 @@ impl EventHub {
             && self.pill_clients.load(Ordering::Relaxed) > 0
     }
 
+    /// Live words follow the phases and the microphone from here on.
+    pub fn attach_live(&self, live: Live) {
+        let _ = self.live.set(live);
+    }
+
+    pub fn ask_live_permission(&self) {
+        if let Some(live) = self.live.get() {
+            live.ask_permission();
+        }
+    }
+
     pub fn publish(&self, event: Event) {
+        if let (Event::Phase(phase), Some(live)) = (&event, self.live.get()) {
+            live.phase(*phase);
+        }
         if let Some(tx) = &self.tx {
             let _ = tx.send(HubMsg::Event(event));
         }
@@ -184,6 +210,14 @@ impl EventHub {
     pub fn publish_level(&self, rms: f32, speech: bool) {
         if self.subscribers.load(Ordering::Relaxed) > 0 {
             self.publish(Event::Level { rms, speech });
+        }
+    }
+
+    /// One chunk from the microphone while recording, for the meter and the live words.
+    pub fn hear(&self, chunk: &[i16], speech: bool) {
+        self.publish_level(level_from_chunk(chunk), speech);
+        if let Some(live) = self.live.get() {
+            live.hear(chunk);
         }
     }
 
@@ -293,6 +327,7 @@ mod tests {
         PillConfig {
             style: crate::config::PillStyle::Small,
             show_when_idle: true,
+            live_words: true,
         }
     }
 
@@ -355,7 +390,7 @@ mod tests {
         let v = hello(Phase::Recording, &pill());
         assert_eq!(
             v,
-            json!({ "v": 1, "type": "hello", "phase": "recording", "style": "small", "show_idle": true })
+            json!({ "v": 1, "type": "hello", "phase": "recording", "style": "small", "show_idle": true, "live_words": true })
         );
         // The wire form is one JSON object per line.
         assert!(!v.to_string().contains('\n'));
@@ -459,10 +494,11 @@ mod tests {
         let large = PillConfig {
             style: PillStyle::Large,
             show_when_idle: false,
+            live_words: false,
         };
         assert_eq!(
             Event::Config(large.clone()).to_json(),
-            json!({ "type": "config", "style": "large", "show_idle": false })
+            json!({ "type": "config", "style": "large", "show_idle": false, "live_words": false })
         );
 
         let hub = EventHub::spawn(pill());

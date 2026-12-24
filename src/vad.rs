@@ -118,8 +118,8 @@ impl EndpointerResources {
 /// `endpointing` false = M1 manual mode: VAD state is still traced, but only
 /// ForceStop (or the max-utterance cap) ends the capture.
 ///
-/// `on_level` is called once per 32 ms chunk with the chunk's mic level (0..1)
-/// and whether the VAD heard speech in it, for the live meter.
+/// `on_chunk` is called once per 32 ms chunk (16 kHz mono) with whether the VAD
+/// heard speech in it, for the live meter and the live words.
 ///
 /// `on_speech` receives the utterance's samples as they are added to it, in
 /// order and preroll included, so a caller can checkpoint speech while it is
@@ -134,7 +134,7 @@ pub fn run_endpointer(
     config: &VadConfig,
     input_rate: u32,
     endpointing: bool,
-    on_level: &dyn Fn(f32, bool),
+    on_chunk: &dyn Fn(&[i16], bool),
     on_speech: &mut dyn FnMut(&[i16]),
 ) -> anyhow::Result<Utterance> {
     let mut resources = EndpointerResources::new()?;
@@ -144,7 +144,7 @@ pub fn run_endpointer(
         config,
         input_rate,
         endpointing,
-        on_level,
+        on_chunk,
         on_speech,
         &mut resources,
     )
@@ -158,7 +158,7 @@ pub fn run_endpointer_with(
     config: &VadConfig,
     input_rate: u32,
     endpointing: bool,
-    on_level: &dyn Fn(f32, bool),
+    on_chunk: &dyn Fn(&[i16], bool),
     on_speech: &mut dyn FnMut(&[i16]),
     resources: &mut EndpointerResources,
 ) -> anyhow::Result<Utterance> {
@@ -168,7 +168,7 @@ pub fn run_endpointer_with(
         config,
         input_rate,
         endpointing,
-        on_level,
+        on_chunk,
         on_speech,
         resources,
         STREAM_STALL,
@@ -182,7 +182,7 @@ fn endpoint(
     config: &VadConfig,
     input_rate: u32,
     endpointing: bool,
-    on_level: &dyn Fn(f32, bool),
+    on_chunk: &dyn Fn(&[i16], bool),
     on_speech: &mut dyn FnMut(&[i16]),
     resources: &mut EndpointerResources,
     stream_stall: Duration,
@@ -290,7 +290,7 @@ fn endpoint(
                     chunk_pos += VAD_CHUNK_SIZE;
                     let prob = vad.predict(chunk.iter().copied());
                     let is_speech = prob > config.speech_threshold;
-                    on_level(crate::events::level_from_chunk(chunk), is_speech);
+                    on_chunk(chunk, is_speech);
                     chunks += 1;
                     total_ms += CHUNK_MS;
 

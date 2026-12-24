@@ -177,6 +177,8 @@ pub struct PillConfig {
     pub style: PillStyle,
     /// Keep a tiny handle on screen while idle; click it to start dictating.
     pub show_when_idle: bool,
+    /// Show the words in the pill while they are spoken (a preview only).
+    pub live_words: bool,
 }
 
 impl Default for PillConfig {
@@ -189,6 +191,7 @@ impl Default for PillConfig {
                 PillStyle::Hidden
             },
             show_when_idle: true,
+            live_words: true,
         }
     }
 }

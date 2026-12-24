@@ -59,20 +59,24 @@ impl RestartBudget {
     }
 }
 
-/// `bolo-pill` next to the running `bolo`, else on PATH.
-pub fn locate_helper() -> Option<PathBuf> {
+fn locate_helper() -> Option<PathBuf> {
+    locate(HELPER)
+}
+
+/// The helper `name` next to the running `bolo`, else on PATH.
+pub fn locate(name: &str) -> Option<PathBuf> {
     if let Some(dir) = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(PathBuf::from))
     {
-        let candidate = dir.join(HELPER);
+        let candidate = dir.join(name);
         if candidate.is_file() {
             return Some(candidate);
         }
     }
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
-        .map(|dir| dir.join(HELPER))
+        .map(|dir| dir.join(name))
         .find(|candidate| candidate.is_file())
 }
 
@@ -223,21 +227,57 @@ fn supervise(
     }
 }
 
+/// Pill settings to change; `None` leaves one alone.
+#[derive(Default)]
+pub struct Change {
+    pub style: Option<PillStyle>,
+    pub show_when_idle: Option<bool>,
+    pub live_words: Option<bool>,
+}
+
+/// The change `pill-style small|large|hidden`, `pill-idle on|off` or
+/// `pill-words on|off` asks for, or how to write it.
+pub fn change(command: &str, value: Option<&str>) -> Result<Change, &'static str> {
+    let on = match value {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    };
+    let (change, usage) = match command {
+        "pill-style" => {
+            let style = value.and_then(PillStyle::parse);
+            let change = style.map(|_| Change { style, ..Change::default() });
+            (change, "usage: pill-style small|large|hidden")
+        }
+        "pill-words" => (
+            on.map(|_| Change { live_words: on, ..Change::default() }),
+            "usage: pill-words on|off",
+        ),
+        _ => (
+            on.map(|_| Change { show_when_idle: on, ..Change::default() }),
+            "usage: pill-idle on|off",
+        ),
+    };
+    change.ok_or(usage)
+}
+
 /// Writes the given pill settings to `config.toml` (comments kept), reads the
 /// result back and applies it live: the supervisor starts or stops the helper
 /// and every subscriber gets a `config` event. `None` leaves a setting alone.
 pub fn save_settings(
     config_path: &Path,
     hub: &EventHub,
-    style: Option<PillStyle>,
-    show_when_idle: Option<bool>,
+    change: &Change,
 ) -> anyhow::Result<PillConfig> {
     let mut doc = ConfigDoc::load(config_path)?;
-    if let Some(style) = style {
+    if let Some(style) = change.style {
         doc.set(&["pill", "style"], style.as_str().into());
     }
-    if let Some(show) = show_when_idle {
+    if let Some(show) = change.show_when_idle {
         doc.set(&["pill", "show_when_idle"], show.into());
+    }
+    if let Some(live) = change.live_words {
+        doc.set(&["pill", "live_words"], live.into());
     }
     doc.save()?;
     let defaults = PillConfig::default();
@@ -245,6 +285,7 @@ pub fn save_settings(
         style: PillStyle::parse(&doc.str_at(&["pill", "style"], defaults.style.as_str()))
             .unwrap_or(defaults.style),
         show_when_idle: doc.bool_at(&["pill", "show_when_idle"], defaults.show_when_idle),
+        live_words: doc.bool_at(&["pill", "live_words"], defaults.live_words),
     };
     hub.set_pill(current.clone());
     Ok(current)
@@ -267,6 +308,7 @@ mod tests {
         PillConfig {
             style,
             show_when_idle: true,
+            live_words: true,
         }
     }
 
