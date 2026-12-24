@@ -326,6 +326,8 @@ pub fn read_history_rows(path: &Path) -> std::io::Result<(Vec<HistoryRow>, usize
     Ok(parse_history_rows(&String::from_utf8_lossy(&bytes)))
 }
 
+/// Removes one history row. Recordings are never deleted: the WAV a row points
+/// at stays on disk. Rows may share an id, so only the first match goes.
 pub fn delete_history_item(id: &str) -> io::Result<bool> {
     delete_history_item_in(&data_dir(), id)
 }
@@ -343,18 +345,20 @@ fn delete_history_item_in(dir: &Path, id: &str) -> io::Result<bool> {
         .lines()
         .enumerate()
         .filter_map(|(i, l)| {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(l) {
-                let item_id = val
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .unwrap_or_else(|| {
-                        let ts = val.get("ts").and_then(|t| t.as_u64()).unwrap_or(0);
-                        format!("hist_{ts}_{i}")
-                    });
-                if item_id == id {
-                    found = true;
-                    return None;
+            if !found {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(l) {
+                    let item_id = val
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .unwrap_or_else(|| {
+                            let ts = val.get("ts").and_then(|t| t.as_u64()).unwrap_or(0);
+                            format!("hist_{ts}_{i}")
+                        });
+                    if item_id == id {
+                        found = true;
+                        return None;
+                    }
                 }
             }
             Some(l)
@@ -367,7 +371,6 @@ fn delete_history_item_in(dir: &Path, id: &str) -> io::Result<bool> {
             let _ = remove_if_present(&temp);
             return Err(e);
         }
-        let _ = fs::remove_file(dir.join("recordings").join(format!("{id}.wav")));
     }
     Ok(found)
 }
@@ -405,14 +408,15 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 }
 
 pub fn clear_history() -> io::Result<()> {
-    let dir = data_dir();
-    let _lock = lock_history(&dir)?;
-    remove_if_present(&history_path())?;
-    remove_if_present(&dir.join("history.jsonl.tmp"))?;
-    match fs::remove_dir_all(recordings_dir()) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
+    clear_history_in(&data_dir())
+}
+
+/// Drops every history row. Recordings are never deleted, so the recordings
+/// folder is left alone.
+fn clear_history_in(dir: &Path) -> io::Result<()> {
+    let _lock = lock_history(dir)?;
+    remove_if_present(&dir.join("history.jsonl"))?;
+    remove_if_present(&dir.join("history.jsonl.tmp"))
 }
 
 // ---- scratchpad ----
@@ -665,6 +669,80 @@ mod history_row_tests {
             format!("{CRASH_KEEP}\n")
         );
         assert!(!dir.join("history.jsonl.tmp").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Synthetic fixtures only: a scratch dir with three rows (two share an id)
+    /// and a WAV for each audio id.
+    fn seed_history_with_recordings(label: &str) -> PathBuf {
+        let dir = scratch_dir(label);
+        fs::create_dir(dir.join("recordings")).unwrap();
+        for id in ["rec_1", "rec_2", "rec_3"] {
+            fs::write(dir.join("recordings").join(format!("{id}.wav")), id).unwrap();
+        }
+        fs::write(
+            dir.join("history.jsonl"),
+            concat!(
+                r#"{"id":"rec_1","ts":1,"text":"one","audio_id":"rec_1"}"#,
+                "\n",
+                r#"{"id":"rec_2","ts":2,"text":"two","audio_id":"rec_2"}"#,
+                "\n",
+                r#"{"id":"rec_2","ts":3,"kind":"enhanced","text":"two again"}"#,
+                "\n",
+                r#"{"id":"rec_3","ts":4,"text":"three","audio_id":"rec_3"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn recordings_left(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir.join("recordings"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn deleting_a_history_row_keeps_every_recording_and_every_other_row() {
+        let dir = seed_history_with_recordings("keep-on-delete");
+        assert!(delete_history_item_in(&dir, "rec_2").unwrap());
+        assert_eq!(
+            recordings_left(&dir),
+            ["rec_1.wav", "rec_2.wav", "rec_3.wav"],
+            "a recording was deleted with its history row"
+        );
+        let (rows, _) = read_history_rows(&dir.join("history.jsonl")).unwrap();
+        let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["one", "two again", "three"],
+            "only the first row with that id may go"
+        );
+        // The second row with the same id is still deletable on its own.
+        assert!(delete_history_item_in(&dir, "rec_2").unwrap());
+        assert!(!delete_history_item_in(&dir, "rec_2").unwrap());
+        assert_eq!(recordings_left(&dir).len(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clearing_history_removes_only_the_rows_and_keeps_the_recordings() {
+        let dir = seed_history_with_recordings("keep-on-clear");
+        fs::write(dir.join("history.jsonl.tmp"), "stale").unwrap();
+        clear_history_in(&dir).unwrap();
+        assert!(!dir.join("history.jsonl").exists());
+        assert!(!dir.join("history.jsonl.tmp").exists());
+        assert_eq!(
+            recordings_left(&dir),
+            ["rec_1.wav", "rec_2.wav", "rec_3.wav"],
+            "clearing history deleted recordings"
+        );
+        // Clearing an already empty history is fine too.
+        clear_history_in(&dir).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 

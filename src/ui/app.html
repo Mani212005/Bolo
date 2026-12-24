@@ -2072,10 +2072,10 @@
 
       // Delete Action
       card.querySelector('[data-action="delete"]').onclick = async () => {
-        if (confirm("Delete this transcription and its audio recording?")) {
+        if (confirm("Delete this transcription from your history? Its audio recording is kept on disk.")) {
           try {
             await api(`history?id=${encodeURIComponent(item.id)}`, { method: "DELETE" });
-            toast("Transcription deleted");
+            toast("Transcription deleted. Recording kept.");
             loadState();
           } catch (err) {
             toast("Delete failed: " + err.message);
@@ -2177,9 +2177,9 @@
 
   // Clear History
   $("clearHistoryBtn").onclick = async () => {
-    if (confirm("Are you sure you want to clear all transcription history?")) {
+    if (confirm("Clear all transcription history? Your audio recordings are kept on disk.")) {
       await api("history", { method: "DELETE" });
-      toast("All history cleared");
+      toast("History cleared. Recordings kept.");
       loadState();
     }
   };
