@@ -25,7 +25,7 @@ mod vocab;
 mod web;
 
 use crate::config::{Config, PIPELINE_SAMPLE_RATE};
-use crate::stt::groq::{encode_wav, CAPTURE_DUMP_PATH};
+use crate::stt::groq::encode_wav_bytes;
 use anyhow::Context;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
@@ -193,7 +193,7 @@ fn main() -> anyhow::Result<()> {
     // Fail fast (missing API key / missing model) before recording anything.
     let stt = stt::make_provider(&cfg)?;
 
-    let (audio_tx, audio_rx) = crossbeam_channel::unbounded::<Vec<f32>>();
+    let (audio_tx, audio_rx) = audio::capture_channel();
     let (control_tx, control_rx) = crossbeam_channel::unbounded::<vad::Control>();
 
     // cpal Stream is !Send: create it here and keep it alive on this thread
@@ -258,12 +258,11 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let wav_bytes = encode_wav(&utterance.samples_16k)?;
+    let wav_bytes = encode_wav_bytes(&utterance.samples_16k)?;
     eprintln!(
-        "[wav]     mono=true sample_rate={} bytes={} path={}",
+        "[wav]     mono=true sample_rate={} bytes={}",
         PIPELINE_SAMPLE_RATE,
-        wav_bytes.len(),
-        CAPTURE_DUMP_PATH
+        wav_bytes.len()
     );
 
     let runtime = tokio::runtime::Runtime::new()?;
@@ -586,7 +585,7 @@ mod regression_audit_tests {
     use crate::inject::restore::{
         ClipboardItem, ClipboardSnapshot, ClipboardStateMachine, RestoreState,
     };
-    use crate::stt::fasterwhisper::generate_temp_wav_path;
+    use crate::stt::fasterwhisper::temp_wav_path_in;
     use crate::stt::{SttProvider, Transcript};
     use crate::vocab::{clean_text, replace_whole_phrase, ActiveApp};
     use crate::web::{route, WebResponse};
@@ -612,7 +611,7 @@ mod regression_audit_tests {
     struct DummyStt;
     #[async_trait::async_trait]
     impl SttProvider for DummyStt {
-        async fn transcribe(&self, _wav_bytes: Vec<u8>) -> anyhow::Result<Transcript> {
+        async fn transcribe(&self, _wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
             Ok(Transcript {
                 text: "test".to_string(),
                 raw_json: "{}".to_string(),
@@ -682,13 +681,16 @@ mod regression_audit_tests {
         let n_threads = 20;
         let paths_per_thread = 50;
         let total_paths = n_threads * paths_per_thread;
+        let dir = std::env::temp_dir().join(format!("bolo-fw-paths-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         let mut handles = Vec::new();
 
         for _ in 0..n_threads {
+            let dir = dir.clone();
             handles.push(std::thread::spawn(move || {
                 let mut paths = Vec::with_capacity(paths_per_thread);
                 for _ in 0..paths_per_thread {
-                    paths.push(generate_temp_wav_path());
+                    paths.push(temp_wav_path_in(&dir));
                 }
                 paths
             }));
@@ -705,7 +707,9 @@ mod regression_audit_tests {
                 );
                 let p_str = p.to_string_lossy();
                 assert!(
-                    p_str.starts_with("/tmp/bolo_fw_"),
+                    p.starts_with(&dir)
+                        && p.file_name()
+                            .is_some_and(|n| n.to_string_lossy().starts_with("bolo_fw_")),
                     "Path must match expected prefix: {}",
                     p_str
                 );
@@ -715,11 +719,12 @@ mod regression_audit_tests {
         assert_eq!(all_paths.len(), total_paths);
 
         // Test temporary file write and post-inference cleanup
-        let temp_wav = generate_temp_wav_path();
+        let temp_wav = temp_wav_path_in(&dir);
         std::fs::write(&temp_wav, b"RIFF....WAVE").unwrap();
         assert!(temp_wav.exists());
         let _ = std::fs::remove_file(&temp_wav);
         assert!(!temp_wav.exists());
+        let _ = std::fs::remove_dir_all(&dir);
 
         if let Some(dir) = get_evidence_dir() {
             let evidence = serde_json::json!({
@@ -1345,7 +1350,7 @@ mod perf_bench {
         let pcm_10s = vec![0i16; 160_000];
         let t0 = Instant::now();
         for _ in 0..10 {
-            black_box(crate::stt::groq::encode_wav(&pcm_10s).unwrap());
+            black_box(crate::stt::groq::encode_wav_bytes(&pcm_10s).unwrap());
         }
         let encode_wav_10s_ms = t0.elapsed().as_secs_f64() * 1e3 / 10.0;
 

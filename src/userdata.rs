@@ -31,6 +31,43 @@ pub fn sessions_dir() -> PathBuf {
     data_dir().join("sessions")
 }
 
+/// Audio a local decoder must read from a file while it works. Owner-only,
+/// unlike the shared system temp directory.
+pub fn private_tmp_dir() -> PathBuf {
+    data_dir().join("tmp")
+}
+
+/// Creates `dir` if needed and makes it owner-only (0700), tightening a
+/// directory an older build created with the default mode.
+pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+}
+
+/// Writes `bytes` to `path` as an owner-only (0600) file in an owner-only
+/// directory, replacing any earlier contents.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(dir) = path.parent() {
+        ensure_private_dir(dir)?;
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // `mode` applies only to a new file; an older one keeps its own.
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)
+}
+
 pub fn create_private_session_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
@@ -41,10 +78,12 @@ pub fn create_private_session_dir(path: &Path) -> std::io::Result<()> {
 }
 
 pub fn save_recording_wav(id: &str, wav_bytes: &[u8]) -> std::io::Result<PathBuf> {
-    let dir = recordings_dir();
-    std::fs::create_dir_all(&dir)?;
+    save_recording_wav_in(&recordings_dir(), id, wav_bytes)
+}
+
+fn save_recording_wav_in(dir: &Path, id: &str, wav_bytes: &[u8]) -> std::io::Result<PathBuf> {
     let path = dir.join(format!("{id}.wav"));
-    std::fs::write(&path, wav_bytes)?;
+    write_private_file(&path, wav_bytes)?;
     Ok(path)
 }
 
@@ -64,6 +103,39 @@ mod tests {
             0o700
         );
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn recordings_are_owner_only() {
+        let root = std::env::temp_dir().join(format!("bolo-private-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("recordings");
+        let path = save_recording_wav_in(&dir, "rec_1", b"RIFF").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"RIFF");
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_older_open_recordings_folder_is_made_owner_only() {
+        let root = std::env::temp_dir().join(format!("bolo-open-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("recordings");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old = dir.join("rec_0.wav");
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let path = save_recording_wav_in(&dir, "rec_0", b"new").unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -221,21 +293,69 @@ fn append_history_entry(dir: &Path, entry: &HistoryEntry<'_>) -> io::Result<()> 
 }
 
 pub fn read_history(max: usize) -> Vec<serde_json::Value> {
-    let text = std::fs::read_to_string(history_path()).unwrap_or_default();
-    let all: Vec<serde_json::Value> = text
-        .lines()
-        .enumerate()
-        .filter_map(|(i, l)| {
-            let mut val: serde_json::Value = serde_json::from_str(l).ok()?;
-            if val.get("id").is_none() || val["id"].is_null() {
-                let ts = val.get("ts").and_then(|t| t.as_u64()).unwrap_or(0);
-                val["id"] = serde_json::json!(format!("hist_{ts}_{i}"));
-            }
-            Some(val)
-        })
-        .collect();
-    let skip = all.len().saturating_sub(max);
-    all.into_iter().skip(skip).collect()
+    read_history_in(&data_dir(), max)
+}
+
+/// The last `max` rows that parse, oldest first. Only those rows are parsed,
+/// from the end of the file, so a long history costs a read, not a full parse.
+fn read_history_in(dir: &Path, max: usize) -> Vec<serde_json::Value> {
+    let text = std::fs::read_to_string(dir.join("history.jsonl")).unwrap_or_default();
+    let mut rows = Vec::with_capacity(max.min(1024));
+    // Numbered from the start of the file: the invented `hist_<ts>_<line>`
+    // ids must match the ones deletion computes.
+    let lines = text.lines().count();
+    for (back, l) in text.lines().rev().enumerate() {
+        let i = lines - 1 - back;
+        if rows.len() == max {
+            break;
+        }
+        let Ok(mut val) = serde_json::from_str::<serde_json::Value>(l) else {
+            continue;
+        };
+        if val.get("id").is_none() || val["id"].is_null() {
+            let ts = val.get("ts").and_then(|t| t.as_u64()).unwrap_or(0);
+            val["id"] = serde_json::json!(format!("hist_{ts}_{i}"));
+        }
+        rows.push(val);
+    }
+    rows.reverse();
+    rows
+}
+
+/// A cheap token that changes whenever the history file does: appends grow it
+/// and deletions replace it with a new file. Read from metadata only, so the
+/// dashboard can poll it every second without reading the history.
+pub fn history_rev() -> String {
+    history_rev_in(&data_dir())
+}
+
+fn history_rev_in(dir: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+
+    match fs::metadata(dir.join("history.jsonl")) {
+        Ok(m) => format!("{}-{}-{}.{}", m.ino(), m.len(), m.mtime(), m.mtime_nsec()),
+        Err(_) => "none".to_string(),
+    }
+}
+
+/// The dashboard's poll: the current revision, plus the last `max` rows only
+/// when the history changed since the revision the page already shows.
+pub fn history_since(client_rev: &str, max: usize) -> (String, Option<Vec<serde_json::Value>>) {
+    history_since_in(&data_dir(), client_rev, max)
+}
+
+fn history_since_in(
+    dir: &Path,
+    client_rev: &str,
+    max: usize,
+) -> (String, Option<Vec<serde_json::Value>>) {
+    let rev = history_rev_in(dir);
+    if rev == client_rev {
+        return (rev, None);
+    }
+    let rows = read_history_in(dir, max);
+    // A write between the two reads leaves the page one poll behind, never ahead.
+    (rev, Some(rows))
 }
 
 /// What produced a history row.
@@ -600,6 +720,68 @@ mod history_row_tests {
             std::env::temp_dir().join(format!("bolo-history-{label}-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn read_history_keeps_the_last_rows_that_parse_with_file_line_ids() {
+        let dir = scratch_dir("tail");
+        let mut text = String::new();
+        for ts in 1..=5 {
+            text.push_str(&format!("{{\"ts\":{ts},\"text\":\"row {ts}\"}}\n"));
+        }
+        text.push_str("not json\n\n");
+        text.push_str("{\"id\":\"rec_9\",\"ts\":9,\"text\":\"row 9\"}\n");
+        fs::write(dir.join("history.jsonl"), text).unwrap();
+
+        let rows = read_history_in(&dir, 3);
+        let ids: Vec<_> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["hist_4_3", "hist_5_4", "rec_9"]);
+        assert_eq!(read_history_in(&dir, 100).len(), 6);
+        // The invented ids are the ones deletion matches.
+        assert!(delete_history_item_in(&dir, "hist_4_3", Some(4), None).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_poll_sends_history_only_after_it_changed() {
+        let dir = scratch_dir("poll");
+        let (empty_rev, rows) = history_since_in(&dir, "", 100);
+        assert_eq!(rows.map(|r| r.len()), Some(0));
+        assert_eq!(history_since_in(&dir, &empty_rev, 100).1, None);
+
+        let append = |text: &str| {
+            let entry = HistoryEntry {
+                id: text,
+                ts: 1,
+                kind: "dictation",
+                text,
+                audio_id: None,
+                duration_s: None,
+                images: None,
+                context: HistoryContext::from_app(None),
+            };
+            append_history_entry(&dir, &entry).unwrap();
+        };
+        append("first");
+        let (rev, rows) = history_since_in(&dir, &empty_rev, 100);
+        assert_eq!(rows.unwrap()[0]["text"], "first");
+        // Unchanged: the page keeps what it has and nothing is parsed.
+        assert_eq!(history_since_in(&dir, &rev, 100), (rev.clone(), None));
+
+        append("second");
+        let (after_append, rows) = history_since_in(&dir, &rev, 100);
+        assert_eq!(rows.unwrap().len(), 2);
+
+        assert!(delete_history_item_in(&dir, "first", None, None).unwrap());
+        let (after_delete, rows) = history_since_in(&dir, &after_append, 100);
+        assert_ne!(after_delete, after_append);
+        assert_eq!(rows.unwrap()[0]["text"], "second");
+
+        clear_history_in(&dir).unwrap();
+        let (cleared, rows) = history_since_in(&dir, &after_delete, 100);
+        assert_eq!(cleared, empty_rev);
+        assert_eq!(rows.map(|r| r.len()), Some(0));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

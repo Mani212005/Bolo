@@ -8,12 +8,13 @@ use std::sync::Arc;
 #[async_trait::async_trait]
 pub trait SttProvider: Send + Sync {
     /// Takes 16kHz mono i16 PCM as a WAV byte blob, returns transcript text.
-    async fn transcribe(&self, wav_bytes: Vec<u8>) -> anyhow::Result<Transcript>;
+    /// Borrowed, so a retry never needs a second copy of a long recording.
+    async fn transcribe(&self, wav_bytes: &[u8]) -> anyhow::Result<Transcript>;
 
     /// The one retry after `transcribe` came back without words. A backend
     /// whose decoder can collapse decodes differently here; the default asks
     /// again.
-    async fn retranscribe(&self, wav_bytes: Vec<u8>) -> anyhow::Result<Transcript> {
+    async fn retranscribe(&self, wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
         self.transcribe(wav_bytes).await
     }
 
@@ -50,16 +51,14 @@ pub fn has_words(text: &str) -> bool {
 /// says so instead of pasting a stray ",".
 pub async fn transcribe_speech(
     stt: &dyn SttProvider,
-    wav_bytes: Vec<u8>,
+    wav_bytes: impl AsRef<[u8]>,
 ) -> anyhow::Result<Option<Transcript>> {
-    let first = stt.transcribe(wav_bytes.clone()).await?;
+    let wav_bytes = wav_bytes.as_ref();
+    let first = stt.transcribe(wav_bytes).await?;
     if first.complete() {
         return Ok(Some(first));
     }
-    eprintln!(
-        "[stt]     no words in {:?} (skipped_audio={}); retrying once",
-        first.text, first.skipped_audio
-    );
+    eprintln!("[stt]     {}", retry_note(&first));
     let second = match stt.retranscribe(wav_bytes).await {
         Ok(t) => Some(t),
         Err(e) => {
@@ -73,6 +72,17 @@ pub async fn transcribe_speech(
         None => eprintln!("[stt]     retry heard no words either"),
     }
     Ok(chosen)
+}
+
+/// Why a transcript is retried, as counts only: the daemon log is a file on
+/// disk, so it never gets the words someone dictated.
+fn retry_note(first: &Transcript) -> String {
+    format!(
+        "incomplete transcript: {} chars, {} words, skipped_audio={}; retrying once",
+        first.text.chars().count(),
+        first.text.split_whitespace().count(),
+        first.skipped_audio
+    )
 }
 
 /// After a retry, the most complete transcript with words: a full retry
@@ -143,10 +153,10 @@ pub mod tests {
 
     #[async_trait::async_trait]
     impl SttProvider for ScriptedStt {
-        async fn transcribe(&self, _wav_bytes: Vec<u8>) -> anyhow::Result<Transcript> {
+        async fn transcribe(&self, _wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
             self.answer("transcribe")
         }
-        async fn retranscribe(&self, _wav_bytes: Vec<u8>) -> anyhow::Result<Transcript> {
+        async fn retranscribe(&self, _wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
             self.answer("retranscribe")
         }
     }
@@ -155,7 +165,7 @@ pub mod tests {
         let stt = ScriptedStt::new(answers);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let heard = runtime
-            .block_on(transcribe_speech(&stt, Vec::new()))
+            .block_on(transcribe_speech(&stt, Vec::<u8>::new()))
             .unwrap()
             .map(|t| t.text);
         let calls = stt.calls.lock().unwrap().clone();
@@ -235,6 +245,22 @@ pub mod tests {
                 vec!["transcribe", "retranscribe"]
             )
         );
+    }
+
+    #[test]
+    fn the_retry_note_counts_and_never_quotes_the_words() {
+        let partial = Transcript {
+            skipped_audio: true,
+            ..transcript("send the budget memo")
+        };
+        let note = retry_note(&partial);
+        assert_eq!(
+            note,
+            "incomplete transcript: 20 chars, 4 words, skipped_audio=true; retrying once"
+        );
+        for word in ["send", "budget", "memo"] {
+            assert!(!note.contains(word), "{note:?} quotes {word:?}");
+        }
     }
 
     #[test]

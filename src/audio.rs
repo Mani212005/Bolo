@@ -1,9 +1,20 @@
 use anyhow::{anyhow, Context};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Receiver, Sender, TrySendError};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Capture chunks the microphone may get ahead of the recorder by. A device
+/// delivers one chunk every 10-25 ms, so this is well over a minute of audio
+/// (about 16 MB at 48 kHz): only a stalled recorder ever fills it.
+pub const CAPTURE_QUEUE_CHUNKS: usize = 4096;
+
+/// The channel `start_capture` pushes into. Bounded: when the recorder stalls,
+/// new audio is dropped and logged instead of piling up in memory.
+pub fn capture_channel() -> (Sender<Vec<f32>>, Receiver<Vec<f32>>) {
+    crossbeam_channel::bounded(CAPTURE_QUEUE_CHUNKS)
+}
 
 pub struct CaptureInfo {
     pub device_name: String,
@@ -74,12 +85,14 @@ pub fn start_capture_with_faults(
     };
     let stream_config: cpal::StreamConfig = config.clone().into();
 
+    let mut sink = Sink::new(tx);
+
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => device.build_input_stream(
             &stream_config,
             move |data: &[f32], _| {
                 frames_seen.on_frames();
-                send_mono_slice(&tx, data, channels)
+                sink.push(mono_slice(data, channels))
             },
             err_fn,
             None,
@@ -88,7 +101,7 @@ pub fn start_capture_with_faults(
             &stream_config,
             move |data: &[i16], _| {
                 frames_seen.on_frames();
-                send_mono(&tx, data.iter().map(|&s| s as f32 / 32768.0), channels)
+                sink.push(mono(data.iter().map(|&s| s as f32 / 32768.0), channels))
             },
             err_fn,
             None,
@@ -97,11 +110,10 @@ pub fn start_capture_with_faults(
             &stream_config,
             move |data: &[u16], _| {
                 frames_seen.on_frames();
-                send_mono(
-                    &tx,
+                sink.push(mono(
                     data.iter().map(|&s| (s as f32 - 32768.0) / 32768.0),
                     channels,
-                )
+                ))
             },
             err_fn,
             None,
@@ -146,9 +158,53 @@ impl FaultDetector {
     }
 }
 
-/// Downmix interleaved f32 slice directly to mono in a single allocation.
-fn send_mono_slice(tx: &Sender<Vec<f32>>, data: &[f32], channels: usize) {
-    let mono = if channels <= 1 {
+/// The capture callback's end of the channel. It never blocks the audio
+/// thread: a full queue drops the chunk, says so once, and counts the rest.
+struct Sink {
+    tx: Sender<Vec<f32>>,
+    dropped_chunks: u64,
+    dropped_samples: u64,
+}
+
+impl Sink {
+    fn new(tx: Sender<Vec<f32>>) -> Self {
+        Self {
+            tx,
+            dropped_chunks: 0,
+            dropped_samples: 0,
+        }
+    }
+
+    fn push(&mut self, mono: Vec<f32>) {
+        match self.tx.try_send(mono) {
+            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Full(chunk)) => {
+                if self.dropped_chunks == 0 {
+                    eprintln!(
+                        "[audio] capture queue full ({CAPTURE_QUEUE_CHUNKS} chunks): the recorder stalled, dropping audio"
+                    );
+                }
+                self.dropped_chunks += 1;
+                self.dropped_samples += chunk.len() as u64;
+            }
+        }
+    }
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        if self.dropped_chunks > 0 {
+            eprintln!(
+                "[audio] dropped {} chunks ({} samples) while the capture queue was full",
+                self.dropped_chunks, self.dropped_samples
+            );
+        }
+    }
+}
+
+/// Downmix an interleaved f32 slice to mono in a single allocation.
+fn mono_slice(data: &[f32], channels: usize) -> Vec<f32> {
+    if channels <= 1 {
         data.to_vec()
     } else {
         let inv = 1.0 / channels as f32;
@@ -157,14 +213,16 @@ fn send_mono_slice(tx: &Sender<Vec<f32>>, data: &[f32], channels: usize) {
             out.push(frame.iter().sum::<f32>() * inv);
         }
         out
-    };
-    let _ = tx.send(mono);
+    }
 }
 
-/// Downmix interleaved samples to mono (average across channels) and send.
-fn send_mono(tx: &Sender<Vec<f32>>, samples: impl Iterator<Item = f32>, channels: usize) {
+/// Downmix interleaved samples to mono (average across channels).
+fn mono(samples: impl Iterator<Item = f32>, channels: usize) -> Vec<f32> {
+    if channels <= 1 {
+        return samples.collect();
+    }
     let samples: Vec<f32> = samples.collect();
-    send_mono_slice(tx, &samples, channels);
+    mono_slice(&samples, channels)
 }
 
 #[cfg(test)]
@@ -206,5 +264,43 @@ mod tests {
         assert!(d.on_error(true));
         assert!(!d.on_error(true));
         assert!(!d.on_error(false));
+    }
+
+    #[test]
+    fn the_capture_channel_is_bounded() {
+        let (tx, _rx) = capture_channel();
+        assert_eq!(tx.capacity(), Some(CAPTURE_QUEUE_CHUNKS));
+    }
+
+    #[test]
+    fn a_stalled_recorder_drops_new_audio_and_counts_it() {
+        let (tx, rx) = crossbeam_channel::bounded(2);
+        let mut sink = Sink::new(tx);
+        for n in 1..=5 {
+            sink.push(vec![n as f32; 10]);
+        }
+        assert_eq!(rx.len(), 2);
+        assert_eq!((sink.dropped_chunks, sink.dropped_samples), (3, 30));
+        // The oldest audio is kept, in order.
+        assert_eq!(rx.recv().unwrap()[0], 1.0);
+        assert_eq!(rx.recv().unwrap()[0], 2.0);
+        // Room again: the next chunk goes through.
+        sink.push(vec![6.0; 10]);
+        assert_eq!(rx.recv().unwrap()[0], 6.0);
+    }
+
+    #[test]
+    fn a_closed_recorder_is_not_a_drop() {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        drop(rx);
+        let mut sink = Sink::new(tx);
+        sink.push(vec![0.0; 10]);
+        assert_eq!(sink.dropped_chunks, 0);
+    }
+
+    #[test]
+    fn stereo_is_averaged_to_mono() {
+        assert_eq!(mono_slice(&[1.0, 0.0, 0.5, 0.5], 2), vec![0.5, 0.5]);
+        assert_eq!(mono([0.25, 0.75].into_iter(), 1), vec![0.25, 0.75]);
     }
 }

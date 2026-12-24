@@ -5,7 +5,7 @@ use crate::config::Config;
 use std::time::{Duration, Instant};
 
 pub fn run(cfg: &Config, seconds: u64) -> anyhow::Result<(String, String)> {
-    let (audio_tx, audio_rx) = crossbeam_channel::unbounded::<Vec<f32>>();
+    let (audio_tx, audio_rx) = crate::audio::capture_channel();
     let (stream, info) = crate::audio::start_capture(audio_tx)?;
     let mut resampler = crate::resample::StreamResampler::new(info.sample_rate)?;
     let mut samples: Vec<i16> = Vec::new();
@@ -22,7 +22,7 @@ pub fn run(cfg: &Config, seconds: u64) -> anyhow::Result<(String, String)> {
     }
     drop(stream);
     anyhow::ensure!(!samples.is_empty(), "no audio captured (mic wedged?)");
-    let wav = crate::stt::groq::encode_wav(&samples)?;
+    let wav = crate::stt::groq::encode_wav_bytes(&samples)?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -31,6 +31,6 @@ pub fn run(cfg: &Config, seconds: u64) -> anyhow::Result<(String, String)> {
     let _ = crate::userdata::save_recording_wav(&audio_id, &wav);
     let provider = crate::stt::make_provider(cfg)?;
     let runtime = tokio::runtime::Runtime::new()?;
-    let transcript = runtime.block_on(provider.transcribe(wav))?;
+    let transcript = runtime.block_on(provider.transcribe(&wav))?;
     Ok((transcript.text, audio_id))
 }

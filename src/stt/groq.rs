@@ -4,7 +4,6 @@ use anyhow::{anyhow, Context};
 use std::time::Instant;
 
 const ENDPOINT: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
-pub const CAPTURE_DUMP_PATH: &str = "/tmp/bolo_capture.wav";
 
 pub struct GroqStt {
     client: reqwest::Client,
@@ -22,11 +21,12 @@ impl GroqStt {
         })
     }
 
-    fn form(&self, wav_bytes: Vec<u8>) -> anyhow::Result<reqwest::multipart::Form> {
+    fn form(&self, wav_bytes: &[u8]) -> anyhow::Result<reqwest::multipart::Form> {
         let mut form = reqwest::multipart::Form::new()
             .part(
                 "file",
-                reqwest::multipart::Part::bytes(wav_bytes)
+                // The request body needs its own copy, freed with the request.
+                reqwest::multipart::Part::bytes(wav_bytes.to_vec())
                     .file_name("audio.wav")
                     .mime_str("audio/wav")?,
             )
@@ -36,13 +36,16 @@ impl GroqStt {
             .text("temperature", self.config.temperature.to_string());
         // Bias the model toward the user's vocabulary (names, jargon).
         if let Some(vocab) = crate::userdata::vocabulary_prompt() {
-            eprintln!("[groq]    vocabulary prompt: {vocab}");
+            eprintln!(
+                "[groq]    vocabulary prompt: {} chars",
+                vocab.chars().count()
+            );
             form = form.text("prompt", vocab);
         }
         Ok(form)
     }
 
-    async fn request_once(&self, wav_bytes: Vec<u8>) -> anyhow::Result<Transcript> {
+    async fn request_once(&self, wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
         let t0 = Instant::now();
         let response = self
             .client
@@ -90,8 +93,8 @@ impl GroqStt {
 
 #[async_trait::async_trait]
 impl SttProvider for GroqStt {
-    async fn transcribe(&self, wav_bytes: Vec<u8>) -> anyhow::Result<Transcript> {
-        match self.request_once(wav_bytes.clone()).await {
+    async fn transcribe(&self, wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
+        match self.request_once(wav_bytes).await {
             Ok(t) => Ok(t),
             // Retry once only on transport-level failures, not API errors.
             Err(e) if e.downcast_ref::<reqwest::Error>().is_some() => {
@@ -144,15 +147,6 @@ pub fn encode_wav_bytes(samples: &[i16]) -> anyhow::Result<Vec<u8>> {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
     }
-    Ok(bytes)
-}
-
-/// Encode 16kHz mono i16 PCM into an in-memory WAV, and dump the exact bytes
-/// to /tmp/bolo_capture.wav so the payload can be independently curl'd.
-pub fn encode_wav(samples: &[i16]) -> anyhow::Result<Vec<u8>> {
-    let bytes = encode_wav_bytes(samples)?;
-    std::fs::write(CAPTURE_DUMP_PATH, &bytes)
-        .with_context(|| format!("failed to write {CAPTURE_DUMP_PATH}"))?;
     Ok(bytes)
 }
 
