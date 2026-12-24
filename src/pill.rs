@@ -59,24 +59,20 @@ impl RestartBudget {
     }
 }
 
+/// `bolo-pill` next to the running `bolo`, else on PATH.
 pub fn locate_helper() -> Option<PathBuf> {
-    locate(HELPER)
-}
-
-/// The helper `name` next to the running `bolo`, else on PATH.
-pub fn locate(name: &str) -> Option<PathBuf> {
     if let Some(dir) = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(PathBuf::from))
     {
-        let candidate = dir.join(name);
+        let candidate = dir.join(HELPER);
         if candidate.is_file() {
             return Some(candidate);
         }
     }
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
+        .map(|dir| dir.join(HELPER))
         .find(|candidate| candidate.is_file())
 }
 

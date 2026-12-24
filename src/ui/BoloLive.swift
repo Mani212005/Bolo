@@ -9,8 +9,12 @@
 //   bolo-live         recognise stdin until it closes
 //   bolo-live --ask   ask macOS for permission if it was never asked, print the answer
 //
-// The audio stays on this Mac: every request demands on-device recognition, and a language
-// without an on-device model is refused rather than sent to Apple.
+// The audio stays on this Mac: every request demands on-device recognition, and without an
+// on-device model this program neither asks for permission nor listens.
+//
+// It is an app bundle because macOS then ties the permission to what is signed, not to the
+// folder: a copy keeps it. scripts/build-live.sh builds it, always byte for byte the same, so
+// installing again does not ask again unless this file or its Info.plist changed.
 
 import AVFoundation
 import Speech
@@ -43,6 +47,7 @@ func standOnItsOwn() {
 }
 
 func ask() -> Never {
+    guard recognizer() != nil else { fail("no on-device speech recognition for this language") }
     SFSpeechRecognizer.requestAuthorization { status in
         print(status == .authorized ? "allowed" : "denied")
         exit(0)
@@ -82,6 +87,8 @@ final class Listener {
     }
 
     private func listen() {
+        // Checked every time: the model can be removed while Bolo runs.
+        guard recognizer.supportsOnDeviceRecognition else { fail("on-device speech recognition is gone") }
         request = SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition = true
         request.shouldReportPartialResults = true

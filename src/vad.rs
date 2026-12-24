@@ -99,6 +99,16 @@ impl EndpointerResources {
         })
     }
 
+    /// Whether each chunk of a 16 kHz recording has speech in it.
+    #[cfg(test)]
+    pub fn speech_chunks(&mut self, samples: &[i16]) -> Vec<bool> {
+        self.vad.reset();
+        samples
+            .chunks_exact(VAD_CHUNK_SIZE)
+            .map(|chunk| self.vad.predict(chunk.iter().copied()) > 0.5)
+            .collect()
+    }
+
     fn prepare(&mut self, input_rate: u32) -> anyhow::Result<()> {
         self.vad.reset();
         self.resampled_buf.clear();

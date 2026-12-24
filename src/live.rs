@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-pub const HELPER: &str = "bolo-live";
+const HELPER: &str = "Bolo Live Words.app/Contents/MacOS/bolo-live";
 /// Chunks (32 ms each) the helper may fall behind before new ones are dropped.
 const BACKLOG: usize = 500;
 
@@ -75,7 +75,7 @@ impl Live {
             match answer {
                 Ok(out) if out.stdout.starts_with(b"allowed") => {}
                 Ok(_) => eprintln!(
-                    "[live]    no live words: allow \"{HELPER}\" in System Settings > Privacy & Security > Speech Recognition"
+                    "[live]    no live words: allow \"Bolo Live Words\" in System Settings > Privacy & Security > Speech Recognition"
                 ),
                 Err(e) => eprintln!("[live]    cannot run {}: {e}", helper.display()),
             }
@@ -266,13 +266,18 @@ fn join(text: &mut String, more: &str) {
     text.push_str(more);
 }
 
-/// `bolo-live` next to the running `bolo`, else on PATH; none off macOS.
+/// The helper in its app bundle next to the running `bolo`; none off macOS.
 pub fn locate() -> Option<PathBuf> {
-    if cfg!(target_os = "macos") {
-        crate::pill::locate(HELPER)
-    } else {
-        None
+    if !cfg!(target_os = "macos") {
+        return None;
     }
+    let bolo = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let helper = bolo.with_file_name(HELPER);
+    if !helper.is_file() {
+        eprintln!("[live]    no {}: no live words", helper.display());
+        return None;
+    }
+    Some(helper)
 }
 
 #[cfg(test)]
@@ -356,7 +361,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("bolo-live-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let helper = dir.join(HELPER);
+        let helper = dir.join("bolo-live");
         std::fs::write(
             &helper,
             format!("#!/bin/sh\ncd '{}'\n{script}\n", dir.display()),
@@ -458,5 +463,148 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert!(!dir.join("pid").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Plays recordings at their own pace through the real helper, then makes
+    /// the final text, with and without live words. Prints numbers only, never
+    /// what was said.
+    ///
+    ///   BOLO_LIVE_HELPER=".../Bolo Live Words.app/Contents/MacOS/bolo-live" \
+    ///     BOLO_LIVE_SAMPLES=dir BOLO_LIVE_MODEL=small.en \
+    ///     cargo test live_words_bench -- --ignored --nocapture
+    ///
+    /// `dir` holds 16 kHz mono 16-bit WAV files.
+    #[test]
+    #[ignore = "benchmark: needs BOLO_LIVE_HELPER, BOLO_LIVE_SAMPLES and the permission"]
+    fn live_words_bench() {
+        use crate::config::{WhisperConfig, VAD_CHUNK_SIZE};
+        use crate::stt::{whisper::WhisperStt, SttProvider};
+        let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let stt = WhisperStt::new(
+            &WhisperConfig {
+                model: var("BOLO_LIVE_MODEL"),
+                ..WhisperConfig::default()
+            },
+            "en",
+        )
+        .unwrap();
+        let final_text = |wav: &[u8]| {
+            let start = Instant::now();
+            let text = runtime.block_on(stt.transcribe(wav.to_vec())).unwrap().text;
+            (text, start.elapsed().as_millis())
+        };
+        let hub = EventHub::spawn(PillConfig {
+            style: PillStyle::Small,
+            show_when_idle: true,
+            live_words: true,
+        });
+        let (hub_end, rx) = connection();
+        hub.subscribe_pill(hub_end);
+        until("the pill is there", || hub.pill_visible());
+        hub.attach_live(Live::spawn(
+            hub.clone(),
+            Some(var("BOLO_LIVE_HELPER").into()),
+        ));
+        let mut vad = crate::vad::EndpointerResources::new().unwrap();
+        let mut files: Vec<_> = std::fs::read_dir(var("BOLO_LIVE_SAMPLES"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "wav"))
+            .collect();
+        files.sort();
+        println!("| recording | seconds | first words s | longest wait s | words shown | rewritten | differs from final | final ms without | final ms with | same final |");
+        println!("|---|---|---|---|---|---|---|---|---|---|");
+        for path in files {
+            let wav = std::fs::read(&path).unwrap();
+            let samples: Vec<i16> = hound::WavReader::new(&wav[..])
+                .unwrap()
+                .into_samples()
+                .map(Result::unwrap)
+                .collect();
+            final_text(&wav); // warm
+            let (plain, plain_ms) = final_text(&wav);
+
+            let speech = vad.speech_chunks(&samples);
+            let chunk_s = VAD_CHUNK_SIZE as f64 / 16_000.0;
+            let onset = speech.iter().position(|&s| s).unwrap_or(0) as f64 * chunk_s;
+            while rx.try_recv().is_ok() {}
+            let start = Instant::now();
+            hub.publish(Event::Phase(Phase::Recording));
+            let mut seen: Vec<(f64, Vec<String>)> = Vec::new();
+            let mut listen = |until: f64| loop {
+                let now = start.elapsed().as_secs_f64();
+                let Ok(event) = rx.recv_timeout(Duration::from_secs_f64((until - now).max(0.0)))
+                else {
+                    break;
+                };
+                if event["type"] == "words" {
+                    let words = event["text"].as_str().unwrap().split_whitespace();
+                    seen.push((
+                        start.elapsed().as_secs_f64(),
+                        words.map(String::from).collect(),
+                    ));
+                }
+            };
+            for (i, chunk) in samples.chunks_exact(VAD_CHUNK_SIZE).enumerate() {
+                listen((i + 1) as f64 * chunk_s);
+                hub.hear(chunk, speech[i]);
+            }
+            hub.publish(Event::Phase(Phase::Processing));
+            let (with, with_ms) = final_text(&wav);
+            hub.publish(Event::Phase(Phase::Idle));
+
+            let mut rewritten = 0;
+            for pair in seen.windows(2) {
+                let same = pair[0].1.iter().zip(&pair[1].1).take_while(|(a, b)| a == b);
+                rewritten += pair[0].1.len() - same.count();
+            }
+            // Seconds of speech during which nothing new appeared.
+            let longest = seen
+                .windows(2)
+                .map(|pair| {
+                    let chunk = |at: f64| ((at / chunk_s) as usize).min(speech.len());
+                    let heard = &speech[chunk(pair[0].0)..chunk(pair[1].0)];
+                    heard.iter().filter(|&&s| s).count() as f64 * chunk_s
+                })
+                .fold(0.0, f64::max);
+            let shown = seen.last().map_or(&[][..], |(_, words)| &words[..]);
+            println!(
+                "| {} | {:.0} | {} | {longest:.1} | {} | {rewritten} | {:.0}% | {plain_ms} | {with_ms} | {} |",
+                path.file_stem().unwrap().to_string_lossy(),
+                samples.len() as f64 / 16_000.0,
+                seen.first()
+                    .map_or("none".into(), |(at, _)| format!("{:.2}", at - onset)),
+                shown.len(),
+                difference(&shown.join(" "), &with) * 100.0,
+                if plain == with { "yes" } else { "no" },
+            );
+        }
+    }
+
+    /// The share of words that differ, without case and punctuation.
+    fn difference(a: &str, b: &str) -> f64 {
+        let words = |text: &str| -> Vec<String> {
+            text.to_lowercase()
+                .split_whitespace()
+                .map(|w| {
+                    w.chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .collect::<String>()
+                })
+                .filter(|w| !w.is_empty())
+                .collect()
+        };
+        let (a, b) = (words(a), words(b));
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, x) in a.iter().enumerate() {
+            let mut diagonal = std::mem::replace(&mut row[0], i + 1);
+            for (j, y) in b.iter().enumerate() {
+                let change = diagonal + usize::from(x != y);
+                diagonal = row[j + 1];
+                row[j + 1] = change.min(row[j] + 1).min(diagonal + 1);
+            }
+        }
+        row[b.len()] as f64 / a.len().max(b.len()).max(1) as f64
     }
 }

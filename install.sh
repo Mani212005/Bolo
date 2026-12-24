@@ -124,17 +124,9 @@ if [ "$OS" = "Darwin" ]; then
 fi
 
 if [ "$OS" = "Darwin" ]; then
-    say "Compiling the live words helper (bolo-live)…"
-    # The usage text inside the binary is what macOS shows when it asks for Speech Recognition.
-    swiftc -O "$REPO/src/ui/BoloLive.swift" -o "$REPO/target/release/bolo-live" \
-        -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$REPO/src/ui/BoloLive.plist"
-    codesign --force -s - "$REPO/target/release/bolo-live"
-    # macOS ties the permission to this exact file: only a changed helper may replace it.
-    if ! cmp -s "$REPO/target/release/bolo-live" "$HOME/.local/bin/bolo-live"; then
-        cp "$REPO/target/release/bolo-live" "$HOME/.local/bin/bolo-live.new"
-        mv "$HOME/.local/bin/bolo-live.new" "$HOME/.local/bin/bolo-live"
-    fi
-    say "Installed $HOME/.local/bin/bolo-live"
+    say "Compiling the live words helper…"
+    "$REPO/scripts/build-live.sh" "$HOME/.local/bin"
+    say "Installed $HOME/.local/bin/Bolo Live Words.app"
 fi
 
 # ---------------------------------------------------------------- config
