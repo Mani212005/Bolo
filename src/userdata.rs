@@ -31,6 +31,43 @@ pub fn sessions_dir() -> PathBuf {
     data_dir().join("sessions")
 }
 
+/// Audio a local decoder must read from a file while it works. Owner-only,
+/// unlike the shared system temp directory.
+pub fn private_tmp_dir() -> PathBuf {
+    data_dir().join("tmp")
+}
+
+/// Creates `dir` if needed and makes it owner-only (0700), tightening a
+/// directory an older build created with the default mode.
+pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+}
+
+/// Writes `bytes` to `path` as an owner-only (0600) file in an owner-only
+/// directory, replacing any earlier contents.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(dir) = path.parent() {
+        ensure_private_dir(dir)?;
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // `mode` applies only to a new file; an older one keeps its own.
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)
+}
+
 pub fn create_private_session_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
@@ -41,10 +78,12 @@ pub fn create_private_session_dir(path: &Path) -> std::io::Result<()> {
 }
 
 pub fn save_recording_wav(id: &str, wav_bytes: &[u8]) -> std::io::Result<PathBuf> {
-    let dir = recordings_dir();
-    std::fs::create_dir_all(&dir)?;
+    save_recording_wav_in(&recordings_dir(), id, wav_bytes)
+}
+
+fn save_recording_wav_in(dir: &Path, id: &str, wav_bytes: &[u8]) -> std::io::Result<PathBuf> {
     let path = dir.join(format!("{id}.wav"));
-    std::fs::write(&path, wav_bytes)?;
+    write_private_file(&path, wav_bytes)?;
     Ok(path)
 }
 
@@ -64,6 +103,39 @@ mod tests {
             0o700
         );
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn recordings_are_owner_only() {
+        let root = std::env::temp_dir().join(format!("bolo-private-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("recordings");
+        let path = save_recording_wav_in(&dir, "rec_1", b"RIFF").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"RIFF");
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_older_open_recordings_folder_is_made_owner_only() {
+        let root = std::env::temp_dir().join(format!("bolo-open-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("recordings");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let old = dir.join("rec_0.wav");
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let path = save_recording_wav_in(&dir, "rec_0", b"new").unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

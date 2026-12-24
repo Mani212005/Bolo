@@ -4,7 +4,6 @@ use anyhow::{anyhow, Context};
 use std::time::Instant;
 
 const ENDPOINT: &str = "https://api.groq.com/openai/v1/audio/transcriptions";
-pub const CAPTURE_DUMP_PATH: &str = "/tmp/bolo_capture.wav";
 
 pub struct GroqStt {
     client: reqwest::Client,
@@ -36,7 +35,10 @@ impl GroqStt {
             .text("temperature", self.config.temperature.to_string());
         // Bias the model toward the user's vocabulary (names, jargon).
         if let Some(vocab) = crate::userdata::vocabulary_prompt() {
-            eprintln!("[groq]    vocabulary prompt: {vocab}");
+            eprintln!(
+                "[groq]    vocabulary prompt: {} chars",
+                vocab.chars().count()
+            );
             form = form.text("prompt", vocab);
         }
         Ok(form)
@@ -144,15 +146,6 @@ pub fn encode_wav_bytes(samples: &[i16]) -> anyhow::Result<Vec<u8>> {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
     }
-    Ok(bytes)
-}
-
-/// Encode 16kHz mono i16 PCM into an in-memory WAV, and dump the exact bytes
-/// to /tmp/bolo_capture.wav so the payload can be independently curl'd.
-pub fn encode_wav(samples: &[i16]) -> anyhow::Result<Vec<u8>> {
-    let bytes = encode_wav_bytes(samples)?;
-    std::fs::write(CAPTURE_DUMP_PATH, &bytes)
-        .with_context(|| format!("failed to write {CAPTURE_DUMP_PATH}"))?;
     Ok(bytes)
 }
 

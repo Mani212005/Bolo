@@ -317,14 +317,21 @@ impl Drop for Inner {
 
 static REQ_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A fresh path for the audio the sidecar reads, in Bolo's owner-only temp
+/// directory: the shared system temp directory would let other local users
+/// read the dictation.
 pub(crate) fn generate_temp_wav_path() -> PathBuf {
+    temp_wav_path_in(&crate::userdata::private_tmp_dir())
+}
+
+pub(crate) fn temp_wav_path_in(dir: &std::path::Path) -> PathBuf {
     let req_id = REQ_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let now_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    PathBuf::from(format!(
-        "/tmp/bolo_fw_{}_{}_{}.wav",
+    dir.join(format!(
+        "bolo_fw_{}_{}_{}.wav",
         std::process::id(),
         now_ns,
         req_id
@@ -337,7 +344,7 @@ impl SttProvider for FasterWhisperStt {
         let audio_s = (wav_bytes.len().saturating_sub(44)) as f64
             / (2.0 * crate::config::PIPELINE_SAMPLE_RATE as f64);
         let wav_path = generate_temp_wav_path();
-        std::fs::write(&wav_path, &wav_bytes)
+        crate::userdata::write_private_file(&wav_path, &wav_bytes)
             .with_context(|| format!("cannot write {}", wav_path.display()))?;
         let inner = Arc::clone(&self.inner);
         let t0 = Instant::now();
@@ -576,6 +583,17 @@ mod tests {
         assert_eq!(d.reply(0.0), Duration::from_secs(30));
         assert_eq!(d.reply(10.0), Duration::from_secs(50));
         assert_eq!(d.reply(1800.0), Duration::from_secs(3630));
+    }
+
+    #[test]
+    fn sidecar_audio_is_not_in_the_shared_temp_dir() {
+        let path = generate_temp_wav_path();
+        assert!(
+            path.starts_with(crate::userdata::private_tmp_dir()),
+            "sidecar audio goes to {}",
+            path.display()
+        );
+        assert!(crate::userdata::private_tmp_dir().starts_with(crate::userdata::data_dir()));
     }
 
     #[test]

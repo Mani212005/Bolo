@@ -22,7 +22,7 @@ pub fn run(cfg: &Config, seconds: u64) -> anyhow::Result<(String, String)> {
     }
     drop(stream);
     anyhow::ensure!(!samples.is_empty(), "no audio captured (mic wedged?)");
-    let wav = crate::stt::groq::encode_wav(&samples)?;
+    let wav = crate::stt::groq::encode_wav_bytes(&samples)?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())

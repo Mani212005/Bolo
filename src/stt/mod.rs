@@ -56,10 +56,7 @@ pub async fn transcribe_speech(
     if first.complete() {
         return Ok(Some(first));
     }
-    eprintln!(
-        "[stt]     no words in {:?} (skipped_audio={}); retrying once",
-        first.text, first.skipped_audio
-    );
+    eprintln!("[stt]     {}", retry_note(&first));
     let second = match stt.retranscribe(wav_bytes).await {
         Ok(t) => Some(t),
         Err(e) => {
@@ -73,6 +70,17 @@ pub async fn transcribe_speech(
         None => eprintln!("[stt]     retry heard no words either"),
     }
     Ok(chosen)
+}
+
+/// Why a transcript is retried, as counts only: the daemon log is a file on
+/// disk, so it never gets the words someone dictated.
+fn retry_note(first: &Transcript) -> String {
+    format!(
+        "incomplete transcript: {} chars, {} words, skipped_audio={}; retrying once",
+        first.text.chars().count(),
+        first.text.split_whitespace().count(),
+        first.skipped_audio
+    )
 }
 
 /// After a retry, the most complete transcript with words: a full retry
@@ -235,6 +243,22 @@ pub mod tests {
                 vec!["transcribe", "retranscribe"]
             )
         );
+    }
+
+    #[test]
+    fn the_retry_note_counts_and_never_quotes_the_words() {
+        let partial = Transcript {
+            skipped_audio: true,
+            ..transcript("send the budget memo")
+        };
+        let note = retry_note(&partial);
+        assert_eq!(
+            note,
+            "incomplete transcript: 20 chars, 4 words, skipped_audio=true; retrying once"
+        );
+        for word in ["send", "budget", "memo"] {
+            assert!(!note.contains(word), "{note:?} quotes {word:?}");
+        }
     }
 
     #[test]

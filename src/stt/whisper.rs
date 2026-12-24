@@ -211,7 +211,7 @@ impl WhisperStt {
             // Bias toward the user's vocabulary (names, jargon).
             let vocab = crate::userdata::vocabulary_prompt();
             if let Some(v) = vocab.as_deref() {
-                eprintln!("[whisper] vocabulary prompt: {v}");
+                eprintln!("[whisper] vocabulary prompt: {} chars", v.chars().count());
                 params.set_initial_prompt(v);
             }
             params.set_print_special(false);

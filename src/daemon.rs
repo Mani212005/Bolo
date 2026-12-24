@@ -8,7 +8,7 @@ use crate::inject::macos::MacOsTextInjector;
 use crate::inject::TextInjector;
 #[cfg(target_os = "linux")]
 use crate::inject::{clipboard::ClipboardInjector, portal::PortalInjector};
-use crate::stt::groq::{encode_wav_bytes, CAPTURE_DUMP_PATH};
+use crate::stt::groq::encode_wav_bytes;
 use crate::vad::{self, Control, StopReason, Utterance};
 use anyhow::Context;
 use crossbeam_channel::Sender;
@@ -225,12 +225,9 @@ fn add_segment(
     let wav_for_disk = wav.clone();
     let audio_id_for_disk = audio_id.clone();
     let stt = Arc::clone(stt);
-    // Start STT immediately; persist the WAV and debug dump concurrently.
+    // Start STT immediately; persist the WAV concurrently.
     let handle = runtime.spawn(async move { crate::stt::transcribe_speech(&*stt, wav).await });
     let save_handle = runtime.spawn_blocking(move || {
-        if let Err(e) = std::fs::write(CAPTURE_DUMP_PATH, &wav_for_disk) {
-            eprintln!("[wav] debug dump {CAPTURE_DUMP_PATH} failed: {e}");
-        }
         match crate::userdata::save_recording_wav(&audio_id_for_disk, &wav_for_disk) {
             Ok(_) => {
                 crate::recovery::discard_checkpoint(&audio_id_for_disk);
