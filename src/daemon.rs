@@ -2768,56 +2768,6 @@ mod tests {
     }
 
     #[test]
-    fn pause_and_resume_emit_paused_then_recording() {
-        let (shared, hub, cfg) = daemon_state();
-        let (start_tx, _start_rx) = crossbeam_channel::unbounded();
-        let (pipeline_tx, pipeline_rx) = crossbeam_channel::unbounded();
-        let (control_tx, control_rx) = crossbeam_channel::unbounded();
-        {
-            let mut s = shared.lock().unwrap();
-            s.session = 7;
-            s.set_phase(Phase::Recording);
-            mic_opened(&mut s, control_tx);
-        }
-        let events = subscribe(&hub);
-        // The endpointer ends its segment on the pause.
-        let endpointer = {
-            let shared = Arc::clone(&shared);
-            let pipeline_tx = pipeline_tx.clone();
-            std::thread::spawn(move || {
-                assert!(matches!(control_rx.recv(), Ok(Control::Pause)));
-                hand_over(
-                    &shared,
-                    &pipeline_tx,
-                    7,
-                    Ok(speech(StopReason::Pause)),
-                    checkpoint(),
-                )
-            })
-        };
-
-        assert_eq!(
-            command("pause", &shared, &start_tx, &pipeline_tx, &cfg),
-            "ok paused"
-        );
-        assert!(!endpointer.join().unwrap());
-        // Paused only once the speech before the pause is queued.
-        assert!(matches!(
-            pipeline_rx.try_recv(),
-            Ok(PipelineMsg::Segment { session: 7, .. })
-        ));
-        assert_eq!(next(&events), json!({ "type": "phase", "phase": "paused" }));
-        assert_eq!(
-            command("pause", &shared, &start_tx, &pipeline_tx, &cfg),
-            "ok recording"
-        );
-        assert_eq!(
-            next(&events),
-            json!({ "type": "phase", "phase": "recording" })
-        );
-    }
-
-    #[test]
     fn toggle_while_paused_finishes_the_dictation() {
         let (shared, hub, cfg) = daemon_state();
         let (start_tx, _start_rx) = crossbeam_channel::unbounded();
@@ -4011,6 +3961,61 @@ mod tests {
             }
             lab.dictate();
             assert_eq!(lab.pastes(), ["First dictation.", "Second dictation."]);
+        }
+
+        #[test]
+        fn pause_and_resume_emit_paused_then_recording() {
+            // Pausing snapshots the clipboard, so this runs where the
+            // clipboard is a shim, never the real one.
+            if !in_scratch_home("pause_and_resume_emit_paused_then_recording") {
+                return;
+            }
+            let (shared, hub, cfg) = daemon_state();
+            let (start_tx, _start_rx) = crossbeam_channel::unbounded();
+            let (pipeline_tx, pipeline_rx) = crossbeam_channel::unbounded();
+            let (control_tx, control_rx) = crossbeam_channel::unbounded();
+            {
+                let mut s = shared.lock().unwrap();
+                s.session = 7;
+                s.set_phase(Phase::Recording);
+                mic_opened(&mut s, control_tx);
+            }
+            let events = subscribe(&hub);
+            // The endpointer ends its segment on the pause.
+            let endpointer = {
+                let shared = Arc::clone(&shared);
+                let pipeline_tx = pipeline_tx.clone();
+                std::thread::spawn(move || {
+                    assert!(matches!(control_rx.recv(), Ok(Control::Pause)));
+                    hand_over(
+                        &shared,
+                        &pipeline_tx,
+                        7,
+                        Ok(speech(StopReason::Pause)),
+                        checkpoint(),
+                    )
+                })
+            };
+
+            assert_eq!(
+                command("pause", &shared, &start_tx, &pipeline_tx, &cfg),
+                "ok paused"
+            );
+            assert!(!endpointer.join().unwrap());
+            // Paused only once the speech before the pause is queued.
+            assert!(matches!(
+                pipeline_rx.try_recv(),
+                Ok(PipelineMsg::Segment { session: 7, .. })
+            ));
+            assert_eq!(next(&events), json!({ "type": "phase", "phase": "paused" }));
+            assert_eq!(
+                command("pause", &shared, &start_tx, &pipeline_tx, &cfg),
+                "ok recording"
+            );
+            assert_eq!(
+                next(&events),
+                json!({ "type": "phase", "phase": "recording" })
+            );
         }
     }
 }
