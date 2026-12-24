@@ -11,6 +11,7 @@ mod hotkey;
 mod inject;
 mod jev;
 mod library;
+mod live;
 mod mictest;
 mod pill;
 mod recovery;
