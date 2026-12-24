@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Context};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::Sender;
+use std::time::{Duration, Instant};
 
 pub struct CaptureInfo {
     pub device_name: String,
@@ -14,6 +15,16 @@ pub struct CaptureInfo {
 /// The returned `cpal::Stream` is !Send: the caller must keep it alive on the
 /// thread that called this function until capture should stop (grill item #5).
 pub fn start_capture(tx: Sender<Vec<f32>>) -> anyhow::Result<(cpal::Stream, CaptureInfo)> {
+    start_capture_with_faults(tx, |_| {})
+}
+
+/// [`start_capture`], calling `on_fault` when the stream fails for good (the
+/// device went away), so the recording can end with what it heard instead of
+/// waiting on a dead stream. Other stream errors are logged.
+pub fn start_capture_with_faults(
+    tx: Sender<Vec<f32>>,
+    on_fault: impl Fn(String) + Send + 'static,
+) -> anyhow::Result<(cpal::Stream, CaptureInfo)> {
     let host = cpal::default_host();
     let device = host
         .default_input_device()
@@ -29,7 +40,26 @@ pub fn start_capture(tx: Sender<Vec<f32>>) -> anyhow::Result<(cpal::Stream, Capt
         channels: config.channels(),
     };
     let channels = info.channels as usize;
-    let err_fn = |e| eprintln!("[audio] stream error: {e}");
+    // A dead stream can report the same error thousands of times a second
+    // until it is dropped: log it at most once a second.
+    let mut unreported: u64 = 0;
+    let mut last_report: Option<Instant> = None;
+    let err_fn = move |e: cpal::StreamError| {
+        if last_report.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            if unreported > 0 {
+                eprintln!("[audio] stream error: {e} (+{unreported} since the last report)");
+            } else {
+                eprintln!("[audio] stream error: {e}");
+            }
+            unreported = 0;
+            last_report = Some(Instant::now());
+        } else {
+            unreported += 1;
+        }
+        if matches!(e, cpal::StreamError::DeviceNotAvailable) {
+            on_fault(e.to_string());
+        }
+    };
     let stream_config: cpal::StreamConfig = config.clone().into();
 
     let stream = match config.sample_format() {

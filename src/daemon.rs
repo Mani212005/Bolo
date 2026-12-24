@@ -140,7 +140,11 @@ impl Shared {
 pub(crate) type Frozen = crate::vision::freeze::Pending<crate::vision::FrozenFrame>;
 
 pub(crate) enum PipelineMsg {
-    Segment(Utterance),
+    /// A finished segment; `audio_id` names its recording and checkpoint.
+    Segment {
+        utt: Utterance,
+        audio_id: String,
+    },
     Insert(String),
     Finalize,
     /// Re-type previously finished text at the current cursor (Alt+I).
@@ -156,12 +160,137 @@ enum Piece {
     Spoken {
         /// `None`: no words even after the retry.
         handle: tokio::task::JoinHandle<anyhow::Result<Option<crate::stt::Transcript>>>,
-        /// Background disk persistence of the recording WAV, joined before history append.
-        save_handle: Option<tokio::task::JoinHandle<()>>,
+        /// Background save of the recording WAV, checked before history append.
+        save_handle: Option<tokio::task::JoinHandle<Result<(), String>>>,
         audio_id: String,
         duration_s: f64,
     },
     Inserted(String),
+}
+
+/// The dictation being assembled: its pieces, and the [`crate::recovery::Draft`]
+/// that keeps them on disk until they are in the history.
+#[derive(Default)]
+struct Session {
+    pieces: Vec<Piece>,
+    draft: Option<crate::recovery::Draft>,
+}
+
+impl Session {
+    fn draft(&mut self) -> &mut crate::recovery::Draft {
+        self.draft.get_or_insert_with(crate::recovery::Draft::start)
+    }
+
+    fn push_inserted(&mut self, text: String) {
+        if let Err(e) = self.draft().push_inserted(&text) {
+            eprintln!("[recovery] draft save failed: {e}");
+        }
+        self.pieces.push(Piece::Inserted(text));
+    }
+}
+
+/// Starts transcribing a finished segment and saving its recording, and adds
+/// it to the session (and its draft). Speech stays checkpointed until its WAV
+/// is saved.
+fn add_segment(
+    runtime: &tokio::runtime::Runtime,
+    session: &mut Session,
+    stt: &Arc<dyn crate::stt::SttProvider>,
+    utt: Utterance,
+    audio_id: String,
+) {
+    eprintln!(
+        "[segment] n={} reason={} speech_ms={}",
+        session.pieces.len() + 1,
+        utt.reason.as_str(),
+        utt.speech_ms
+    );
+    if utt.speech_ms == 0 {
+        crate::recovery::discard_checkpoint(&audio_id);
+        return;
+    }
+    let duration_s = utt.speech_ms as f64 / 1000.0;
+    if let Err(e) = session.draft().push_spoken(&audio_id, duration_s) {
+        eprintln!("[recovery] draft save failed: {e}");
+    }
+    let wav = match encode_wav_bytes(&utt.samples_16k) {
+        Ok(wav) => wav,
+        Err(e) => {
+            // The checkpoint stays behind for recovery.
+            eprintln!("[daemon] wav encode failed audio_id={audio_id}: {e:#}");
+            return;
+        }
+    };
+    let wav_len = wav.len();
+    let wav_for_disk = wav.clone();
+    let audio_id_for_disk = audio_id.clone();
+    let stt = Arc::clone(stt);
+    // Start STT immediately; persist the WAV and debug dump concurrently.
+    let handle = runtime.spawn(async move { crate::stt::transcribe_speech(&*stt, wav).await });
+    let save_handle = runtime.spawn_blocking(move || {
+        if let Err(e) = std::fs::write(CAPTURE_DUMP_PATH, &wav_for_disk) {
+            eprintln!("[wav] debug dump {CAPTURE_DUMP_PATH} failed: {e}");
+        }
+        match crate::userdata::save_recording_wav(&audio_id_for_disk, &wav_for_disk) {
+            Ok(_) => {
+                crate::recovery::discard_checkpoint(&audio_id_for_disk);
+                Ok(())
+            }
+            Err(e) => {
+                // Logged here too: a failed session may never look at it.
+                eprintln!("[wav] save failed audio_id={audio_id_for_disk}: {e}");
+                Err(e.to_string())
+            }
+        }
+    });
+    eprintln!(
+        "[wav]     mono=true sample_rate={} bytes={} audio_id={}",
+        PIPELINE_SAMPLE_RATE, wav_len, audio_id
+    );
+    session.pieces.push(Piece::Spoken {
+        handle,
+        save_handle: Some(save_handle),
+        audio_id,
+        duration_s,
+    });
+}
+
+/// Recovers leftover drafts and checkpoints in the background.
+fn spawn_recovery(stt: &Arc<dyn crate::stt::SttProvider>, cfg: &Config) {
+    let stt = Arc::clone(stt);
+    let cfg = cfg.clone();
+    let spawned = std::thread::Builder::new()
+        .name("bolo-recovery".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Runtime::new() {
+                Ok(runtime) => runtime,
+                Err(e) => {
+                    eprintln!("[recovery] cannot start: {e}");
+                    return;
+                }
+            };
+            let report = runtime.block_on(crate::recovery::recover_pending(&*stt));
+            if report.dictations > 0 || report.pending > 0 {
+                eprintln!(
+                    "[recovery] dictations={} pending={}",
+                    report.dictations, report.pending
+                );
+            }
+            match report.dictations {
+                0 => {}
+                1 => notify(
+                    &cfg,
+                    "Recovered an interrupted dictation - it is in History",
+                ),
+                n => notify(
+                    &cfg,
+                    &format!("Recovered {n} interrupted dictations - they are in History"),
+                ),
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("[recovery] cannot start: {e}");
+    }
 }
 
 pub fn socket_path() -> PathBuf {
@@ -456,7 +585,11 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                 crate::sound::play_since(crate::sound::Cue::Start, pressed);
                 let (audio_tx, audio_rx) = crossbeam_channel::unbounded::<Vec<f32>>();
                 let (control_tx, control_rx) = crossbeam_channel::unbounded::<Control>();
-                let stream_info = crate::audio::start_capture(audio_tx);
+                // A dead microphone ends the segment like a stop, keeping what it heard.
+                let fault_tx = control_tx.clone();
+                let stream_info = crate::audio::start_capture_with_faults(audio_tx, move |why| {
+                    let _ = fault_tx.send(Control::Fault(why));
+                });
                 let (stream, info) = match stream_info {
                     Ok(x) => x,
                     Err(e) => {
@@ -483,6 +616,10 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                 }
 
                 loop {
+                    // The segment's speech goes to disk as it is heard, so a
+                    // crash mid-dictation leaves it for recovery.
+                    let mut checkpoint =
+                        crate::recovery::Checkpoint::new(crate::recovery::new_audio_id());
                     let result = match endpointer_resources.as_mut() {
                         Some(res) => vad::run_endpointer_with(
                             audio_rx.clone(),
@@ -491,6 +628,7 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                             info.sample_rate,
                             vad_cfg.auto_endpoint,
                             &|rms, speech| events.publish_level(rms, speech),
+                            &mut |samples| checkpoint.append(samples),
                             res,
                         ),
                         None => vad::run_endpointer(
@@ -500,15 +638,20 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                             info.sample_rate,
                             vad_cfg.auto_endpoint,
                             &|rms, speech| events.publish_level(rms, speech),
+                            &mut |samples| checkpoint.append(samples),
                         ),
                     };
 
                     match result {
                         Ok(utt) => {
+                            let audio_id = checkpoint.hand_over();
                             if let StopReason::Splice(ref clip_text) = utt.reason {
                                 let text_to_insert = clip_text.clone();
                                 // 1. Spoken audio before splice point is sent for background transcription
-                                if pipeline_tx.send(PipelineMsg::Segment(utt)).is_err() {
+                                if pipeline_tx
+                                    .send(PipelineMsg::Segment { utt, audio_id })
+                                    .is_err()
+                                {
                                     break;
                                 }
                                 // 2. Insert the clipboard text right after the preceding spoken audio
@@ -532,7 +675,7 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                                     s.set_phase(Phase::Processing);
                                 }
                             }
-                            let _ = pipeline_tx.send(PipelineMsg::Segment(utt));
+                            let _ = pipeline_tx.send(PipelineMsg::Segment { utt, audio_id });
                             break;
                         }
                         Err(e) => {
@@ -615,91 +758,65 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
     // across utterances.
     let runtime = tokio::runtime::Runtime::new()?;
     let mut injectors = Injectors::new(&cfg);
-    let mut pieces: Vec<Piece> = Vec::new();
+    let mut session = Session::default();
     // The session hit the max-length cap; reported with its outcome.
     let mut capped = false;
 
+    // Whatever a crash or a failed session left behind goes to the history.
+    spawn_recovery(&stt, &cfg);
+
     for msg in pipeline_rx.iter() {
         match msg {
-            PipelineMsg::Segment(utt) => {
-                eprintln!(
-                    "[segment] n={} reason={} speech_ms={}",
-                    pieces.len() + 1,
-                    utt.reason.as_str(),
-                    utt.speech_ms
-                );
-                if utt.speech_ms > 0 {
-                    let duration_s = utt.speech_ms as f64 / 1000.0;
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0);
-                    let audio_id = format!("rec_{now_ms}");
-                    match encode_wav_bytes(&utt.samples_16k) {
-                        Ok(wav) => {
-                            let wav_len = wav.len();
-                            let wav_for_disk = wav.clone();
-                            let audio_id_for_disk = audio_id.clone();
-                            let stt = Arc::clone(&stt);
-                            // Start STT immediately; persist the WAV and debug dump concurrently.
-                            let handle = runtime.spawn(async move {
-                                crate::stt::transcribe_speech(&*stt, wav).await
-                            });
-                            let save_handle = runtime.spawn_blocking(move || {
-                                let _ = crate::userdata::save_recording_wav(
-                                    &audio_id_for_disk,
-                                    &wav_for_disk,
-                                );
-                                let _ = std::fs::write(CAPTURE_DUMP_PATH, &wav_for_disk);
-                            });
-                            eprintln!(
-                                "[wav]     mono=true sample_rate={} bytes={} audio_id={}",
-                                PIPELINE_SAMPLE_RATE, wav_len, audio_id
-                            );
-                            pieces.push(Piece::Spoken {
-                                handle,
-                                save_handle: Some(save_handle),
-                                audio_id,
-                                duration_s,
-                            });
-                        }
-                        Err(e) => eprintln!("[daemon] wav encode failed: {e:#}"),
+            PipelineMsg::Segment { utt, audio_id } => {
+                let reason = utt.reason.clone();
+                add_segment(&runtime, &mut session, &stt, utt, audio_id);
+                match &reason {
+                    StopReason::MaxCap => {
+                        capped = true;
+                        notify(
+                            &cfg,
+                            &format!(
+                                "Max length ({}s) reached - transcribing",
+                                cfg.vad.max_utterance_ms / 1000
+                            ),
+                        );
                     }
+                    StopReason::Fault(why) => {
+                        eprintln!("[daemon] microphone failed mid-recording: {why}");
+                        notify(&cfg, "Microphone stopped - transcribing what was recorded");
+                    }
+                    _ => {}
                 }
-                if utt.reason == StopReason::MaxCap {
-                    capped = true;
-                    notify(
-                        &cfg,
-                        &format!(
-                            "Max length ({}s) reached - transcribing",
-                            cfg.vad.max_utterance_ms / 1000
-                        ),
-                    );
-                }
-                if utt.reason != StopReason::Pause && !matches!(utt.reason, StopReason::Splice(_)) {
-                    finalize(
+                if reason != StopReason::Pause && !matches!(reason, StopReason::Splice(_)) {
+                    let left_for_recovery = finalize(
                         &runtime,
-                        &mut pieces,
+                        &mut session,
                         &mut injectors,
                         &cfg,
                         &shared,
                         std::mem::take(&mut capped),
                     );
+                    if left_for_recovery {
+                        spawn_recovery(&stt, &cfg);
+                    }
                 }
             }
             PipelineMsg::Insert(text) => {
                 eprintln!("[insert]  chars={}", text.chars().count());
-                pieces.push(Piece::Inserted(text));
+                session.push_inserted(text);
             }
             PipelineMsg::Finalize => {
-                finalize(
+                let left_for_recovery = finalize(
                     &runtime,
-                    &mut pieces,
+                    &mut session,
                     &mut injectors,
                     &cfg,
                     &shared,
                     std::mem::take(&mut capped),
                 );
+                if left_for_recovery {
+                    spawn_recovery(&stt, &cfg);
+                }
             }
             PipelineMsg::InsertLast(text) => {
                 let outcome = runtime.block_on(inject_text(&text, &mut injectors, &cfg, &[], None));
@@ -731,14 +848,20 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                 });
                 match outcome {
                     Ok(enhanced) => {
-                        crate::userdata::append_history(
-                            "enhanced",
-                            &enhanced,
-                            None,
-                            None,
-                            None,
-                            crate::userdata::HistoryContext::from_app(active_app.as_ref()),
-                        );
+                        let saved = crate::userdata::save_history(crate::userdata::HistoryRecord {
+                            id: None,
+                            kind: "enhanced",
+                            text: &enhanced,
+                            audio_id: None,
+                            duration_s: None,
+                            images: None,
+                            context: crate::userdata::HistoryContext::from_app(active_app.as_ref()),
+                            recovered: false,
+                        });
+                        if let Err(e) = saved {
+                            eprintln!("[history] save failed: {e}");
+                            notify(&cfg, &format!("Could not save to History ({e})"));
+                        }
                         shared.lock().unwrap().last_text = Some(enhanced);
                         notify(&cfg, "Enhanced & copied - Alt+I types it at your cursor, Cmd+V (Mac) or Ctrl+V pastes");
                     }
@@ -981,10 +1104,6 @@ async fn format_dictation(
 struct Transcribed {
     injected: Injected,
     text: String,
-    audio_id: Option<String>,
-    duration_s: f64,
-    active_app: Option<crate::vocab::ActiveApp>,
-    piece_breaks: Vec<usize>,
 }
 
 /// How a dictation ended.
@@ -1018,75 +1137,118 @@ fn finalize_outcome(result: &anyhow::Result<Ending>, capped: bool) -> Event {
     }
 }
 
+/// Transcribes, saves and pastes the session's dictation, then goes idle.
+/// The dictation is in the history before it is pasted, so a failed paste
+/// loses nothing. Returns whether something was left for
+/// [`crate::recovery::recover_pending`] (the session failed before its words
+/// were saved).
 fn finalize(
     runtime: &tokio::runtime::Runtime,
-    pieces: &mut Vec<Piece>,
+    session: &mut Session,
     injectors: &mut Injectors,
     cfg: &Config,
     shared: &Arc<Mutex<Shared>>,
     capped: bool,
-) {
+) -> bool {
     let t_end = Instant::now();
-    let n_pieces = pieces.len();
+    let n_pieces = session.pieces.len();
     if n_pieces > 0 {
         notify_state(cfg, &hub_of(shared), "Transcribing…");
     }
+    let mut draft = session.draft.take();
+    // Set once the dictation is in the history.
+    let mut saved: Option<Result<(), String>> = None;
+    let mut recording_failures: Vec<String> = Vec::new();
+    // Taken first so they are awaited even when a transcription fails.
+    let save_handles: Vec<_> = session
+        .pieces
+        .iter_mut()
+        .filter_map(|piece| match piece {
+            Piece::Spoken { save_handle, .. } => save_handle.take(),
+            Piece::Inserted(_) => None,
+        })
+        .collect();
     // notify-rust's blocking show() cannot run inside block_on (it spins up
     // its own runtime), so the async block only returns what to say.
     let outcome: anyhow::Result<Ending> = runtime.block_on(async {
-        let mut resolved_pieces: Vec<crate::vocab::TranscriptPiece> = Vec::new();
-        let mut breaks_before = Vec::new();
-        let mut last_audio_id: Option<String> = None;
-        let mut total_duration_s = 0.0;
-        let mut not_caught = false;
-        let mut save_handles = Vec::new();
-        for piece in pieces.drain(..) {
-            match piece {
-                Piece::Spoken {
-                    handle,
-                    save_handle,
-                    audio_id,
-                    duration_s,
-                } => {
-                    if let Some(save_handle) = save_handle {
-                        save_handles.push(save_handle);
-                    }
-                    match handle.await.context("transcription task panicked")?? {
-                        Some(transcript) => {
-                            let spoken = split_voice_clipboard_triggers(transcript.text.trim());
-                            if last_audio_id.is_some() && !spoken.is_empty() {
-                                breaks_before.push(resolved_pieces.len());
+        let transcribed = async {
+            let mut resolved_pieces: Vec<crate::vocab::TranscriptPiece> = Vec::new();
+            let mut breaks_before = Vec::new();
+            let mut last_audio_id: Option<String> = None;
+            let mut total_duration_s = 0.0;
+            let mut not_caught = false;
+            for piece in session.pieces.drain(..) {
+                match piece {
+                    Piece::Spoken {
+                        handle,
+                        audio_id,
+                        duration_s,
+                        ..
+                    } => {
+                        let heard = handle.await.context("transcription task panicked")??;
+                        if let Some(draft) = draft.as_mut() {
+                            let text = heard.as_ref().map(|t| t.text.trim()).unwrap_or_default();
+                            draft.set_transcript(&audio_id, text);
+                        }
+                        match heard {
+                            Some(transcript) => {
+                                let spoken =
+                                    split_voice_clipboard_triggers(transcript.text.trim());
+                                if last_audio_id.is_some() && !spoken.is_empty() {
+                                    breaks_before.push(resolved_pieces.len());
+                                }
+                                resolved_pieces.extend(spoken);
+                                last_audio_id = Some(audio_id);
+                                total_duration_s += duration_s;
                             }
-                            resolved_pieces.extend(spoken);
-                            last_audio_id = Some(audio_id);
-                            total_duration_s += duration_s;
-                        }
-                        None => {
-                            eprintln!(
-                                "[skip]    no words heard in audio_id={audio_id} (recording kept)"
-                            );
-                            not_caught = true;
+                            None => {
+                                eprintln!(
+                                    "[skip]    no words heard in audio_id={audio_id} (recording kept)"
+                                );
+                                not_caught = true;
+                            }
                         }
                     }
-                }
-                Piece::Inserted(text) => {
-                    let trimmed = text.trim().to_string();
-                    if !trimmed.is_empty() {
-                        resolved_pieces.push(crate::vocab::TranscriptPiece::Inserted(trimmed));
+                    Piece::Inserted(text) => {
+                        let trimmed = text.trim().to_string();
+                        if !trimmed.is_empty() {
+                            resolved_pieces
+                                .push(crate::vocab::TranscriptPiece::Inserted(trimmed));
+                        }
                     }
                 }
             }
+            anyhow::Ok((
+                resolved_pieces,
+                breaks_before,
+                last_audio_id,
+                total_duration_s,
+                not_caught,
+            ))
         }
-        // Ensure every recording WAV is on disk before history references it.
+        .await;
+        // Every recording WAV write is checked before history references it,
+        // and before a failed session is left for recovery to read.
         for save_handle in save_handles {
-            let _ = save_handle.await;
+            match save_handle.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => recording_failures.push(e),
+                Err(e) => recording_failures.push(format!("save task failed: {e}")),
+            }
         }
+        let (resolved_pieces, breaks_before, last_audio_id, total_duration_s, not_caught) =
+            transcribed?;
         if resolved_pieces.is_empty() {
             return Ok(if not_caught {
                 Ending::NotCaught
             } else {
                 Ending::Silence
             });
+        }
+        if let Some(draft) = draft.as_ref() {
+            if let Err(e) = draft.save() {
+                eprintln!("[recovery] draft save failed: {e}");
+            }
         }
 
         let active_app = crate::vocab::detect_frontmost_app();
@@ -1121,6 +1283,41 @@ fn finalize(
         wait_for_capture(shared, CAPTURE_WAIT);
         let images = delivered_images(&shared.lock().unwrap(), cfg, &text);
 
+        // Saved before it is pasted: a failed paste still leaves the words in
+        // the history, and in the draft until the history has them.
+        let history_id = last_audio_id
+            .clone()
+            .or_else(|| draft.as_ref().map(|d| d.id.clone()))
+            .unwrap_or_else(crate::recovery::new_audio_id);
+        if let Some(draft) = draft.as_mut() {
+            if let Err(e) = draft.finish(&text, &history_id) {
+                eprintln!("[recovery] draft save failed: {e}");
+            }
+        }
+        let history = crate::userdata::save_history(crate::userdata::HistoryRecord {
+            id: Some(&history_id),
+            kind: "dictation",
+            text: &text,
+            audio_id: last_audio_id.as_deref(),
+            duration_s: Some(total_duration_s),
+            images: if images.is_empty() {
+                None
+            } else {
+                Some(&images)
+            },
+            context: crate::userdata::HistoryContext {
+                piece_breaks: &piece_breaks,
+                ..crate::userdata::HistoryContext::from_app(active_app.as_ref())
+            },
+            recovered: false,
+        });
+        if let Err(e) = &history {
+            eprintln!("[history] save failed: {e}");
+        }
+        saved = Some(history.map_err(|e| e.to_string()));
+        // Alt+I types it again, even if the paste below fails.
+        shared.lock().unwrap().last_text = Some(text.clone());
+
         let t_inject = Instant::now();
         let injected = inject_text(&text, injectors, cfg, &images, active_app.as_ref()).await?;
         let used = injected.method;
@@ -1140,59 +1337,71 @@ fn finalize(
             t_inject.elapsed().as_millis(),
             t_end.elapsed().as_millis()
         );
-        Ok(Ending::Delivered(Transcribed {
-            injected,
-            text,
-            audio_id: last_audio_id,
-            duration_s: total_duration_s,
-            active_app,
-            piece_breaks,
-        }))
+        Ok(Ending::Delivered(Transcribed { injected, text }))
     });
     let closing = finalize_outcome(&outcome, capped);
+    if !recording_failures.is_empty() {
+        notify(
+            cfg,
+            &format!(
+                "Could not save the recording: {}",
+                recording_failures.join("; ")
+            ),
+        );
+    }
+    let in_history = matches!(saved, Some(Ok(())));
+    if let Some(Err(e)) = &saved {
+        notify(
+            cfg,
+            &format!("Could not save to History ({e}) - Bolo will retry"),
+        );
+    }
     match &outcome {
         Ok(Ending::Silence) => {
             eprintln!("[skip] no speech detected");
             notify(cfg, "No speech detected");
         }
         Ok(Ending::NotCaught) => notify(cfg, "Did not catch that, try again"),
-        Ok(Ending::Delivered(Transcribed {
-            injected,
-            text,
-            audio_id,
-            duration_s,
-            active_app,
-            piece_breaks,
-        })) => {
+        Ok(Ending::Delivered(Transcribed { injected, text, .. })) => {
             let head = match injected.method {
                 "paste" => "Pasted + on clipboard",
                 "portal" => "Typed + copied - Ctrl+V pastes it elsewhere",
                 _ => "On clipboard - paste with Ctrl+V",
             };
             notify_result(cfg, &format!("{head}\n{text}"));
-            let images_for_history = delivered_images(&shared.lock().unwrap(), cfg, text);
-            crate::userdata::append_history(
-                "dictation",
-                text,
-                audio_id.as_deref(),
-                Some(*duration_s),
-                if images_for_history.is_empty() {
-                    None
-                } else {
-                    Some(&images_for_history)
-                },
-                crate::userdata::HistoryContext {
-                    piece_breaks,
-                    ..crate::userdata::HistoryContext::from_app(active_app.as_ref())
-                },
+        }
+        Err(e) if in_history => {
+            eprintln!("[daemon] paste failed after saving: {e:#}");
+            notify(
+                cfg,
+                &format!("Paste failed: {e}. The text is in History; Alt+I types it"),
             );
-            shared.lock().unwrap().last_text = Some(text.clone());
         }
         Err(e) => {
             eprintln!("[daemon] session failed: {e:#}");
-            notify(cfg, &format!("Error: {e}"));
+            notify(
+                cfg,
+                &format!("Error: {e}. The recording is kept; Bolo will retry it"),
+            );
         }
     }
+    // The draft goes once its words are in the history, or when there were
+    // none to keep; otherwise recovery picks it up.
+    let left_for_recovery = match (&outcome, draft) {
+        (_, None) => false,
+        (Ok(Ending::Silence | Ending::NotCaught), Some(draft)) => {
+            draft.complete();
+            false
+        }
+        (_, Some(draft)) if in_history => {
+            draft.complete();
+            false
+        }
+        (_, Some(draft)) => {
+            draft.release();
+            true
+        }
+    };
 
     let transcript_text = match &outcome {
         Ok(Ending::Delivered(result)) => result.text.as_str(),
@@ -1245,6 +1454,7 @@ fn finalize(
     s.events.publish(closing);
     s.set_phase(Phase::Idle);
     s.clip_snapshot = None;
+    left_for_recovery
 }
 
 /// What a capture request did.
@@ -2425,7 +2635,7 @@ mod tests {
         // Nothing was said: no pieces to transcribe.
         finalize(
             &runtime,
-            &mut Vec::new(),
+            &mut Session::default(),
             &mut injectors,
             &cfg,
             &shared,
@@ -2453,15 +2663,19 @@ mod tests {
             crate::stt::tests::transcript(" , - "),
         ]));
         let task_stt = Arc::clone(&stt);
-        let mut pieces = vec![Piece::Spoken {
-            handle: runtime
-                .spawn(async move { crate::stt::transcribe_speech(&*task_stt, Vec::new()).await }),
-            save_handle: None,
-            audio_id: "rec_test".to_string(),
-            duration_s: 25.0,
-        }];
+        let mut session = Session {
+            pieces: vec![Piece::Spoken {
+                handle: runtime.spawn(async move {
+                    crate::stt::transcribe_speech(&*task_stt, Vec::new()).await
+                }),
+                save_handle: None,
+                audio_id: "rec_test".to_string(),
+                duration_s: 25.0,
+            }],
+            draft: None,
+        };
 
-        finalize(&runtime, &mut pieces, &mut injectors, &cfg, &shared, false);
+        finalize(&runtime, &mut session, &mut injectors, &cfg, &shared, false);
 
         assert_eq!(
             *stt.calls.lock().unwrap(),
@@ -2489,7 +2703,7 @@ mod tests {
             cfg.inject.method = crate::config::InjectMethod::Clipboard;
             cfg.formatting.jev.enabled = false;
             let runtime = tokio::runtime::Runtime::new().unwrap();
-            let mut pieces = [FIRST, SECOND]
+            let pieces = [FIRST, SECOND]
                 .into_iter()
                 .enumerate()
                 .map(|(n, words)| Piece::Spoken {
@@ -2502,7 +2716,10 @@ mod tests {
                 .collect();
             finalize(
                 &runtime,
-                &mut pieces,
+                &mut Session {
+                    pieces,
+                    draft: None,
+                },
                 &mut Injectors::new(&cfg),
                 &cfg,
                 &shared,
@@ -2567,6 +2784,273 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    /// A finished one-second segment of a synthetic tone.
+    fn tone_segment() -> Utterance {
+        let samples: Vec<i16> = (0..PIPELINE_SAMPLE_RATE)
+            .map(|i| ((i as f32 * 0.09).sin() * 8000.0) as i16)
+            .collect();
+        Utterance {
+            native_samples: samples.len() as u64,
+            samples_16k: samples,
+            speech_ms: 1000,
+            total_ms: 1000,
+            reason: StopReason::Force,
+        }
+    }
+
+    /// Runs `test` again in a child with its own HOME and only `bin` (stubs)
+    /// ahead of the system PATH; returns the child's stderr.
+    fn run_child(test: &str, child_env: &str, home: &Path) -> String {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("daemon::tests::{test}"), "--nocapture"])
+            .env(child_env, "1")
+            .env("HOME", home)
+            .env(
+                "PATH",
+                std::env::join_paths([
+                    home.join("bin").as_path(),
+                    Path::new("/usr/bin"),
+                    Path::new("/bin"),
+                ])
+                .unwrap(),
+            )
+            .output()
+            .unwrap();
+        let logs = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{logs}");
+        logs
+    }
+
+    fn private_home(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home =
+            std::env::temp_dir().join(format!("bolo-daemon-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(home.join("bin")).unwrap();
+        home
+    }
+
+    fn history_rows(home: &Path) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(home.join(".local/share/bolo/history.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn recovery_files(home: &Path) -> Vec<String> {
+        std::fs::read_dir(home.join(".local/share/bolo/recovery"))
+            .map(|entries| {
+                entries
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A dictation daemon state that pastes through the clipboard only.
+    fn clipboard_daemon() -> (Arc<Mutex<Shared>>, Config) {
+        let (shared, _, mut cfg) = daemon_state();
+        cfg.inject.method = crate::config::InjectMethod::Clipboard;
+        cfg.inject.restore_clipboard = false;
+        cfg.formatting.jev.enabled = false;
+        (shared, cfg)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_paste_still_saves_the_dictation_and_its_recording() {
+        const CHILD: &str = "BOLO_TEST_FAILED_PASTE";
+        const WORDS: &str = "Keep these words.";
+        if std::env::var_os(CHILD).is_some() {
+            let (shared, cfg) = clipboard_daemon();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let stt: Arc<dyn crate::stt::SttProvider> =
+                Arc::new(crate::stt::tests::ScriptedStt::new(vec![
+                    crate::stt::tests::transcript(WORDS),
+                ]));
+            let mut session = Session::default();
+            add_segment(
+                &runtime,
+                &mut session,
+                &stt,
+                tone_segment(),
+                "rec_5000".into(),
+            );
+            let left = finalize(
+                &runtime,
+                &mut session,
+                &mut Injectors::new(&cfg),
+                &cfg,
+                &shared,
+                false,
+            );
+            assert!(!left, "nothing is left for recovery: the history has it");
+            // Alt+I can still type it.
+            assert_eq!(shared.lock().unwrap().last_text.as_deref(), Some(WORDS));
+            return;
+        }
+        let home = private_home("failed-paste");
+        // The clipboard tools fail, so the paste fails after transcription.
+        for tool in ["wl-copy", "xclip"] {
+            let path = home.join("bin").join(tool);
+            std::fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .unwrap();
+        }
+        let logs = run_child(
+            "a_failed_paste_still_saves_the_dictation_and_its_recording",
+            CHILD,
+            &home,
+        );
+        assert!(
+            logs.contains("[daemon] paste failed after saving"),
+            "{logs}"
+        );
+        let rows = history_rows(&home);
+        assert_eq!(rows.len(), 1, "{logs}");
+        assert_eq!(rows[0]["text"], WORDS);
+        assert_eq!(rows[0]["audio_id"], "rec_5000");
+        let wav = std::fs::read(home.join(".local/share/bolo/recordings/rec_5000.wav")).unwrap();
+        assert_eq!(wav, encode_wav_bytes(&tone_segment().samples_16k).unwrap());
+        assert_eq!(recovery_files(&home), Vec::<String>::new());
+        assert!(!logs.contains(WORDS));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_failed_speech_engine_leaves_the_session_for_recovery() {
+        const CHILD: &str = "BOLO_TEST_FAILED_ENGINE";
+        const WORDS: &str = "Heard after the engine came back.";
+        if std::env::var_os(CHILD).is_some() {
+            let (shared, cfg) = clipboard_daemon();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            // The engine fails (a stalled sidecar is timed out and restarted).
+            let failing: Arc<dyn crate::stt::SttProvider> =
+                Arc::new(crate::stt::tests::ScriptedStt::new(Vec::new()));
+            let mut session = Session::default();
+            add_segment(
+                &runtime,
+                &mut session,
+                &failing,
+                tone_segment(),
+                "rec_6000".into(),
+            );
+            let left = finalize(
+                &runtime,
+                &mut session,
+                &mut Injectors::new(&cfg),
+                &cfg,
+                &shared,
+                false,
+            );
+            assert!(left, "the failed session is left for recovery");
+            assert_eq!(shared.lock().unwrap().phase, Phase::Idle);
+            let drafts = recovery_files(Path::new(&std::env::var_os("HOME").unwrap()));
+            assert_eq!(drafts.len(), 1, "{drafts:?}");
+            assert!(drafts[0].starts_with("draft_") && drafts[0].ends_with(".json"));
+
+            // The restarted engine answers the recovery pass.
+            let working =
+                crate::stt::tests::ScriptedStt::new(vec![crate::stt::tests::transcript(WORDS)]);
+            let report = runtime.block_on(crate::recovery::recover_pending(&working));
+            assert_eq!(report.dictations, 1);
+            return;
+        }
+        let home = private_home("failed-engine");
+        let logs = run_child(
+            "a_failed_speech_engine_leaves_the_session_for_recovery",
+            CHILD,
+            &home,
+        );
+        let rows = history_rows(&home);
+        assert_eq!(rows.len(), 1, "{logs}");
+        assert_eq!(rows[0]["text"], WORDS);
+        assert_eq!(rows[0]["audio_id"], "rec_6000");
+        assert_eq!(rows[0]["recovered"], true);
+        assert!(home
+            .join(".local/share/bolo/recordings/rec_6000.wav")
+            .exists());
+        assert_eq!(recovery_files(&home), Vec::<String>::new());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_recording_that_cannot_be_saved_is_reported_and_kept_for_recovery() {
+        const CHILD: &str = "BOLO_TEST_FAILED_WAV";
+        const WORDS: &str = "Words whose recording failed.";
+        let home_var = std::env::var_os("HOME");
+        if std::env::var_os(CHILD).is_some() {
+            let (shared, cfg) = clipboard_daemon();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let stt: Arc<dyn crate::stt::SttProvider> =
+                Arc::new(crate::stt::tests::ScriptedStt::new(vec![
+                    crate::stt::tests::transcript(WORDS),
+                ]));
+            // The speech was checkpointed while it was recorded.
+            let segment = tone_segment();
+            let mut checkpoint = crate::recovery::Checkpoint::new("rec_7000".into());
+            checkpoint.append(&segment.samples_16k);
+            let audio_id = checkpoint.hand_over();
+            let mut session = Session::default();
+            add_segment(&runtime, &mut session, &stt, segment, audio_id);
+            finalize(
+                &runtime,
+                &mut session,
+                &mut Injectors::new(&cfg),
+                &cfg,
+                &shared,
+                false,
+            );
+            // The checkpoint outlives the failed WAV write.
+            let home = PathBuf::from(home_var.unwrap());
+            assert!(home
+                .join(".local/share/bolo/recovery/rec_7000.pcm")
+                .exists());
+            // Once the recordings folder can be written again, recovery
+            // restores the recording; the history already has the words.
+            std::fs::remove_file(home.join(".local/share/bolo/recordings")).unwrap();
+            let none = crate::stt::tests::ScriptedStt::new(Vec::new());
+            let report = runtime.block_on(crate::recovery::recover_pending(&none));
+            assert_eq!(report, crate::recovery::Recovered::default());
+            return;
+        }
+        let home = private_home("failed-wav");
+        // Paste stubs, so nothing reaches the real clipboard or front app.
+        let paste = "#!/bin/sh\n/bin/cat > \"$HOME/paste.txt\"\n";
+        for (tool, script) in [
+            ("wl-copy", paste),
+            ("pbcopy", paste),
+            ("osascript", "#!/bin/sh\nexit 0\n"),
+        ] {
+            let path = home.join("bin").join(tool);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .unwrap();
+        }
+        // A file where the recordings folder belongs: the WAV write fails.
+        std::fs::create_dir_all(home.join(".local/share/bolo")).unwrap();
+        std::fs::write(home.join(".local/share/bolo/recordings"), "").unwrap();
+        let logs = run_child(
+            "a_recording_that_cannot_be_saved_is_reported_and_kept_for_recovery",
+            CHILD,
+            &home,
+        );
+        assert!(
+            logs.contains("[wav] save failed audio_id=rec_7000"),
+            "{logs}"
+        );
+        let rows = history_rows(&home);
+        assert_eq!(rows.len(), 1, "{logs}");
+        assert_eq!(rows[0]["text"], WORDS);
+        let wav = std::fs::read(home.join(".local/share/bolo/recordings/rec_7000.wav")).unwrap();
+        assert_eq!(wav, encode_wav_bytes(&tone_segment().samples_16k).unwrap());
+        assert_eq!(recovery_files(&home), Vec::<String>::new());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn failed_sessions_report_why_then_go_idle() {
         let (shared, hub, _cfg) = daemon_state();
@@ -2591,10 +3075,6 @@ mod tests {
                     interrupted,
                 },
                 text: "hello".to_string(),
-                audio_id: None,
-                duration_s: 1.0,
-                active_app: None,
-                piece_breaks: Vec::new(),
             }))
         };
         let kind_detail = |e: Event| match e {
