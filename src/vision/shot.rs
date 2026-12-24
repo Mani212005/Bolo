@@ -1171,6 +1171,49 @@ mod tests {
         assert_eq!(*shot.crop.get_pixel(3, 3), *f.get_pixel(640, 340));
     }
 
+    /// Every pixel of the frame names its own position, so a crop from the
+    /// wrong place, at the wrong scale or off by one cannot pass.
+    #[test]
+    fn crops_are_the_pointed_pixels_on_any_display_at_any_scale() {
+        let named = |x: u32, y: u32| Rgb([x as u8, y as u8, ((x >> 8) | (y >> 8) << 4) as u8]);
+        let (w, h) = (900.0, 600.0);
+        for scale in [1.0, 1.5, 2.0] {
+            let size = ((w * scale) as u32, (h * scale) as u32);
+            let frame = RgbImage::from_fn(size.0, size.1, named);
+            for origin in [(0.0, 0.0), (-900.0, 0.0), (1470.0, -350.0)] {
+                let display = Rect::new(origin.0, origin.1, w, h);
+                for (px, py) in [(0.0, 0.0), (450.0, 300.0), (899.0, 599.0), (899.0, 10.0)] {
+                    let pointer = (origin.0 + px, origin.1 + py);
+                    let around = |dw: f64, dh: f64| {
+                        Rect::new(pointer.0 - dw / 2.0, pointer.1 - dh / 2.0, dw, dh)
+                    };
+                    for elements in [vec![], vec![around(300.0, 120.0)], vec![around(40.0, 20.0)]] {
+                        let what = format!("{scale} {origin:?} {px},{py} {elements:?}");
+                        let region = choose_region(display, pointer, &elements).rect;
+                        let cut = region.to_pixels(origin, scale, size);
+                        let shot =
+                            render_pointed(&frame, display, pointer, &elements, Budget::HIGH);
+                        assert_eq!(shot.crop.dimensions(), (cut.w + 6, cut.h + 6), "{what}");
+                        for (x, y) in [(0, 0), (cut.w - 1, 0), (cut.w / 2, cut.h - 1)] {
+                            assert_eq!(
+                                *shot.crop.get_pixel(3 + x, 3 + y),
+                                named(cut.x + x, cut.y + y),
+                                "{what}"
+                            );
+                        }
+                        let at = ((px * scale) as u32, (py * scale) as u32);
+                        assert!(
+                            (cut.x..cut.x + cut.w).contains(&at.0)
+                                && (cut.y..cut.y + cut.h).contains(&at.1),
+                            "the pointer is in the picture: {what}"
+                        );
+                        assert!((f64::from(cut.w) - region.w * scale).abs() <= 1.0, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn element_frame_drives_the_crop() {
         let display = Rect::new(0.0, 0.0, 1512.0, 982.0);
