@@ -92,7 +92,11 @@ On macOS the daemon also starts `bolo-pill` (built and installed next to `bolo` 
 Grant the following permissions in **System Settings > Privacy & Security**:
 - **Microphone**: For voice dictation audio capture.
 - **Accessibility**: To paste transcribed text directly at your cursor (`Cmd+V`).
-- **Input Monitoring**: For global push-to-talk hotkeys (`Ctrl+Space`).
+- **Input Monitoring**: To hold `Control` and circle something for a screenshot when Accessibility is off.
+
+Without Accessibility, Bolo does not claim to have pasted: it leaves the text on the clipboard, the pill says so (click it to open the right settings page), and the dashboard lists what does not work. The hotkeys keep working, because macOS delivers them to Bolo without any permission and keeps them out of your document. If another app already owns one of them, the dashboard names the hotkey that also types a character.
+
+Bolo pastes only into the window you were speaking into. If you switch to another app, another window of the same app, or a panel such as Spotlight before the text is ready, nothing is pasted there. The pill says "Copied. Press Cmd+V where you want it." and the whole text is on the clipboard. The same happens when macOS cannot say which window has the keyboard.
 
 ### 3. Linux Integration
 
@@ -306,7 +310,7 @@ On Linux, GNOME on Wayland does not let apps read the pointer position, so Bolo 
 
 Terminal agents such as Claude Code and Antigravity (`agy`) collapse a large paste into a placeholder like `[Pasted text #1 +4 lines]`, so you cannot see or fix what you dictated. On macOS, when the frontmost app is a terminal (Terminal, iTerm2, WezTerm, Ghostty, kitty, Alacritty, Warp, Hyper, Tabby, Termius), Bolo pastes the dictation as several small pastes instead of one. Each piece stays under the agents' collapse limits, so every word shows. Paragraph breaks are kept, the clipboard is saved once before the first piece and restored once after the last, and other apps still get a single paste.
 
-- **Interrupted pastes:** if you switch apps mid-paste, Bolo stops and tells you how many parts landed. If you copy something new mid-paste, Bolo stops and keeps your copy. `bolo insert-last` (Alt+I) inserts the whole dictation again.
+- **Interrupted pastes:** if you switch windows mid-paste, Bolo stops, tells you how many parts landed and leaves the whole dictation on the clipboard. If you copy something new mid-paste, Bolo stops and keeps your copy. `bolo insert-last` (Alt+I) inserts the whole dictation again.
 - **Screenshots:** each screenshot path is its own paste. Claude Code turns a paste that is only an image path into an attached image (`[Image #1]`); `agy` keeps the quoted path as text.
 - **Long dictations:** one that needs more than `max_pieces` (40) pieces is pasted once, and the agent shows a placeholder.
 - **Built-in terminals in an IDE:** VS Code, Cursor, Zed and JetBrains look like the IDE to Bolo, not a terminal, so they keep a single paste. To split there, add the IDE to `extra_apps`.

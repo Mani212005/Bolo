@@ -958,6 +958,18 @@
     transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
     z-index: 1000;
   }
+  .permission-notice {
+    margin-bottom: 14px;
+    padding: 12px 16px;
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    border-radius: var(--radius-md);
+    background: rgba(245, 158, 11, 0.08);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .permission-notice[hidden] { display: none; }
+  .permission-notice p { margin: 0; }
+  .permission-notice p + p { margin-top: 8px; }
   .toast.show {
     opacity: 1;
     transform: translateX(-50%) translateY(0);
@@ -984,6 +996,9 @@
       <span id="statusText">Ready</span>
     </div>
   </header>
+
+  <!-- What macOS has not allowed; empty and hidden when all is well -->
+  <div class="permission-notice" id="permissionNotice" role="status" hidden></div>
 
   <!-- VIEW 1: History & Transcriptions -->
   <section class="view-section active" id="view-history">
@@ -1530,6 +1545,7 @@
       state.pill_style = data.pill_style;
       state.pill_show_when_idle = data.pill_show_when_idle;
       renderPillCard();
+      renderPermissionProblems(data.permission_problems);
       updateStatusUI();
       const feed = $("feed");
       const hasCards = feed ? feed.querySelectorAll(".card").length > 0 : false;
@@ -1538,6 +1554,19 @@
       }
     } catch (e) {}
   }, 1000);
+
+  function renderPermissionProblems(problems = []) {
+    const box = $("permissionNotice");
+    const text = problems.join("\n");
+    if (box.dataset.shown === text) return;
+    box.dataset.shown = text;
+    box.hidden = !problems.length;
+    box.replaceChildren(...problems.map((problem) => {
+      const line = document.createElement("p");
+      line.textContent = problem;
+      return line;
+    }));
+  }
 
   function updateStatusUI() {
     const dot = $("statusDot");

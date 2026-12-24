@@ -1,11 +1,43 @@
 #[cfg(target_os = "linux")]
 pub mod clipboard;
 #[cfg(target_os = "macos")]
+pub mod focus;
+#[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(target_os = "linux")]
 pub mod portal;
 pub mod restore;
 pub mod split;
+
+/// The window a dictation is meant for. Wayland does not say which one has the
+/// keyboard, so on Linux there is never a target.
+#[cfg(target_os = "macos")]
+pub type Target = focus::Focus;
+#[cfg(not(target_os = "macos"))]
+pub type Target = std::convert::Infallible;
+
+/// The target of a dictation that enters `phase`: the window that has the
+/// keyboard at the moment the recording stops.
+pub(crate) fn target_at(phase: crate::daemon::Phase) -> Option<Target> {
+    #[cfg(target_os = "macos")]
+    match phase {
+        crate::daemon::Phase::Processing => return focus::Focus::now(),
+        crate::daemon::Phase::Recording => focus::Focus::prewarm(),
+        _ => {}
+    }
+    let _ = phase;
+    None
+}
+
+/// The app a dictation is meant for, or the frontmost one without a target.
+pub fn target_app(target: Option<&Target>) -> Option<crate::vocab::ActiveApp> {
+    #[cfg(target_os = "macos")]
+    if let Some(app) = target.and_then(focus::Focus::app) {
+        return Some(app);
+    }
+    let _ = target;
+    crate::vocab::detect_frontmost_app()
+}
 
 /// Formats a list of image paths as space-separated quoted strings for CLI / terminal insertion.
 pub fn format_image_paths_for_cli(images: &[std::path::PathBuf]) -> String {

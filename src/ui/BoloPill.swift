@@ -72,6 +72,11 @@ struct PillAppearance {
     }
 }
 
+/// macOS has not let Bolo press Cmd+V. The text is on the clipboard.
+let permissionLabel = "Copied, not pasted. Click to allow Accessibility."
+let accessibilitySettings = URL(
+    string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
+
 /// What the pill says for a finished dictation (`outcome` event).
 func outcomeAppearance(kind: String, detail: String) -> (state: PillState, label: String) {
     switch kind {
@@ -84,14 +89,23 @@ func outcomeAppearance(kind: String, detail: String) -> (state: PillState, label
     case "no-speech": return (.error, "No speech")
     case "not-caught": return (.error, "Try again")
     case "mic-unavailable": return (.error, "Mic unavailable")
-    case "paste-interrupted": return (.error, "Paste stopped")
+    case "paste-interrupted":
+        switch detail {
+        case "no-permission": return (.error, permissionLabel)
+        case "clipboard-changed": return (.error, "Paste stopped")  // the user's own copy was kept
+        default: return (.error, "Copied. Press Cmd+V where you want it.")
+        }
     case "max-length": return (.error, "Max length")
     default: return (.error, "Error")
     }
 }
 
-/// How long a result stays on screen before the pill returns to idle.
-func holdSeconds(_ state: PillState) -> TimeInterval { state == .done ? 0.7 : 1.8 }
+/// How long a result stays on screen before the pill returns to idle. One that asks
+/// the user to do something stays long enough to read.
+func holdSeconds(_ state: PillState, label: String = "") -> TimeInterval {
+    if state == .done { return 0.7 }
+    return label == permissionLabel ? 8 : label.count > 20 ? 5 : 1.8
+}
 
 /// Fast attack, slow release, so speech jumps up and room noise settles.
 func smoothed(previous: CGFloat, next: CGFloat) -> CGFloat {
@@ -189,7 +203,10 @@ func accessibilityText(for a: PillAppearance) -> (label: String, hint: String) {
             ? ("Bolo paused, \(formatElapsed(a.elapsed))", "Use Resume or Stop") : ("Bolo paused", "Click to resume")
     case .transcribing: return ("Bolo transcribing", "")
     case .done: return ("Bolo, \(a.label)", "")
-    case .error: return ("Bolo, \(a.label)", "Click to open the Bolo dashboard")
+    case .error:
+        return (
+            "Bolo, \(a.label)",
+            a.label == permissionLabel ? "Click to open the Accessibility settings" : "Click to open the Bolo dashboard")
     }
 }
 
@@ -893,7 +910,7 @@ final class PillController {
                 kind: event["kind"] as? String ?? "", detail: event["detail"] as? String ?? "")
             hold = result
             holdTimer?.invalidate()
-            holdTimer = Timer.scheduledTimer(withTimeInterval: holdSeconds(result.state), repeats: false) {
+            holdTimer = Timer.scheduledTimer(withTimeInterval: holdSeconds(result.state, label: result.label), repeats: false) {
                 [weak self] _ in
                 self?.hold = nil
                 self?.render()
@@ -1142,12 +1159,16 @@ final class PillController {
 
     private func bodyClicked() {
         if let result = hold {
-            // A result is on screen. An error opens the dashboard's history; a success has
-            // nothing to act on.
+            // A result is on screen. A missing permission opens its settings, any other
+            // error the dashboard's history; a success has nothing to act on.
             if result.state == .error {
                 holdTimer?.invalidate()
                 hold = nil
-                runBolo(["history"])
+                if result.label == permissionLabel {
+                    NSWorkspace.shared.open(accessibilitySettings)
+                } else {
+                    runBolo(["history"])
+                }
             }
             return
         }
@@ -1243,6 +1264,10 @@ func renderSnapshots(to directory: String) {
     {
         PillAppearance(state: state, style: .large, levels: levels, elapsed: elapsed, reduceMotion: reduce, pressed: pressed)
     }
+    func outcome(_ kind: String, _ detail: String) -> PillAppearance {
+        let result = outcomeAppearance(kind: kind, detail: detail)
+        return PillAppearance(state: result.state, label: result.label)
+    }
     let cases: [(String, PillAppearance)] = [
         ("idle", PillAppearance(state: .idle)),
         ("idle-hover", PillAppearance(state: .idle, hover: true)),
@@ -1258,6 +1283,8 @@ func renderSnapshots(to directory: String) {
         ("error-not-caught", PillAppearance(state: .error, label: "Try again")),
         ("error-mic-unavailable", PillAppearance(state: .error, label: "Mic unavailable")),
         ("error-paste-stopped", PillAppearance(state: .error, label: "Paste stopped")),
+        ("error-focus-changed", outcome("paste-interrupted", "focus-changed")),
+        ("error-no-permission", outcome("paste-interrupted", "no-permission")),
         ("error-max-length", PillAppearance(state: .error, label: "Max length")),
         ("large-recording-speech", large(.recording, levels: sampleLevels(largeBarCount, speech: true, loudness: 0.9), elapsed: 7)),
         ("large-recording-quiet", large(.recording, levels: sampleLevels(largeBarCount, speech: false, loudness: 0.12), elapsed: 74)),
@@ -1284,7 +1311,7 @@ func renderSnapshots(to directory: String) {
 
     // One sheet with every state on a dark and a light backdrop.
     let rowHeights = images.map { $0.2.height + pad * 2 }
-    let columnWidth: CGFloat = 560
+    let columnWidth: CGFloat = 600
     let sheetSize = CGSize(width: columnWidth * 2, height: rowHeights.reduce(0, +))
     guard
         let sheet = CGContext(
@@ -1408,6 +1435,17 @@ func runSelfTest() -> Bool {
     expect(outcomeAppearance(kind: "done", detail: "copied").label == "Copied", "copied result says Copied")
     expect(outcomeAppearance(kind: "no-speech", detail: "").state == .error, "no speech is an error result")
     expect(outcomeAppearance(kind: "not-caught", detail: "") == (.error, "Try again"), "a transcript without words asks to try again")
+    for detail in ["focus-changed", "window-unknown", "paste-failed"] {
+        expect(
+            outcomeAppearance(kind: "paste-interrupted", detail: detail) == (.error, "Copied. Press Cmd+V where you want it."),
+            "\(detail) says where the text is and what to press")
+    }
+    expect(outcomeAppearance(kind: "paste-interrupted", detail: "clipboard-changed").label == "Paste stopped", "the user's own copy is not called Bolo's")
+    let denied = outcomeAppearance(kind: "paste-interrupted", detail: "no-permission")
+    expect(denied.label.contains("Accessibility") && denied.label.contains("Copied"), "a missing permission is named, and the text is copied")
+    expect(accessibilityText(for: PillAppearance(state: .error, label: denied.label)).hint.contains("Accessibility settings"), "a click opens the settings of the missing permission")
+    expect(holdSeconds(.error, label: denied.label) >= 5, "a message to act on stays long enough to read")
+    expect(PillLayer.size(for: PillAppearance(state: .error, label: denied.label)).width <= 400, "the longest message stays compact")
     expect(smoothed(previous: 0, next: 1) > 1 - smoothed(previous: 1, next: 0), "the meter attacks faster than it releases")
     expect(holdSeconds(.done) < holdSeconds(.error), "errors stay longer than successes")
 

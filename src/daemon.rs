@@ -121,6 +121,8 @@ pub(crate) struct Shared {
     /// The screen grabbed when Control went down, while it stays down: the
     /// captures of that hold are cut from it ([`crate::vision::freeze`]).
     pub(crate) frozen: Option<Arc<Frozen>>,
+    /// The window the user was speaking into when the recording stopped.
+    paste_target: Option<crate::inject::Target>,
     /// Broadcasts phase changes, levels and outcomes to subscribers.
     pub(crate) events: EventHub,
 }
@@ -132,6 +134,7 @@ impl Shared {
         if self.phase != phase {
             self.phase = phase;
             self.events.publish(Event::Phase(phase));
+            self.paste_target = crate::inject::target_at(phase);
         }
     }
 }
@@ -535,6 +538,7 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
         captures: Vec::new(),
         capture_in_flight: false,
         frozen: None,
+        paste_target: None,
         events: events.clone(),
     }));
     let (start_tx, start_rx) = crossbeam_channel::unbounded::<()>();
@@ -807,7 +811,10 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                 }
             }
             PipelineMsg::InsertLast(text) => {
-                let outcome = runtime.block_on(inject_text(&text, &mut injectors, &cfg, &[], None));
+                // Typed at the cursor, wherever that is now.
+                let target = crate::inject::target_at(Phase::Processing);
+                let outcome =
+                    runtime.block_on(inject_text(&text, &mut injectors, &cfg, &[], None, target));
                 match outcome {
                     Ok(injected) => {
                         let used = injected.method;
@@ -816,7 +823,9 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                             used,
                             text.chars().count()
                         );
-                        if used != "portal" && used != "paste" {
+                        if let Some(reason) = injected.interrupted {
+                            events.publish(outcome_event("paste-interrupted", reason, None));
+                        } else if !matches!(used, "portal" | "paste" | "macos") {
                             notify(&cfg, "On clipboard - paste with Ctrl+V");
                         }
                     }
@@ -897,23 +906,21 @@ async fn inject_text(
     #[allow(unused)] cfg: &Config,
     images: &[std::path::PathBuf],
     #[allow(unused)] active_app: Option<&crate::vocab::ActiveApp>,
+    #[allow(unused)] target: Option<crate::inject::Target>,
 ) -> anyhow::Result<Injected> {
     #[cfg(target_os = "macos")]
     {
-        use crate::inject::macos::{InterruptReason, PasteOutcome};
+        use crate::inject::macos::PasteOutcome;
         let outcome = injectors
             .macos
-            .inject_with_images_for_app(text, images, active_app)
+            .inject_into(text, images, active_app, target)
             .await?;
         if let Some(notice) = outcome.notice() {
             notify(cfg, &notice);
         }
         let interrupted = match outcome {
             PasteOutcome::Done => None,
-            PasteOutcome::Interrupted { reason, .. } => Some(match reason {
-                InterruptReason::FocusChanged => "focus-changed",
-                InterruptReason::ClipboardChanged => "clipboard-changed",
-            }),
+            PasteOutcome::Interrupted { reason, .. } => Some(reason.as_str()),
         };
         Ok(Injected {
             method: "macos",
@@ -1238,7 +1245,8 @@ fn finalize(
             }
         }
 
-        let active_app = crate::vocab::detect_frontmost_app();
+        let target = shared.lock().unwrap().paste_target.take();
+        let active_app = crate::inject::target_app(target.as_ref());
         let user_terms = if cfg.vocab.enabled {
             crate::userdata::read_user_vocabulary_terms()
         } else {
@@ -1305,7 +1313,8 @@ fn finalize(
         shared.lock().unwrap().last_text = Some(text.clone());
 
         let t_inject = Instant::now();
-        let injected = inject_text(&text, injectors, cfg, &images, active_app.as_ref()).await?;
+        let injected =
+            inject_text(&text, injectors, cfg, &images, active_app.as_ref(), target).await?;
         let used = injected.method;
         // Safety net: the transcript is always on the clipboard too, so a
         // missed portal paste never means digging through daemon logs. The
@@ -1354,6 +1363,9 @@ fn finalize(
             let head = match injected.method {
                 "paste" => "Pasted + on clipboard",
                 "portal" => "Typed + copied - Ctrl+V pastes it elsewhere",
+                "macos" if injected.interrupted == Some("clipboard-changed") => "Paste stopped",
+                "macos" if injected.interrupted.is_some() => "Copied - Cmd+V pastes it",
+                "macos" => "Pasted",
                 _ => "On clipboard - paste with Ctrl+V",
             };
             notify_result(cfg, &format!("{head}\n{text}"));

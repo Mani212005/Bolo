@@ -33,7 +33,7 @@ impl ClipboardStateMachine {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the macOS paste loop uses it
     pub fn state(&self) -> RestoreState {
         self.state
     }
@@ -328,42 +328,42 @@ pub mod macos_pasteboard {
         ok
     }
 
-    /// Queries `NSWorkspace.sharedWorkspace.frontmostApplication` in-process,
-    /// returning `(bundle_id, localized_name, pid)` without spawning `osascript`
-    /// or `lsappinfo`.
+    /// The frontmost app as `(bundle_id, localized_name, pid)`, in-process and
+    /// without spawning `osascript` or `lsappinfo`.
     pub fn frontmost_app() -> (Option<String>, Option<String>, Option<i32>) {
+        let Some(pid) = crate::inject::focus::front_pid() else {
+            return (None, None, None);
+        };
+        let (bundle_id, name) = app_info(pid);
+        (bundle_id, name, Some(pid))
+    }
+
+    /// The bundle identifier and localized name of the app running as `pid`.
+    pub fn app_info(pid: i32) -> (Option<String>, Option<String>) {
         let _pool = AutoreleasePool::new();
         unsafe {
-            let cls_ws = objc_getClass(c"NSWorkspace".as_ptr());
-            if cls_ws.is_null() {
-                return (None, None, None);
+            let class = objc_getClass(c"NSRunningApplication".as_ptr());
+            if class.is_null() {
+                return (None, None);
+            }
+            let msg_send_pid: unsafe extern "C" fn(Id, Sel, i32) -> Id =
+                transmute(objc_msgSend as unsafe extern "C" fn());
+            let app = msg_send_pid(
+                class,
+                sel_registerName(c"runningApplicationWithProcessIdentifier:".as_ptr()),
+                pid,
+            );
+            if app.is_null() {
+                return (None, None);
             }
             let msg_send_id: unsafe extern "C" fn(Id, Sel) -> Id =
                 transmute(objc_msgSend as unsafe extern "C" fn());
-            let ws = msg_send_id(cls_ws, sel_registerName(c"sharedWorkspace".as_ptr()));
-            if ws.is_null() {
-                return (None, None, None);
-            }
-            let app = msg_send_id(ws, sel_registerName(c"frontmostApplication".as_ptr()));
-            if app.is_null() {
-                return (None, None, None);
-            }
-            let bundle_id = nsstring_to_rust(msg_send_id(
-                app,
-                sel_registerName(c"bundleIdentifier".as_ptr()),
-            ))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-            let name = nsstring_to_rust(msg_send_id(
-                app,
-                sel_registerName(c"localizedName".as_ptr()),
-            ))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-            let msg_send_i32: unsafe extern "C" fn(Id, Sel) -> i32 =
-                transmute(objc_msgSend as unsafe extern "C" fn());
-            let pid = msg_send_i32(app, sel_registerName(c"processIdentifier".as_ptr()));
-            (bundle_id, name, (pid > 0).then_some(pid))
+            let text = |property: &CStr| {
+                nsstring_to_rust(msg_send_id(app, sel_registerName(property.as_ptr())))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            (text(c"bundleIdentifier"), text(c"localizedName"))
         }
     }
 
