@@ -11,6 +11,7 @@ mod hotkey;
 mod inject;
 mod jev;
 mod library;
+mod live;
 mod mictest;
 mod pill;
 mod recovery;
@@ -115,7 +116,7 @@ fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Some("events") => return print_events(),
-        Some(cmd @ ("pill-style" | "pill-idle")) => {
+        Some(cmd @ ("pill-style" | "pill-idle" | "pill-words")) => {
             return pill_setting(cmd, args.get(2).map(String::as_str), &config_path);
         }
         Some("settings" | "ui" | "history" | "dashboard") => {
@@ -179,7 +180,7 @@ fn main() -> anyhow::Result<()> {
             // Explicit interactive console recording mode continues below
         }
         Some("--help" | "-h" | "help") => {
-            println!("Bolo - Local voice dictation for macOS & Linux\n\nUsage: bolo [COMMAND]\n\nCommands:\n  (none)        Start Bolo (daemon and recording pill; no window)\n  exit          Stop Bolo daemon and close UI\n  toggle        Toggle recording on/off via hotkey\n  capture       While dictating, screenshot what you point at (Linux: select the area)\n  pause         Pause/resume daemon\n  settings/ui   Open the settings & history dashboard\n  pill-style    Set the recording pill: small, large or hidden\n  pill-idle     Show or hide the idle handle: on or off\n  record        Interactive console microphone recording\n  status        Check background daemon status\n  events        Print the daemon's live event stream (phase, mic level, outcome) as JSON lines\n  transcribe    Transcribe a local WAV file\n  enhance       LLM-enhance clipboard content\n  library       Your prompt library: enable, sync, eval, status (see `bolo library help`)\n  eval-format   Score code detection on labeled cases (--jev compares Jev, --lists scores spoken lists)\n  split-preview Read text on stdin, print the terminal paste pieces as a JSON array\n");
+            println!("Bolo - Local voice dictation for macOS & Linux\n\nUsage: bolo [COMMAND]\n\nCommands:\n  (none)        Start Bolo (daemon and recording pill; no window)\n  exit          Stop Bolo daemon and close UI\n  toggle        Toggle recording on/off via hotkey\n  capture       While dictating, screenshot what you point at (Linux: select the area)\n  pause         Pause/resume daemon\n  settings/ui   Open the settings & history dashboard\n  pill-style    Set the recording pill: small, large or hidden\n  pill-idle     Show or hide the idle handle: on or off\n  pill-words    Show your words in the pill while you speak: on or off\n  record        Interactive console microphone recording\n  status        Check background daemon status\n  events        Print the daemon's live event stream (phase, mic level, outcome) as JSON lines\n  transcribe    Transcribe a local WAV file\n  enhance       LLM-enhance clipboard content\n  library       Your prompt library: enable, sync, eval, status (see `bolo library help`)\n  eval-format   Score code detection on labeled cases (--jev compares Jev, --lists scores spoken lists)\n  split-preview Read text on stdin, print the terminal paste pieces as a JSON array\n");
             return Ok(());
         }
         None => return start_bolo(&config_path),
@@ -352,34 +353,19 @@ fn start_message(status: PillStatus) -> String {
     }
 }
 
-/// `bolo pill-style small|large|hidden` and `bolo pill-idle on|off`. A running
+/// `bolo pill-style small|large|hidden`, `bolo pill-idle` and `bolo pill-words on|off`. A running
 /// daemon applies it live; without one the setting is saved for the next start.
 fn pill_setting(
     cmd: &str,
     value: Option<&str>,
     config_path: &std::path::Path,
 ) -> anyhow::Result<()> {
-    let usage = if cmd == "pill-style" {
-        "usage: bolo pill-style small|large|hidden"
-    } else {
-        "usage: bolo pill-idle on|off"
-    };
-    let value = value.context(usage)?;
-    let valid = if cmd == "pill-style" {
-        config::PillStyle::parse(value).is_some()
-    } else {
-        matches!(value, "on" | "off")
-    };
-    anyhow::ensure!(valid, "{usage}");
+    let change = pill::change(cmd, value).map_err(anyhow::Error::msg)?;
+    let value = value.unwrap_or_default();
     if std::os::unix::net::UnixStream::connect(daemon::socket_path()).is_ok() {
         return client(&format!("{cmd} {value}"));
     }
-    let (style, idle) = if cmd == "pill-style" {
-        (config::PillStyle::parse(value), None)
-    } else {
-        (None, Some(value == "on"))
-    };
-    pill::save_settings(config_path, &events::EventHub::default(), style, idle)?;
+    pill::save_settings(config_path, &events::EventHub::default(), &change)?;
     println!("ok saved; no daemon is running, so it applies when Bolo starts");
     Ok(())
 }
@@ -573,6 +559,7 @@ mod start_tests {
         assert!(pill_setting("pill-style", None, &path).is_err());
         assert!(pill_setting("pill-style", Some("huge"), &path).is_err());
         assert!(pill_setting("pill-idle", Some("maybe"), &path).is_err());
+        assert!(pill_setting("pill-words", Some("maybe"), &path).is_err());
         assert_eq!(Config::load(&path).unwrap().pill.style, PillStyle::Small);
         std::fs::remove_dir_all(&dir).unwrap();
     }

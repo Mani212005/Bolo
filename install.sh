@@ -123,6 +123,12 @@ if [ "$OS" = "Darwin" ]; then
     fi
 fi
 
+if [ "$OS" = "Darwin" ]; then
+    say "Compiling the live words helper…"
+    "$REPO/scripts/build-live.sh" "$HOME/.local/bin"
+    say "Installed $HOME/.local/bin/Bolo Live Words.app"
+fi
+
 # ---------------------------------------------------------------- config
 if [ ! -f "$CONF_DIR/config.toml" ]; then
     cp "$REPO/config.toml" "$CONF_DIR/config.toml"

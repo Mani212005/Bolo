@@ -50,7 +50,7 @@ jobs:
                   rust=true ;;
               esac
               case "$f" in
-                src/ui/BoloPill.swift|scripts/check_desktop_safety.py|scripts/pill-e2e/*|.github/workflows/checks.yml)
+                src/ui/BoloPill.swift|src/ui/BoloLive.*|scripts/build-live.sh|scripts/check_desktop_safety.py|scripts/pill-e2e/*|.github/workflows/checks.yml)
                   pill=true ;;
               esac
               case "$f" in
@@ -158,3 +158,9 @@ jobs:
           mkdir "$scratch/snapshots"
           "$scratch/bolo-pill" --snapshot "$scratch/snapshots"
           test -s "$scratch/snapshots/pill-states.png"
+          scripts/build-live.sh "$scratch/one"
+          scripts/build-live.sh "$scratch/two"
+          # A different signature would make macOS ask everybody for permission again.
+          diff -r "$scratch/one" "$scratch/two"
+          # A runner never has the permission: the helper must say so and leave, not hang.
+          if "$scratch/one/Bolo Live Words.app/Contents/MacOS/bolo-live" < /dev/null; then exit 1; fi

@@ -596,13 +596,17 @@ pub(crate) fn route(
     if method == "POST" && clean_path == "/api/config" {
         let changes: Value = serde_json::from_str(body).context("bad JSON body")?;
         // Checked before anything is written, so a bad value saves nothing.
-        let pill_style = match changes["pill_style"].as_str() {
+        let style = match changes["pill_style"].as_str() {
             Some(name) => Some(PillStyle::parse(name).with_context(|| {
                 format!("unknown pill style {name:?} (small, large or hidden)")
             })?),
             None => None,
         };
-        let pill_show_when_idle = changes["pill_show_when_idle"].as_bool();
+        let pill = crate::pill::Change {
+            style,
+            show_when_idle: changes["pill_show_when_idle"].as_bool(),
+            live_words: changes["pill_live_words"].as_bool(),
+        };
         let mut doc = ConfigDoc::load(config_path)?;
         if let Some(v) = changes["provider"].as_str() {
             doc.set(&["stt", "provider"], v.into());
@@ -673,9 +677,9 @@ pub(crate) fn route(
         doc.save()?;
         // The pill applies live (the supervisor and the helper follow the event
         // stream), so it is saved after the rest and needs no restart.
-        if pill_style.is_some() || pill_show_when_idle.is_some() {
+        if pill.style.is_some() || pill.show_when_idle.is_some() || pill.live_words.is_some() {
             let events = shared.lock().unwrap().events.clone();
-            crate::pill::save_settings(config_path, &events, pill_style, pill_show_when_idle)?;
+            crate::pill::save_settings(config_path, &events, &pill)?;
         }
         // Sounds on/off applies at once, like the pill's settings.
         if changes.get("sounds").is_some() {
@@ -974,6 +978,7 @@ fn state(config_path: &Path, shared: &Arc<Mutex<Shared>>) -> anyhow::Result<Valu
         "list_cues": doc.bool_at(&["formatting", "list_cues"], true),
         "pill_style": doc.str_at(&["pill", "style"], PillConfig::default().style.as_str()),
         "pill_show_when_idle": doc.bool_at(&["pill", "show_when_idle"], true),
+        "pill_live_words": doc.bool_at(&["pill", "live_words"], true),
         // Only macOS has a pill renderer so far.
         "pill_supported": cfg!(target_os = "macos"),
         "permission_problems": crate::hotkey::permission_problems(),
@@ -1552,6 +1557,7 @@ mod tests {
         let s = state(Path::new("config.toml"), &shared).unwrap();
         assert_eq!(s["pill_style"], "small");
         assert_eq!(s["pill_show_when_idle"], true);
+        assert_eq!(s["pill_live_words"], true);
         assert_eq!(s["pill_supported"], cfg!(target_os = "macos"));
     }
 
@@ -1598,7 +1604,7 @@ mod tests {
         let events = subscribe(&hub);
 
         let reply = post_config(
-            r#"{"pill_style":"large","pill_show_when_idle":false}"#,
+            r#"{"pill_style":"large","pill_show_when_idle":false,"pill_live_words":false}"#,
             &path,
             &shared,
         )
@@ -1608,12 +1614,13 @@ mod tests {
         assert_eq!(reply["needs_restart"], false);
         assert_eq!(
             next(&events),
-            json!({ "type": "config", "style": "large", "show_idle": false })
+            json!({ "type": "config", "style": "large", "show_idle": false, "live_words": false })
         );
         assert_eq!(hub.pill().style, PillStyle::Large);
         let saved = Config::load(&path).unwrap().pill;
         assert_eq!(saved.style, PillStyle::Large);
         assert!(!saved.show_when_idle);
+        assert!(!saved.live_words);
         let s = state(&path, &shared).unwrap();
         assert_eq!(s["pill_style"], "large");
         assert_eq!(s["pill_show_when_idle"], false);

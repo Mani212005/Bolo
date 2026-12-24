@@ -42,6 +42,7 @@ https://github.com/user-attachments/assets/23e37f79-94b2-426d-8702-82cffda74c05
 - **On-Device Privacy & Local Models**: Run speech recognition completely offline with whisper.cpp and faster-whisper.
 - **Ultra-Fast Cloud Transcription**: Transcribe long voice notes in ~250ms using Groq Whisper-Large-v3.
 - **Recording Pill (macOS)**: A small always-on-top pill at the bottom of the screen shows a live mic waveform while Bolo records, a moving wave while it transcribes, and a check when the text lands. Click it to start, stop or resume; drag it anywhere; right-click it to switch style, show or hide the idle handle, or open the dashboard. Pick **Small**, **Large** (bigger waveform, timer, Pause/Resume and Stop buttons) or **Hidden** in the dashboard's *Recording indicator* card, with `bolo pill-style`, or from the pill's menu; it applies at once. It never takes focus from the app you dictate into, stays out of screenshots and screen sharing, and honours Reduce Motion and VoiceOver.
+- **Live Words (macOS)**: The pill shows your words, dimmed, while you speak, and keeps them until the final text is pasted. They are a preview from Apple's on-device speech recognition: never pasted, never saved, and the audio stays on your Mac. They follow the language of your Mac; English (India) also writes Hindi and Hinglish in Roman letters. Turn them off in the dashboard, from the pill's menu, or with `bolo pill-words off`.
 - **Sound Cues**: Two short, soft cues so you never have to wonder: a rising pair of notes when dictation starts, and a camera-shutter tick the instant a pointed screenshot has been taken (a failed capture stays silent, so a cue always means it worked). They play through a pre-opened output stream, a few milliseconds after the trigger, and go through your Mac's output, so system mute and volume apply. Turn them off in the dashboard's *Audio Chimes & Feedback* settings or with `[daemon] sounds`; it applies at once. The cues are original, synthesised by `scripts/sounds/generate.py` (see [`assets/sounds/README.md`](assets/sounds/README.md)).
 - **Native Popup & History Dashboard**: Search past voice dictations, filter image-bearing transcriptions, and listen back with the built-in audio playback engine.
 - **Screen Context Lightbox & Bulk Image Copy**: Browse captured screenshots with an always-visible per-card images section, expand images in a full-screen modal, and copy single screenshots or all transcription images directly to your clipboard.
@@ -92,6 +93,7 @@ On macOS the daemon also starts `bolo-pill` (built and installed next to `bolo` 
 Grant the following permissions in **System Settings > Privacy & Security**:
 - **Microphone**: For voice dictation audio capture.
 - **Accessibility**: To paste transcribed text directly at your cursor (`Cmd+V`).
+- **Speech Recognition**: For the live words only. macOS asks once, when Bolo starts. Its standard text says audio may be sent to Apple; Bolo only ever asks for on-device recognition. If you say no, everything but the live words works.
 - **Input Monitoring**: To hold `Control` and circle something for a screenshot when Accessibility is off.
 
 Without Accessibility, Bolo does not claim to have pasted: it leaves the text on the clipboard, the pill says so (click it to open the right settings page), and the dashboard lists what does not work. The hotkeys keep working, because macOS delivers them to Bolo without any permission and keeps them out of your document. If another app already owns one of them, the dashboard names the hotkey that also types a character.
@@ -113,6 +115,7 @@ bolo                     # Start the daemon (and the recording pill on macOS); n
 bolo settings            # Open the settings & history dashboard (also: ui, history)
 bolo pill-style large    # Recording pill style: small, large or hidden (live)
 bolo pill-idle off       # Hide or show the tiny idle handle (live)
+bolo pill-words off      # Hide or show your words while you speak (live)
 bolo exit                # Cleanly terminate daemon, pill and dashboard window
 bolo daemon              # Run background engine in foreground for logs
 bolo toggle              # Toggle voice dictation start / stop
@@ -162,6 +165,7 @@ Bolo configuration files live in `~/.config/bolo/`:
   [pill]
   style = "small"             # macOS recording pill: "small", "large" or "hidden"
   show_when_idle = true       # tiny handle on screen while idle; click it to dictate
+  live_words = true           # show your words while you speak (a preview, never pasted)
 
   [formatting]
   smart_code = true           # fallback heuristic wrapping code in markdown backticks

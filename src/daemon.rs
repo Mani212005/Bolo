@@ -523,6 +523,13 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
         std::thread::spawn(crate::vision::prewarm);
     }
     let events = EventHub::spawn(cfg.pill.clone());
+    events.attach_live(crate::live::Live::spawn(
+        events.clone(),
+        crate::live::locate(),
+    ));
+    if cfg.pill.live_words && cfg.pill.style != PillStyle::Hidden {
+        events.ask_live_permission();
+    }
     let shared = Arc::new(Mutex::new(Shared {
         phase: Phase::Idle,
         control_tx: None,
@@ -616,7 +623,7 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                             &vad_cfg,
                             info.sample_rate,
                             vad_cfg.auto_endpoint,
-                            &|rms, speech| events.publish_level(rms, speech),
+                            &|chunk, speech| events.hear(chunk, speech),
                             &mut |samples| checkpoint.append(samples),
                             res,
                         ),
@@ -626,7 +633,7 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                             &vad_cfg,
                             info.sample_rate,
                             vad_cfg.auto_endpoint,
-                            &|rms, speech| events.publish_level(rms, speech),
+                            &|chunk, speech| events.hear(chunk, speech),
                             &mut |samples| checkpoint.append(samples),
                         ),
                     };
@@ -1731,29 +1738,20 @@ pub(crate) fn toggle(
     })
 }
 
-/// `pill-style small|large|hidden` and `pill-idle on|off`: save to config.toml
+/// `pill-style small|large|hidden`, `pill-idle` and `pill-words on|off`: save to config.toml
 /// and tell the pill, which applies it live.
 fn pill_command(cmd: &str, shared: &Arc<Mutex<Shared>>, config_path: &Path) -> String {
     let mut words = cmd.split_whitespace();
     let name = words.next().unwrap_or_default();
     let arg = words.next();
-    let saved = match (name, arg) {
-        ("pill-style", Some(value)) => match PillStyle::parse(value) {
-            Some(style) => {
-                crate::pill::save_settings(config_path, &hub_of(shared), Some(style), None)
-            }
-            None => return "err usage: pill-style small|large|hidden".to_string(),
-        },
-        ("pill-idle", Some("on")) => {
-            crate::pill::save_settings(config_path, &hub_of(shared), None, Some(true))
-        }
-        ("pill-idle", Some("off")) => {
-            crate::pill::save_settings(config_path, &hub_of(shared), None, Some(false))
-        }
-        ("pill-style", None) => return "err usage: pill-style small|large|hidden".to_string(),
-        _ => return "err usage: pill-idle on|off".to_string(),
+    let change = match crate::pill::change(name, arg) {
+        Ok(change) => change,
+        Err(usage) => return format!("err {usage}"),
     };
-    match saved {
+    match crate::pill::save_settings(config_path, &hub_of(shared), &change) {
+        Ok(pill) if change.live_words.is_some() => {
+            format!("ok words {}", if pill.live_words { "on" } else { "off" })
+        }
         Ok(pill) => format!(
             "ok pill {} idle {}",
             pill.style.as_str(),
@@ -2024,7 +2022,10 @@ fn handle_client_with(
             }
             return Ok(());
         }
-        cmd if cmd.starts_with("pill-style") || cmd.starts_with("pill-idle") => {
+        cmd if ["pill-style", "pill-idle", "pill-words"]
+            .iter()
+            .any(|c| cmd.starts_with(c)) =>
+        {
             pill_command(cmd, shared, config_path)
         }
         "quit" => {
@@ -3183,7 +3184,7 @@ mod tests {
         assert_eq!(reply, "ok pill large idle on");
         assert_eq!(
             next(&events),
-            json!({ "type": "config", "style": "large", "show_idle": true })
+            json!({ "type": "config", "style": "large", "show_idle": true, "live_words": true })
         );
         assert_eq!(hub.pill().style, PillStyle::Large);
         let saved = Config::load(&path).unwrap();
@@ -3213,7 +3214,7 @@ mod tests {
         assert_eq!(reply, "ok pill large idle off");
         assert_eq!(
             next(&events),
-            json!({ "type": "config", "style": "large", "show_idle": false })
+            json!({ "type": "config", "style": "large", "show_idle": false, "live_words": true })
         );
         assert!(!Config::load(&path).unwrap().pill.show_when_idle);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

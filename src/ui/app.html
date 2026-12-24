@@ -1238,6 +1238,16 @@
             <span class="toggle-slider"></span>
           </label>
         </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label">Live words</div>
+            <div class="setting-desc">Show your words in the pill while you speak. A preview only; the audio stays on this Mac</div>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="settingPillWords">
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
         <p class="pill-note" id="pillNote"></p>
       </div>
 
@@ -1476,6 +1486,7 @@
     notifications: true,
     pill_style: "small",
     pill_show_when_idle: true,
+    pill_live_words: true,
     pill_supported: true,
     provider: "groq",
     model: "small.en",
@@ -1546,6 +1557,7 @@
       // The pill's own menu and `bolo pill-style` change these too.
       state.pill_style = data.pill_style;
       state.pill_show_when_idle = data.pill_show_when_idle;
+      state.pill_live_words = data.pill_live_words;
       renderPillCard();
       renderPermissionProblems(data.permission_problems);
       updateStatusUI();
@@ -2268,6 +2280,8 @@
     });
     $("settingPillIdle").checked = state.pill_show_when_idle !== false;
     $("settingPillIdle").disabled = !state.pill_supported || state.pill_style === "hidden";
+    $("settingPillWords").checked = state.pill_live_words !== false;
+    $("settingPillWords").disabled = $("settingPillIdle").disabled;
     $("pillNote").textContent = !state.pill_supported
       ? "The on-screen indicator is macOS only for now. Bolo uses the start sound and notification banners on this system."
       : state.pill_style === "hidden"
@@ -2276,7 +2290,7 @@
   }
 
   async function savePill(change) {
-    const previous = { pill_style: state.pill_style, pill_show_when_idle: state.pill_show_when_idle };
+    const previous = { pill_style: state.pill_style, pill_show_when_idle: state.pill_show_when_idle, pill_live_words: state.pill_live_words };
     Object.assign(state, change);
     renderPillCard();
     try {
@@ -2302,6 +2316,7 @@
     };
   });
   $("settingPillIdle").onchange = () => savePill({ pill_show_when_idle: $("settingPillIdle").checked });
+  $("settingPillWords").onchange = () => savePill({ pill_live_words: $("settingPillWords").checked });
 
   // Config Changes
   async function saveConfig() {
