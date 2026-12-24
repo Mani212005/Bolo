@@ -38,7 +38,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigati
         window.delegate = self
         window.minSize = NSSize(width: 460, height: 550)
 
-        // WebKit Configuration with audio/media enablement
         let config = WKWebViewConfiguration()
         config.mediaTypesRequiringUserActionForPlayback = []
         let prefs = WKWebpagePreferences()

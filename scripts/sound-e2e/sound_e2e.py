@@ -183,7 +183,6 @@ def scenario_normal(bolo):
         check(d.wait_ready(), "private daemon is up")
         check(d.wait_for(r"\[sound\] output", 0, 5) is not None, "the output stream opened at startup")
 
-        # 1. Control+Space: start cue.
         mark = len(d.lines())
         check(d.command("toggle") == "ok recording", "toggle starts a recording")
         line = d.wait_for(r"\[sound\] start cue", mark)
@@ -193,7 +192,6 @@ def scenario_normal(bolo):
             check(cue_ms(line) < MAX_MS, f"start cue reached the speaker in under {MAX_MS:.0f} ms")
         time.sleep(1.0)  # past the 800 ms double-tap debounce
 
-        # 2. Screenshot: cue the moment the frame is grabbed, before processing.
         mark = len(d.lines())
         check(d.command("capture") == "ok capturing", "capture starts")
         line = d.wait_for(r"\[sound\] capture cue", mark)
@@ -213,13 +211,11 @@ def scenario_normal(bolo):
             frame_ms = float(re.search(r"frame_ms=(\d+)", frame).group(1))
             check(cue_ms(line) - frame_ms < MAX_MS, "cue reached the speaker within 30 ms of the frame being grabbed")
 
-        # 3. Stopping is silent.
         mark = len(d.lines())
         check(d.command("toggle") == "ok stopping", "toggle stops the recording")
         check(wait_idle(d), "the session ended")
         check(not any("[sound]" in l and "cue" in l for l in d.since(mark)), "stopping plays no cue")
 
-        # 4. Sounds on/off applies live.
         status, reply = d.post("/api/config", {"sounds": False})
         check(status == 200 and reply.get("needs_restart") is False, "sounds off saves without a restart")
         mark = len(d.lines())
