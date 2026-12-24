@@ -536,7 +536,7 @@ mod tests {
         .unwrap();
         let final_text = |wav: &[u8]| {
             let start = Instant::now();
-            let text = runtime.block_on(stt.transcribe(wav.to_vec())).unwrap().text;
+            let text = runtime.block_on(stt.transcribe(wav)).unwrap().text;
             (text, start.elapsed().as_millis())
         };
         let hub = EventHub::spawn(PillConfig {
