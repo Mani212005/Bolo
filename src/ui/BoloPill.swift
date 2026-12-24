@@ -586,6 +586,170 @@ final class PillLayer: CALayer {
 
 // MARK: - Window
 
+// MARK: - Words at the text cursor
+
+/// Where the daemon found the user's text cursor (a `place` event), in points from the
+/// top left of the main screen.
+struct CursorSpot: Equatable {
+    var caret: CGRect
+    var left: CGFloat  // where later lines begin
+    var right: CGFloat
+    var bottom: CGFloat
+    var pitch: CGFloat
+    var fontSize: CGFloat
+    var light: Bool?  // the app writes light text on dark; nil when it does not say
+    var hint: Bool  // the field is empty and its grey hint has to be covered
+
+    init?(_ event: [String: Any]) {
+        func number(_ key: String) -> CGFloat? { (event[key] as? Double).map { CGFloat($0) } }
+        guard let x = number("x"), let y = number("y"), let height = number("height"),
+            let left = number("left"), let right = number("right"), let bottom = number("bottom"),
+            let pitch = number("pitch"), let fontSize = number("font_size"), pitch > 0, right > left
+        else { return nil }
+        caret = CGRect(x: x, y: y, width: 0, height: height)
+        (self.left, self.right, self.bottom) = (left, right, bottom)
+        (self.pitch, self.fontSize) = (pitch, fontSize)
+        light = event["light"] as? Bool
+        hint = (event["hint"] as? Bool) ?? false
+    }
+
+    var top: CGFloat { caret.midY - pitch / 2 }
+    /// Where the window begins: windows sit on whole points, or the text in them shifts.
+    var windowTop: CGFloat { top.rounded(.down) }
+    /// The lines that fit from the cursor to the end of the field. The field does not grow for
+    /// words it does not have, and what is below it must stay readable.
+    var rows: Int { max(1, Int((bottom - top + 2) / pitch)) }
+    var font: NSFont { .systemFont(ofSize: fontSize) }
+}
+
+/// The live words laid out to continue the user's text.
+struct CursorWords: Equatable {
+    private(set) var lines: [String] = []
+    /// Words left out at the start because the field is full. Kept from one update to the next,
+    /// so that the text does not shift with every word.
+    private var cut = 0
+
+    mutating func show(_ text: String, at spot: CursorSpot) {
+        let words = text.split(separator: " ")
+        func laidOut(_ cut: Int) -> [String] {
+            let rest = words.dropFirst(cut).joined(separator: " ")
+            return CursorWords.wrapped(cut > 0 ? "\u{2026} " + rest : rest, at: spot)
+        }
+        if cut >= words.count || laidOut(0).count <= spot.rows { cut = 0 }
+        lines = laidOut(cut)
+        guard lines.count > spot.rows else { return }
+        // Make room for more than the next word.
+        let half = (spot.right - (spot.rows == 1 ? spot.caret.minX : spot.left)) / 2
+        repeat {
+            cut += 1
+            lines = laidOut(cut)
+        } while cut < words.count - 1
+            && (lines.count > spot.rows
+                || lines.count == spot.rows && CursorWords.width(lines[spot.rows - 1], spot.font) > half)
+        lines = Array(lines.prefix(spot.rows))
+    }
+
+    static func width(_ text: String, _ font: NSFont) -> CGFloat {
+        (text as NSString).size(withAttributes: [.font: font]).width
+    }
+
+    /// `text` in lines, the first of which begins at the cursor. It is empty when not even one
+    /// word fits there.
+    static func wrapped(_ text: String, at spot: CursorSpot) -> [String] {
+        let whole = text as NSString
+        let typesetter = CTTypesetterCreateWithAttributedString(
+            NSAttributedString(string: text, attributes: [.font: spot.font]))
+        var lines: [String] = []
+        var start = 0
+        while start < whole.length {
+            let first = lines.isEmpty
+            let room = spot.right - (first ? spot.caret.minX : spot.left)
+            let count = max(1, CTTypesetterSuggestLineBreak(typesetter, start, Double(room)))
+            let end = start + count
+            let insideWord = end < whole.length && whole.character(at: end - 1) != 32
+            if first && insideWord && spot.caret.minX > spot.left {
+                lines.append("")
+                continue
+            }
+            lines.append(whole.substring(with: NSRange(location: start, length: count)).trimmingCharacters(in: .whitespaces))
+            start = end
+        }
+        return lines
+    }
+}
+
+/// Draws the words in grey over the user's app. The app does not know about them.
+final class CursorView: NSView {
+    var spot: CursorSpot?
+    var words = CursorWords()
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let spot = spot else { return }
+        let light = spot.light ?? (effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua)
+        if spot.hint {
+            // No app says what colour its field is; most are nearly black or white. The app's
+            // own blinking cursor stays in sight.
+            NSColor(white: light ? 0.055 : 1, alpha: 1).setFill()
+            NSRect(x: 1, y: 0, width: bounds.width - 1, height: bounds.height).fill()
+        }
+        let font = spot.font
+        let grey = NSColor(white: light ? 0.62 : 0.45, alpha: 1)
+        // The baseline of the user's own line, on a whole point like the text of the apps.
+        let glyphs = font.ascender.rounded() - font.descender.rounded()
+        let baseline = spot.caret.midY - spot.windowTop - glyphs / 2 + font.ascender.rounded()
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)  // the view counts from the top
+        for (i, text) in words.lines.enumerated() {
+            // Exact baselines: letters of another script must not push the line down.
+            let line = CTLineCreateWithAttributedString(
+                NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: grey]))
+            ctx.textPosition = CGPoint(
+                x: i == 0 ? spot.caret.minX - spot.left : 0, y: baseline + CGFloat(i) * spot.pitch)
+            CTLineDraw(line, ctx)
+        }
+    }
+}
+
+/// The window for `CursorView`. It takes no clicks and no keys.
+final class CursorOverlay {
+    private let panel: NSPanel
+    private let view = CursorView()
+
+    init() {
+        panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isFloatingPanel = true  // under menus, over the app
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.hidesOnDeactivate = false
+        panel.ignoresMouseEvents = true
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.animationBehavior = .none
+        panel.isReleasedWhenClosed = false
+        panel.sharingType = .none  // like the pill
+        panel.contentView = view
+    }
+
+    func show(_ words: CursorWords, at spot: CursorSpot) {
+        let rows = CGFloat(spot.hint ? spot.rows : words.lines.count)
+        let size = NSSize(width: spot.right - spot.left, height: ceil(rows * spot.pitch + 1))
+        let screenTop = NSScreen.screens.first?.frame.maxY ?? 0
+        let frame = NSRect(origin: NSPoint(x: spot.left, y: screenTop - spot.windowTop - size.height), size: size)
+        if view.spot != spot || view.words != words {
+            view.spot = spot
+            view.words = words
+            view.needsDisplay = true
+        }
+        if panel.frame != frame { panel.setFrame(frame, display: true) }
+        if !panel.isVisible { panel.orderFrontRegardless() }
+    }
+
+    func hide() {
+        if panel.isVisible { panel.orderOut(nil) }
+    }
+}
+
 final class PillPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
@@ -911,6 +1075,15 @@ final class PillController {
     private var liveWords = true
     private var said = ""
     private var words = Words()
+    /// Where the words are shown: in the pill, at the text cursor, or nowhere for the moment
+    /// because the user is typing, clicking or scrolling.
+    private enum Place: Equatable { case pill, cursor(CursorSpot), moving }
+    private var place = Place.pill
+    private var movingTimer: Timer?
+    private let overlay = CursorOverlay()
+    private var cursorWords = CursorWords()
+    private var pointerMonitor: Any?
+    private var movedAt = Date.distantPast
     private var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     private var pressedButton: PillButton?
 
@@ -996,10 +1169,19 @@ final class PillController {
         case "phase":
             setPhase(event["phase"] as? String ?? "idle")
         case "words":
-            guard daemonPhase == .recording, liveWords else { return }
-            said = event["text"] as? String ?? ""
-            words.show(said, width: wordsTextWidth(style))
+            let text = event["text"] as? String ?? ""
+            // None any more: the final text is about to take their place.
+            if text.isEmpty { words = Words() }
+            guard text.isEmpty || daemonPhase == .recording || daemonPhase == .paused, liveWords else { return }
+            said = text
+            if !text.isEmpty { words.show(said, width: wordsTextWidth(style)) }
             render()
+        case "place":
+            switch event["at"] as? String {
+            case "cursor": setPlace(CursorSpot(event).map { .cursor($0) } ?? .pill)
+            case "moving": setPlace(.moving)
+            default: setPlace(.pill)
+            }
         case "level":
             guard daemonPhase == .recording else { return }
             let raw = CGFloat((event["rms"] as? Double) ?? 0)
@@ -1049,6 +1231,7 @@ final class PillController {
             holdTimer?.invalidate()
             said = ""
             words = Words()
+            setPlace(.pill)
             levels = [Level](repeating: Level(value: 0, speech: false), count: largeBarCount)
             elapsedBase = 0
             segmentStart = now
@@ -1060,6 +1243,51 @@ final class PillController {
             segmentStart = nil
         }
         render()
+    }
+
+    /// Takes the words to another place.
+    private func setPlace(_ new: Place) {
+        movingTimer?.invalidate()
+        if new == .pill || place == .pill { cursorWords = CursorWords() }
+        place = new
+        if new == .moving {
+            // Still typing: the words are in the pill until the cursor rests.
+            movingTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: false) { [weak self] _ in
+                self?.setPlace(.pill)
+            }
+        }
+        watchPointer(new != .pill)
+        render()
+    }
+
+    /// Words drawn over an app must not stay behind when it scrolls or the user clicks elsewhere.
+    /// The daemon sees the keys; the pointer is seen here, and only while there are such words.
+    private func watchPointer(_ on: Bool) {
+        if on && pointerMonitor == nil {
+            pointerMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .scrollWheel]) {
+                [weak self] _ in self?.pointerMoved()
+            }
+        } else if !on, let monitor = pointerMonitor {
+            NSEvent.removeMonitor(monitor)
+            pointerMonitor = nil
+        }
+    }
+
+    private func pointerMoved() {
+        if place != .moving { setPlace(.moving) }
+        // A scroll is a stream of events; the daemon waits for a rest anyway.
+        guard Date().timeIntervalSince(movedAt) > 0.05 else { return }
+        movedAt = Date()
+        send("moved")
+    }
+
+    private func drawAtCursor() {
+        guard case .cursor(let spot) = place, hold == nil, liveWords, style != .hidden, daemonPhase != .idle, !said.isEmpty else {
+            overlay.hide()
+            return
+        }
+        cursorWords.show(said, at: spot)
+        overlay.show(cursorWords, at: spot)
     }
 
     private func elapsed() -> TimeInterval {
@@ -1077,7 +1305,7 @@ final class PillController {
             guard showIdle else { return nil }
             a = PillAppearance(state: .idle, hover: hover)
         } else {
-            a = PillAppearance(state: daemonPhase, levels: levels, words: words)
+            a = PillAppearance(state: daemonPhase, levels: levels, words: place == .pill ? words : Words())
         }
         a.style = style
         a.elapsed = elapsed()
@@ -1126,6 +1354,7 @@ final class PillController {
     }
 
     private func render() {
+        drawAtCursor()
         syncHover()
         guard let a = appearance() else {
             panel.orderOut(nil)
@@ -1642,6 +1871,42 @@ func runSelfTest() -> Bool {
         expect(rect(b.words.frame, inside: b.bounds) && !b.bars.contains { !$0.isHidden && $0.frame.intersects(b.words.frame) }, "\(style): the words sit inside the pill, clear of the meter")
         expect(!layer(pill(long.words, .transcribing)).words.isHidden, "\(style): the words stay while the final text is made")
         expect(layer(pill(long.words, .done)).words.isHidden, "\(style): the result replaces them")
+    }
+
+    // Words at the text cursor.
+    func spot(x: Double, bottom: Double = 499) -> CursorSpot {
+        CursorSpot([
+            "x": x, "y": 452.0, "height": 17.0, "left": 265.0, "right": 835.0, "bottom": bottom,
+            "pitch": 23.0, "font_size": 14.0, "light": true, "hint": false,
+        ])!
+    }
+    expect(CursorSpot(["x": 1.0]) == nil, "half a position is none")
+    expect(spot(x: 342).rows == 2 && spot(x: 342, bottom: 470).rows == 1, "only the lines inside the field are used")
+    var atCursor = CursorWords()
+    atCursor.show("so I was thinking", at: spot(x: 342))
+    expect(atCursor.lines == ["so I was thinking"], "a few words stay on the user's line")
+    atCursor.show("incomprehensibly so", at: spot(x: 800))
+    expect(atCursor.lines == ["", "incomprehensibly so"], "a word that does not fit after the user's text goes to the next line")
+    for text in [sentence, "कृपया कल की मीटिंग का समय बदलकर शाम पाँच बजे कर दीजिए। "] {
+        for (x, bottom) in [(342.0, 499.0), (265.0, 499.0), (600.0, 470.0), (342.0, 700.0)] {
+            let there = spot(x: x, bottom: bottom)
+            var growing = CursorWords()
+            var shifts = 0
+            let all = String(repeating: text, count: 8).split(separator: " ").map(String.init)
+            for n in 1...all.count {
+                let before = growing.lines.first
+                growing.show(all.prefix(n).joined(separator: " "), at: there)
+                if let before = before, n > 1, growing.lines.first?.hasPrefix(before) == false { shifts += 1 }
+                let fits = growing.lines.enumerated().allSatisfy {
+                    CursorWords.width($0.element, there.font) <= there.right - ($0.offset == 0 ? there.caret.minX : there.left) + 0.5
+                }
+                guard growing.lines.count <= there.rows, fits, growing.lines.last?.hasSuffix(all[n - 1]) == true else {
+                    expect(false, "words at the cursor stay inside the field and end with the newest (\(n) words at \(Int(x)))")
+                    break
+                }
+            }
+            expect(shifts < all.count / 3, "a full field does not shift with every word (\(shifts) of \(all.count))")
+        }
     }
 
     // Remembered position.

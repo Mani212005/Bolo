@@ -24,7 +24,7 @@ use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-type CfRef = *const c_void;
+pub(super) type CfRef = *const c_void;
 
 /// How long a check waits for the apps to answer.
 const ANSWER: Duration = Duration::from_micros(2500);
@@ -227,7 +227,7 @@ fn ask<T: Send + 'static>(question: impl FnOnce() -> Option<T> + Send + 'static)
 
 /// The user is waiting for this thread: a busy Mac should run it before
 /// background work, or a check of 0.2 ms can take 10.
-fn run_first() {
+pub(super) fn run_first() {
     const USER_INTERACTIVE: u32 = 0x21;
     unsafe { pthread_set_qos_class_self_np(USER_INTERACTIVE, 0) };
 }
@@ -276,19 +276,19 @@ pub fn front_pid() -> Option<i32> {
 
 /// An owned Core Foundation reference.
 #[derive(Debug)]
-struct Cf(CfRef);
+pub(super) struct Cf(pub(super) CfRef);
 
 // SAFETY: Core Foundation objects are reference counted atomically, and an
 // AXUIElement is an immutable token that any thread may use.
 unsafe impl Send for Cf {}
 
 impl Cf {
-    fn new(created: CfRef) -> Option<Self> {
+    pub(super) fn new(created: CfRef) -> Option<Self> {
         // Not `then_some`: that would build, and so release, a null reference.
         (!created.is_null()).then(|| Self(created))
     }
 
-    fn string(s: &std::ffi::CStr) -> Option<Self> {
+    pub(super) fn string(s: &std::ffi::CStr) -> Option<Self> {
         const UTF8: u32 = 0x0800_0100;
         Self::new(unsafe { CFStringCreateWithCString(std::ptr::null(), s.as_ptr(), UTF8) })
     }
@@ -302,7 +302,7 @@ impl Drop for Cf {
 
 /// An accessibility element. Two references to the same window are equal.
 #[derive(Debug)]
-struct AxElement(Cf);
+pub(super) struct AxElement(pub(super) Cf);
 
 impl PartialEq for AxElement {
     fn eq(&self, other: &Self) -> bool {
@@ -312,7 +312,7 @@ impl PartialEq for AxElement {
 
 /// Copies an element attribute. The error code is not enough to go by: for an
 /// app without a focused control macOS returns both "no value" and the value.
-fn element_attribute(of: &Cf, name: &std::ffi::CStr) -> Option<AxElement> {
+pub(super) fn element_attribute(of: &Cf, name: &std::ffi::CStr) -> Option<AxElement> {
     let name = Cf::string(name)?;
     let mut value: CfRef = std::ptr::null();
     unsafe { AXUIElementCopyAttributeValue(of.0, name.0, &mut value) };
@@ -327,7 +327,7 @@ fn focused_window(pid: i32) -> Option<AxElement> {
 
 /// The app that has the keyboard. No timeout is set here: on the system-wide
 /// element it would apply to every accessibility call of the process.
-fn keyboard_pid() -> Option<i32> {
+pub(super) fn keyboard_pid() -> Option<i32> {
     let system = Cf::new(unsafe { AXUIElementCreateSystemWide() })?;
     let app = element_attribute(&system, c"AXFocusedApplication")?;
     let mut pid = 0;

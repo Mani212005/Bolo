@@ -1,6 +1,7 @@
 mod audio;
 mod config;
 mod config_edit;
+mod cursor;
 mod daemon;
 mod daemon_log;
 mod enhance;

@@ -110,6 +110,8 @@ class Daemon:
         if insert_library:
             env["DYLD_INSERT_LIBRARIES"] = insert_library
 
+        extra = self.prepare(bin_dir, venv, env)
+
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
@@ -123,6 +125,7 @@ class Daemon:
             (r'^style = "\w+"', 'style = "hidden"'),
             (r"^port = \d+", f"port = {port}"),
             (r"(?s)(\[vision\]\n.*?)enabled = true", r"\1enabled = false"),
+            *extra,
         ):
             cfg = re.sub(pattern, value, cfg, count=1, flags=re.M)
         # The scratch app counts as a terminal for the long dictation only: a short one is
@@ -142,6 +145,10 @@ class Daemon:
         self.wait(lambda: self.connects(), 30, "the daemon to start")
         self.stream = self.connect("subscribe")
         threading.Thread(target=self.read_events, daemon=True).start()
+
+    def prepare(self, bin_dir, venv, env):
+        """For checks that need more: puts it in place and returns further config changes."""
+        return []
 
     def connect(self, command):
         c = socket.socket(socket.AF_UNIX)

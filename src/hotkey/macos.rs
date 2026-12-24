@@ -38,6 +38,7 @@ const K_CG_KEYBOARD_EVENT_AUTOREPEAT: u32 = 49;
 const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 
 // Modifier Flag Masks (CoreGraphics)
+const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x00020000; // Shift (1 << 17)
 const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x00040000; // Control (1 << 18)
 const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x00080000; // Option / Alt (1 << 19)
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x00100000; // Command / Meta (1 << 20)
@@ -92,6 +93,8 @@ struct TapContext {
     port: CFMachPortRef,
     /// Touched only on the tap's own run-loop thread.
     hold: Cell<ControlHold>,
+    /// Bolo took the Cmd+V that is held down.
+    paste_taken: Cell<bool>,
 }
 
 /// What a pointer move does while Control may be held.
@@ -222,6 +225,13 @@ pub(crate) fn match_hotkey(keycode: i64, flags: u64, autorepeat: i64) -> Option<
     } else {
         None
     }
+}
+
+/// Cmd+V and nothing more: with other keys it means something else.
+fn is_paste(keycode: i64, flags: u64) -> bool {
+    let others =
+        K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_ALTERNATE | K_CG_EVENT_FLAG_MASK_SHIFT;
+    keycode == KEY_V && flags & K_CG_EVENT_FLAG_MASK_COMMAND != 0 && flags & others == 0
 }
 
 /// Who takes the hotkeys off the keyboard, so that they do not also type into
@@ -456,6 +466,17 @@ unsafe extern "C" fn event_tap_callback(
             (ctx.callback)(cmd);
             return std::ptr::null_mut();
         }
+        if ctx.keys == Keys::Tap && is_paste(keycode, flags) {
+            // Held down, the key repeats: only its first press counts.
+            if autorepeat != 0 && ctx.paste_taken.get() {
+                return std::ptr::null_mut();
+            }
+            ctx.paste_taken.set((ctx.callback)("paste"));
+            if ctx.paste_taken.get() {
+                return std::ptr::null_mut();
+            }
+        }
+        (ctx.callback)("key");
     }
 
     event
@@ -516,6 +537,7 @@ fn run_tap(options: u32, keys: Keys, callback: &Callback) -> bool {
             keys,
             port: std::ptr::null_mut(),
             hold: Cell::new(ControlHold::default()),
+            paste_taken: Cell::new(false),
         }));
         let port = CGEventTapCreate(
             K_CG_SESSION_EVENT_TAP,
@@ -795,6 +817,21 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_plain_cmd_v_is_a_paste() {
+        let cmd = K_CG_EVENT_FLAG_MASK_COMMAND;
+        assert!(is_paste(KEY_V, cmd));
+        assert!(!is_paste(KEY_V, 0));
+        assert!(!is_paste(KEY_P, cmd));
+        for other in [
+            K_CG_EVENT_FLAG_MASK_SHIFT,
+            K_CG_EVENT_FLAG_MASK_ALTERNATE,
+            K_CG_EVENT_FLAG_MASK_CONTROL,
+        ] {
+            assert!(!is_paste(KEY_V, cmd | other));
+        }
+    }
 
     #[test]
     fn test_hotkey_matching_and_swallowing() {
