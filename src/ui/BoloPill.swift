@@ -65,10 +65,29 @@ struct PillAppearance {
     var elapsed: TimeInterval = 0  // Large: recording time so far
     var reduceMotion = false  // System Settings > Accessibility > Display > Reduce motion
     var pressed: PillButton?  // Large: the button under the pointer while the mouse is down
+    var words = Words()  // the live words, while recording and transcribing
 
     /// The big panel is only for live states; the idle handle and results stay compact.
     var isLarge: Bool {
-        style == .large && (state == .recording || state == .paused || state == .transcribing)
+        style == .large && isLive
+    }
+    var isLive: Bool { state == .recording || state == .paused || state == .transcribing }
+    var showsWords: Bool { isLive && !words.lines.isEmpty }
+}
+
+/// The live words as the pill shows them: the last few lines of what was said so far.
+struct Words: Equatable {
+    static let maxRows = 4
+    var lines: [String] = []
+    var more = false  // earlier lines are out of sight
+    var rows = 0  // room for this many lines; it only grows during a dictation, so the pill never jumps back
+
+    /// Breaks `text` at `width`. Breaking from the start keeps finished lines as they are.
+    mutating func show(_ text: String, width: CGFloat) {
+        let all = wrapped(text, width: width)
+        lines = Array(all.suffix(Words.maxRows))
+        more = all.count > lines.count
+        rows = max(rows, lines.count)
     }
 }
 
@@ -124,6 +143,13 @@ let largeSize = CGSize(width: 300, height: 84)
 let largeBarCount = 45
 let largeWave = CGRect(x: 16, y: 38, width: 268, height: 36)
 let largeRow = CGRect(x: 16, y: 8, width: 268, height: 24)
+/// The live words sit above the meter, which stays where it was: a width of their own for
+/// Small, the panel's width for Large.
+let wordsWidth: CGFloat = 340
+let wordsMargin: CGFloat = 18
+let wordsTop: CGFloat = 11
+let wordsRow: CGFloat = 19
+let wordsFont = NSFont.systemFont(ofSize: 13)
 let timerFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
 let labelFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
 
@@ -156,6 +182,25 @@ func glyph(_ name: String, points: CGFloat, hex: UInt32) -> CGImage? {
 
 func textWidth(_ text: String) -> CGFloat {
     ceil((text as NSString).size(withAttributes: [.font: labelFont]).width)
+}
+
+func wordsTextWidth(_ style: PillStyle) -> CGFloat {
+    (style == .large ? largeSize.width : wordsWidth) - 2 * wordsMargin
+}
+
+/// `text` in lines of at most `width`, broken between words.
+func wrapped(_ text: String, width: CGFloat) -> [String] {
+    let whole = NSAttributedString(string: text, attributes: [.font: wordsFont])
+    let typesetter = CTTypesetterCreateWithAttributedString(whole)
+    var lines: [String] = []
+    var start = 0
+    while start < whole.length {
+        let count = max(1, CTTypesetterSuggestLineBreak(typesetter, start, Double(width)))
+        let line = (text as NSString).substring(with: NSRange(location: start, length: count))
+        lines.append(line.trimmingCharacters(in: .whitespacesAndNewlines))
+        start += count
+    }
+    return lines
 }
 
 /// Recording time as a clock: 0:07, 12:34, 1:02:03.
@@ -247,6 +292,33 @@ final class ButtonLayer: CALayer {
     }
 }
 
+/// The live words, dim: they are a preview, not the result.
+final class WordsLayer: CALayer {
+    private var words = Words()
+
+    func configure(_ new: Words, scale: CGFloat) {
+        guard new != words || contentsScale != scale || contents == nil else { return }
+        words = new
+        contentsScale = scale
+        setNeedsDisplay()
+        displayIfNeeded()
+    }
+
+    override func draw(in ctx: CGContext) {
+        ctx.textMatrix = .identity
+        for (i, text) in words.lines.enumerated() {
+            // The oldest line fades when there is more above it.
+            let alpha: CGFloat = words.more && i == 0 ? 0.3 : 0.62
+            let line = CTLineCreateWithAttributedString(
+                NSAttributedString(
+                    string: text, attributes: [.font: wordsFont, .foregroundColor: NSColor(white: 1, alpha: alpha)]))
+            // Fixed baselines: a script with taller letters must not move the other lines.
+            ctx.textPosition = CGPoint(x: 0, y: bounds.height - CGFloat(i) * wordsRow - 14)
+            CTLineDraw(line, ctx)
+        }
+    }
+}
+
 /// Layer tree for the pill. The same tree is shown on screen and rendered to PNG.
 final class PillLayer: CALayer {
     let background = CALayer()
@@ -256,6 +328,7 @@ final class PillLayer: CALayer {
     var bars: [CALayer] = []
     let pauseButton = ButtonLayer()
     let stopButton = ButtonLayer()
+    let words = WordsLayer()
     private(set) var shown: PillState?
     private enum Motion { case none, wave, fade }
     private var motion = Motion.none
@@ -280,6 +353,7 @@ final class PillLayer: CALayer {
         }
         addSublayer(pauseButton)
         addSublayer(stopButton)
+        addSublayer(words)
     }
     override init(layer: Any) { super.init(layer: layer) }
     required init?(coder: NSCoder) { fatalError() }
@@ -287,6 +361,15 @@ final class PillLayer: CALayer {
     /// The pill is exactly as big as what it shows, so nothing transparent
     /// around it can intercept clicks meant for the app underneath.
     static func size(for a: PillAppearance) -> CGSize {
+        let size = meterSize(for: a)
+        guard a.showsWords else { return size }
+        return CGSize(
+            width: max(size.width, a.style == .large ? 0 : wordsWidth),
+            height: size.height + CGFloat(a.words.rows) * wordsRow + wordsTop)
+    }
+
+    /// The pill without live words. With them this part keeps its place, bottom center.
+    static func meterSize(for a: PillAppearance) -> CGSize {
         if a.isLarge { return largeSize }
         switch a.state {
         case .idle:
@@ -304,7 +387,8 @@ final class PillLayer: CALayer {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
-        let size = bounds.size
+        let size = PillLayer.meterSize(for: a)
+        let left = (bounds.width - size.width) / 2
         let midY = size.height / 2
         let isHandle = a.state == .idle && !a.hover
         let large = a.isLarge
@@ -317,7 +401,7 @@ final class PillLayer: CALayer {
 
         // Left slot: recording dot, pause glyph, transcribing dot, or the result / mic glyph.
         let slotY = large ? largeRow.midY : midY
-        let slot = CGRect(x: 14 + (large ? 2 : 0), y: slotY - 4, width: 8, height: 8)
+        let slot = CGRect(x: left + 14 + (large ? 2 : 0), y: slotY - 4, width: 8, height: 8)
         dot.isHidden = !(a.state == .recording || a.state == .transcribing) && !(large && a.state == .paused)
         dot.frame = slot
         dot.backgroundColor = color(
@@ -336,7 +420,7 @@ final class PillLayer: CALayer {
         icon.contents = iconImage
         icon.contentsScale = contentsScale
         if a.state == .paused {
-            icon.frame = CGRect(x: 14 - 1, y: midY - 6, width: 10, height: 12)
+            icon.frame = CGRect(x: left + 14 - 1, y: midY - 6, width: 10, height: 12)
         } else {
             icon.frame = CGRect(x: 14, y: midY - iconSize / 2, width: iconSize, height: iconSize)
         }
@@ -356,7 +440,15 @@ final class PillLayer: CALayer {
             text.frame = CGRect(x: x, y: midY - 8, width: size.width - x - 8, height: 16)
         }
 
-        layoutBars(a, size: size)
+        layoutBars(a, size: size, left: left)
+
+        words.isHidden = !a.showsWords
+        if a.showsWords {
+            words.frame = CGRect(
+                x: wordsMargin, y: size.height, width: bounds.width - 2 * wordsMargin,
+                height: CGFloat(a.words.rows) * wordsRow)
+            words.configure(a.words, scale: contentsScale)
+        }
 
         let buttons = largeButtons(for: a)
         for (layer, button) in [(pauseButton, PillButton.pauseResume), (stopButton, PillButton.stop)] {
@@ -384,12 +476,12 @@ final class PillLayer: CALayer {
         return out
     }
 
-    private func layoutBars(_ a: PillAppearance, size: CGSize) {
+    private func layoutBars(_ a: PillAppearance, size: CGSize, left: CGFloat) {
         let showsBars = a.state == .recording || a.state == .paused || a.state == .transcribing
         let large = a.isLarge
         let count = large ? largeBarCount : barCount
         let total = CGFloat(count) * barWidth + CGFloat(count - 1) * barGap
-        let startX = large ? largeWave.minX + (largeWave.width - total) / 2 : size.width - 14 - total
+        let startX = large ? largeWave.minX + (largeWave.width - total) / 2 : left + size.width - 14 - total
         let midY = large ? largeWave.midY : size.height / 2
         let maxHeight = large ? largeWave.height : pillHeight - 12
         let restingHeight: CGFloat = large ? 14 : 12  // the wave scales this between 0.35x and 1.6x
@@ -731,6 +823,7 @@ func sendCommand(_ command: String) -> String? {
 enum MenuAction: Equatable {
     case style(PillStyle)
     case showWhenIdle(Bool)
+    case liveWords(Bool)
     case resetPosition
     case openDashboard
 }
@@ -742,13 +835,14 @@ struct MenuEntry {
 }
 
 /// The right-click menu, as data: nil is a separator.
-func menuEntries(style: PillStyle, showIdle: Bool) -> [MenuEntry?] {
+func menuEntries(style: PillStyle, showIdle: Bool, liveWords: Bool) -> [MenuEntry?] {
     [
         MenuEntry(title: "Small", checked: style == .small, action: .style(.small)),
         MenuEntry(title: "Large", checked: style == .large, action: .style(.large)),
         MenuEntry(title: "Hidden", checked: style == .hidden, action: .style(.hidden)),
         nil,
         MenuEntry(title: "Show when idle", checked: showIdle, action: .showWhenIdle(!showIdle)),
+        MenuEntry(title: "Live words", checked: liveWords, action: .liveWords(!liveWords)),
         MenuEntry(title: "Reset position", action: .resetPosition),
         nil,
         MenuEntry(title: "Open Bolo dashboard", action: .openDashboard),
@@ -814,6 +908,9 @@ final class PillController {
     private var wasIdle = false
     private var style = PillStyle.small
     private var showIdle = true
+    private var liveWords = true
+    private var said = ""
+    private var words = Words()
     private var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     private var pressedButton: PillButton?
 
@@ -898,6 +995,11 @@ final class PillController {
             render()
         case "phase":
             setPhase(event["phase"] as? String ?? "idle")
+        case "words":
+            guard daemonPhase == .recording, liveWords else { return }
+            said = event["text"] as? String ?? ""
+            words.show(said, width: wordsTextWidth(style))
+            render()
         case "level":
             guard daemonPhase == .recording else { return }
             let raw = CGFloat((event["rms"] as? Double) ?? 0)
@@ -921,10 +1023,14 @@ final class PillController {
         }
     }
 
-    /// `style` and `show_idle`, from `hello` and from live `config` events.
+    /// `style`, `show_idle` and `live_words`, from `hello` and from live `config` events.
     private func applyConfig(_ event: [String: Any]) {
         style = PillStyle(rawValue: event["style"] as? String ?? "") ?? .small
         showIdle = (event["show_idle"] as? Bool) ?? true
+        liveWords = (event["live_words"] as? Bool) ?? false
+        // The width follows the style; switching off clears the words at once.
+        words = Words()
+        if liveWords { words.show(said, width: wordsTextWidth(style)) }
     }
 
     private func setPhase(_ name: String) {
@@ -941,6 +1047,8 @@ final class PillController {
             // zero clock, and show up on the screen the pointer is on.
             hold = nil
             holdTimer?.invalidate()
+            said = ""
+            words = Words()
             levels = [Level](repeating: Level(value: 0, speech: false), count: largeBarCount)
             elapsedBase = 0
             segmentStart = now
@@ -969,7 +1077,7 @@ final class PillController {
             guard showIdle else { return nil }
             a = PillAppearance(state: .idle, hover: hover)
         } else {
-            a = PillAppearance(state: daemonPhase, levels: levels)
+            a = PillAppearance(state: daemonPhase, levels: levels, words: words)
         }
         a.style = style
         a.elapsed = elapsed()
@@ -1197,7 +1305,7 @@ final class PillController {
     private func showMenu(_ event: NSEvent) {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        for entry in menuEntries(style: style, showIdle: showIdle) {
+        for entry in menuEntries(style: style, showIdle: showIdle, liveWords: liveWords) {
             guard let entry = entry else {
                 menu.addItem(.separator())
                 continue
@@ -1211,6 +1319,7 @@ final class PillController {
         switch action {
         case .style(let style): send("pill-style \(style.rawValue)")
         case .showWhenIdle(let on): send("pill-idle \(on ? "on" : "off")")
+        case .liveWords(let on): send("pill-words \(on ? "on" : "off")")
         case .resetPosition:
             if let screen = screen {
                 positions.reset(for: screen)
@@ -1268,7 +1377,7 @@ func renderSnapshots(to directory: String) {
         let result = outcomeAppearance(kind: kind, detail: detail)
         return PillAppearance(state: result.state, label: result.label)
     }
-    let cases: [(String, PillAppearance)] = [
+    var cases: [(String, PillAppearance)] = [
         ("idle", PillAppearance(state: .idle)),
         ("idle-hover", PillAppearance(state: .idle, hover: true)),
         ("recording-speech", PillAppearance(state: .recording, levels: speaking)),
@@ -1298,6 +1407,27 @@ func renderSnapshots(to directory: String) {
         ("large-done-pasted", PillAppearance(state: .done, style: .large, label: "Pasted")),
         ("large-error-no-speech", PillAppearance(state: .error, style: .large, label: "No speech")),
     ]
+    let said = "Please open the project board and move the login task to review, then write a short note for the team that explains why the release moved to Thursday and ask Sam to check the payment page on a phone before lunch. After that we can plan the next week together"
+    let hindi = "कृपया कल की मीटिंग का समय बदलकर शाम पाँच बजे कर दीजिए और सबको बता दीजिए।"
+    for style in [PillStyle.small, .large] {
+        let prefix = style == .large ? "large-words" : "words"
+        func add(_ name: String, _ text: String, _ state: PillState = .recording, reduce: Bool = false) {
+            var words = Words()
+            words.show(text, width: wordsTextWidth(style))
+            cases.append((
+                "\(prefix)-\(name)",
+                PillAppearance(
+                    state: state, style: style, levels: style == .large ? sampleLevels(largeBarCount, speech: true, loudness: 0.9) : speaking,
+                    elapsed: 9, reduceMotion: reduce, words: words)))
+        }
+        add("first", "Please")
+        add("two-lines", String(said.prefix(72)))
+        add("long", said)
+        add("hindi", hindi)
+        add("paused", said, .paused)
+        add("transcribing", said, .transcribing)
+        add("transcribing-reduced-motion", said, .transcribing, reduce: true)
+    }
     try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
     let pad: CGFloat = 12
     var images: [(String, CGImage, CGSize)] = []
@@ -1421,15 +1551,15 @@ func runSelfTest() -> Bool {
     expect(announcement(for: PillAppearance(state: .transcribing)) == "Bolo transcribing", "transcribing is announced")
 
     // The right-click menu.
-    let menu = menuEntries(style: .large, showIdle: true)
+    let menu = menuEntries(style: .large, showIdle: true, liveWords: true)
     let titles = menu.map { $0?.title ?? "-" }
     expect(
-        titles == ["Small", "Large", "Hidden", "-", "Show when idle", "Reset position", "-", "Open Bolo dashboard"],
-        "menu is Small, Large, Hidden, Show when idle, Reset position, Open Bolo dashboard")
-    expect(menu.compactMap { $0 }.filter { $0.checked }.map { $0.title } == ["Large", "Show when idle"], "the menu ticks the current style and idle handle")
-    expect(menuEntries(style: .hidden, showIdle: false).compactMap { $0 }.filter { $0.checked }.map { $0.title } == ["Hidden"], "Hidden and no idle handle tick only Hidden")
+        titles == ["Small", "Large", "Hidden", "-", "Show when idle", "Live words", "Reset position", "-", "Open Bolo dashboard"],
+        "menu is Small, Large, Hidden, Show when idle, Live words, Reset position, Open Bolo dashboard")
+    expect(menu.compactMap { $0 }.filter { $0.checked }.map { $0.title } == ["Large", "Show when idle", "Live words"], "the menu ticks the current style, idle handle and live words")
+    expect(menuEntries(style: .hidden, showIdle: false, liveWords: false).compactMap { $0 }.filter { $0.checked }.map { $0.title } == ["Hidden"], "Hidden and no idle handle tick only Hidden")
     expect(menu.compactMap { $0 }.first { $0.title == "Show when idle" }?.action == .showWhenIdle(false), "choosing a ticked Show when idle turns it off")
-    expect(menuEntries(style: .small, showIdle: false).compactMap { $0 }.first { $0.title == "Show when idle" }?.action == .showWhenIdle(true), "choosing an unticked Show when idle turns it on")
+    expect(menuEntries(style: .small, showIdle: false, liveWords: true).compactMap { $0 }.first { $0.title == "Show when idle" }?.action == .showWhenIdle(true), "choosing an unticked Show when idle turns it on")
 
     // Results and the meter.
     expect(outcomeAppearance(kind: "done", detail: "copied").label == "Copied", "copied result says Copied")
@@ -1478,6 +1608,41 @@ func runSelfTest() -> Bool {
     // Switching state removes what the old state ran.
     waving.apply(PillAppearance(state: .done, style: .large, label: "Pasted"))
     expect(waving.bars.allSatisfy { $0.animation(forKey: "wave") == nil }, "leaving transcribing stops the wave")
+
+    // Live words.
+    let sentence = "Please open the project board and move the login task to review, then write a short note for the team that explains why the release moved. "
+    for style in [PillStyle.small, .large] {
+        let width = wordsTextWidth(style)
+        func words(_ text: String) -> Words { var w = Words(); w.show(text, width: width); return w }
+        func pill(_ w: Words, _ state: PillState = .recording) -> PillAppearance {
+            PillAppearance(state: state, style: style, levels: speaking, words: w)
+        }
+        let one = pill(words("Please"))
+        let long = pill(words(String(repeating: sentence, count: 12)))
+        let bare = PillAppearance(state: .recording, style: style, levels: speaking)
+        expect(PillLayer.size(for: one).width == PillLayer.size(for: long).width, "\(style): one word and many are equally wide")
+        expect(long.words.lines.count == Words.maxRows && long.words.more, "\(style): a long dictation shows its last \(Words.maxRows) lines")
+        expect(PillLayer.size(for: long).height == PillLayer.size(for: pill(words(String(repeating: sentence, count: 90)))).height, "\(style): the pill stops growing")
+        let hindi = "कृपया कल की मीटिंग का समय बदलकर शाम पाँच बजे कर दीजिए और सबको बता दीजिए। "
+        for text in [sentence, hindi, String(repeating: "x", count: 200)] {
+            let lines = wrapped(String(repeating: text, count: 3), width: width)
+            let widest = lines.map { ($0 as NSString).size(withAttributes: [.font: wordsFont]).width }.max() ?? 0
+            expect(widest <= width + 0.5, "\(style): no line is wider than its room")
+        }
+        let start = wrapped(sentence, width: width)
+        expect(wrapped(sentence + sentence, width: width).starts(with: start.dropLast()), "\(style): finished lines stay as they are")
+        var corrected = words(sentence)
+        corrected.show("Please", width: width)
+        expect(corrected.rows == words(sentence).rows, "\(style): a correction does not shrink the pill")
+        // The meter keeps its place on screen, which is measured from the bottom center.
+        let (a, b) = (layer(bare), layer(long))
+        let shift = (b.bounds.width - a.bounds.width) / 2
+        expect(abs(a.dot.frame.minX + shift - b.dot.frame.minX) < 0.01 && a.dot.frame.minY == b.dot.frame.minY, "\(style): the dot stays where it was")
+        expect(abs(a.bars[3].frame.minX + shift - b.bars[3].frame.minX) < 0.01, "\(style): the meter stays where it was")
+        expect(rect(b.words.frame, inside: b.bounds) && !b.bars.contains { !$0.isHidden && $0.frame.intersects(b.words.frame) }, "\(style): the words sit inside the pill, clear of the meter")
+        expect(!layer(pill(long.words, .transcribing)).words.isHidden, "\(style): the words stay while the final text is made")
+        expect(layer(pill(long.words, .done)).words.isHidden, "\(style): the result replaces them")
+    }
 
     // Remembered position.
     let path = NSTemporaryDirectory() + "bolo-pill-selftest-\(getpid()).json"
