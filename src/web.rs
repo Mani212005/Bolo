@@ -370,23 +370,22 @@ pub(crate) fn route(
         return Ok(WebResponse::NotFound);
     }
     if method == "DELETE" && clean_path.starts_with("/api/history") {
-        let id = if !query_str.is_empty() {
+        let param = |key: &str| {
             query_str.split('&').find_map(|pair| {
                 let (k, v) = pair.split_once('=')?;
-                if k == "id" {
-                    Some(v.to_string())
-                } else {
-                    None
-                }
+                (k == key).then(|| percent_decode(v))
             })
-        } else {
+        };
+        let id = param("id").or_else(|| {
             clean_path
                 .strip_prefix("/api/history/")
                 .filter(|s| !s.is_empty())
-                .map(String::from)
-        };
+                .map(percent_decode)
+        });
         if let Some(id) = id {
-            let deleted = crate::userdata::delete_history_item(&id)?;
+            let ts = param("ts").map(|ts| ts.parse::<u64>()).transpose()?;
+            let text = param("text");
+            let deleted = crate::userdata::delete_history_item(&id, ts, text.as_deref())?;
             return Ok(WebResponse::Json(json!({ "ok": true, "deleted": deleted })));
         } else {
             crate::userdata::clear_history()?;

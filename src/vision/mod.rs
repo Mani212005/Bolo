@@ -357,6 +357,14 @@ mod tests {
         Ok(())
     }
 
+    /// Pins a session directory's age. Without it, sessions created back to back
+    /// can share a modification time, and pruning order then follows `read_dir`.
+    fn set_session_age(path: &Path, age_secs: u64) -> Result<()> {
+        std::fs::File::open(path)?
+            .set_modified(SystemTime::now() - Duration::from_secs(age_secs))?;
+        Ok(())
+    }
+
     #[test]
     fn test_prune_sessions_age_and_quota() -> Result<()> {
         let temp_dir = make_test_temp_dir("prune");
@@ -369,17 +377,45 @@ mod tests {
         let big_file = s1.join("context-1.png");
         let data = vec![0u8; 100 * 1024]; // 100 KB
         std::fs::write(&big_file, &data)?;
+        set_session_age(&s1, 8 * 86400)?;
 
         // Session 2: Recent small session
         let s2 = sessions_dir.join("s2");
         std::fs::create_dir(&s2)?;
         std::fs::write(s2.join("context.md"), "recent small")?;
+        set_session_age(&s2, 60)?;
 
-        // Test pruning with max_bytes set to 50 KB (forces s1 deletion since s1 is 100 KB)
+        // s1 is older than the 7-day limit, so the age check removes it before the 50 KB quota runs
         let removed = prune_sessions(&sessions_dir, 7 * 86400, 50 * 1024)?;
         assert_eq!(removed, 1);
         assert!(!s1.exists());
         assert!(s2.exists());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_prune_sessions_quota_drops_the_oldest_session_first() -> Result<()> {
+        let temp_dir = make_test_temp_dir("prune_quota");
+        let sessions_dir = temp_dir.join("sessions");
+        std::fs::create_dir_all(&sessions_dir)?;
+
+        // Both are inside the 7-day window, so only the quota can remove one.
+        let older = sessions_dir.join("older");
+        std::fs::create_dir(&older)?;
+        std::fs::write(older.join("context-1.png"), vec![0u8; 100 * 1024])?;
+        set_session_age(&older, 2 * 3600)?;
+
+        let newer = sessions_dir.join("newer");
+        std::fs::create_dir(&newer)?;
+        std::fs::write(newer.join("context.md"), "recent small")?;
+        set_session_age(&newer, 3600)?;
+
+        let removed = prune_sessions(&sessions_dir, 7 * 86400, 50 * 1024)?;
+        assert_eq!(removed, 1);
+        assert!(!older.exists());
+        assert!(newer.exists());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
         Ok(())
