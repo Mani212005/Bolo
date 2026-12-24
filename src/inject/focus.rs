@@ -15,8 +15,9 @@
 //!    that does not answer is recognised by its on-screen windows instead.
 //!
 //! Questions 2 and 3 wait on other apps, so they run on their own threads.
-//! Noting the window holds up nothing, and a check takes at most [`LIMIT`],
-//! however busy those apps are.
+//! Noting the window holds up nothing, and a check gives up on them after
+//! [`LIMIT`]. Only one that would refuse the paste for want of an answer asks
+//! again, for at most [`PATIENCE`].
 
 use std::cell::OnceCell;
 use std::ffi::c_void;
@@ -26,9 +27,12 @@ use std::time::{Duration, Instant};
 type CfRef = *const c_void;
 
 /// How long a check waits for the apps to answer.
-const ANSWER: Duration = Duration::from_micros(2500);
-/// The longest a whole check may take.
-const LIMIT: Duration = Duration::from_micros(4000);
+const ANSWER: Duration = Duration::from_micros(1500);
+/// The longest a check may take when it lets the paste go ahead at once.
+const LIMIT: Duration = Duration::from_micros(3000);
+/// How long it waits the second time, when the first left it unsure and the
+/// alternative is not to paste at all.
+const PATIENCE: Duration = Duration::from_millis(50);
 /// How soon after the recording stopped the window must have been named. The
 /// first question to an app can take 50 ms. A later answer may already be
 /// about a window the user switched to.
@@ -148,6 +152,17 @@ impl Focus {
             return FocusCheck::Unknown;
         };
         run_first();
+        let (quick, sure) = Self::ask_all(seen, ANSWER, LIMIT);
+        if sure || quick == FocusCheck::Same {
+            return quick;
+        }
+        // The Mac is too busy to answer in time. Before giving up on the paste,
+        // a wait nobody notices is worth it.
+        Self::ask_all(seen, PATIENCE, PATIENCE).0
+    }
+
+    /// One round of questions, and whether every app answered.
+    fn ask_all(seen: &Seen<AxElement>, wait: Duration, limit: Duration) -> (FocusCheck, bool) {
         let started = Instant::now();
         let owner = seen.owner;
         let front = ask(front_pid);
@@ -155,22 +170,17 @@ impl Focus {
         let window = ask(move || focused_window(owner));
         // Rarely needed, but then there is no time left to start it.
         let screen = ask(move || windows_on_screen(owner));
-        let front = answer(&front, started + ANSWER);
-        let now = if front == Some(seen.front) {
-            Answers {
-                front,
-                window: answer(&window, started + ANSWER),
-                keyboard: answer(&keyboard, started + ANSWER),
-            }
-        } else {
-            // Another app is in front: nothing else matters.
-            Answers {
-                front,
-                window: None,
-                keyboard: None,
-            }
+        let front = answer(&front, started + wait);
+        if front.is_some_and(|front| front != seen.front) {
+            return (FocusCheck::Changed, true);
+        }
+        let now = Answers {
+            front,
+            window: answer(&window, started + wait),
+            keyboard: answer(&keyboard, started + wait),
         };
-        seen.compare(now, || answer(&screen, started + LIMIT))
+        let sure = front.is_some() && now.window.is_some() && now.keyboard.is_some();
+        (seen.compare(now, || answer(&screen, started + limit)), sure)
     }
 
     /// The app that owns the window.

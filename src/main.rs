@@ -1394,8 +1394,9 @@ mod perf_bench {
                     .collect();
                 checks.sort_by(f64::total_cmp);
                 println!(
-                    "BENCH macos_paste_target_check_ms p50={:.3} p99={:.3} max={:.3} same={same}/1000",
-                    checks[499], checks[989], checks[999]
+                    "BENCH macos_paste_target_check_ms p50={:.3} p99={:.3} max={:.3} under_5ms={} same={same}/1000",
+                    checks[499], checks[989], checks[999],
+                    checks.partition_point(|&ms| ms < 5.0)
                 );
                 for _ in 0..3 {
                     let t0 = Instant::now();
