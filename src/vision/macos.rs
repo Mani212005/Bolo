@@ -4,7 +4,7 @@
 use super::shot::{self, Budget, Rect, Shot};
 use anyhow::Result;
 
-const SCREEN_RECORDING_REQUIRED: &str = "Bolo cannot capture screenshots. Allow Bolo under System Settings > Privacy & Security > Screen & System Audio Recording, then restart Bolo.";
+const SCREEN_RECORDING_REQUIRED: &str = "Bolo cannot capture screenshots. To fix this, open System Settings > Privacy & Security > Screen & System Audio Recording and turn on Bolo, or the app that starts it, such as Terminal. Then restart Bolo.";
 
 pub fn screen_recording_problem() -> Option<&'static str> {
     (!ffi::screen_recording_allowed()).then_some(SCREEN_RECORDING_REQUIRED)
