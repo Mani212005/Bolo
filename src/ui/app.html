@@ -1442,7 +1442,7 @@
       </button>
     </div>
     <div class="lightbox-stage-frame">
-      <div class="lightbox-img-wrapper" id="lightboxStage">
+      <div class="lightbox-img-wrapper" id="lightboxStage" tabindex="0" aria-label="Screenshot, arrow keys pan when zoomed">
         <img id="lightboxImage" alt="" draggable="false" />
       </div>
       <div class="lightbox-status" id="lightboxStatus" role="status"></div>
@@ -2517,13 +2517,17 @@
   }
   $("lightboxCopyBtn").onclick = copyLightboxImage;
   $("lightboxDownloadBtn").onclick = () => downloadImageUrl(lightboxImage.src);
-  lightbox.onkeydown = (event) => {
+  // On the document: a focused button that switches itself off, such as Next
+  // on the last picture, leaves the dialog without focus.
+  document.addEventListener("keydown", (event) => {
+    if (!lightbox.open) return;
+    if (event.target === lightboxStage && lightboxZoom > 1 && event.key.startsWith("Arrow")) return;
     if (event.key === "ArrowLeft") showLightboxImage(lightboxIndex - 1);
     else if (event.key === "ArrowRight") showLightboxImage(lightboxIndex + 1);
     else if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "c") copyLightboxImage();
     else return;
     event.preventDefault();
-  };
+  });
 
   // Mic Test & Voice Playback
   $("micTestBtn").onclick = async () => {
