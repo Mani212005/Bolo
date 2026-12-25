@@ -60,6 +60,15 @@ impl FrozenFrame {
     }
 }
 
+/// What keeps the platform from letting Bolo capture the screen, in words for
+/// the user.
+pub fn permission_problem() -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    return macos::screen_recording_problem();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
 /// Grabs the display under `pointer` now, for the captures made while
 /// Control stays down. `None` where the platform has no such grab or the
 /// grab failed.

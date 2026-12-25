@@ -17,11 +17,15 @@ pub mod linux;
 pub mod macos;
 
 /// What macOS has not allowed Bolo to do, in words for the user.
-pub fn permission_problems() -> Vec<String> {
+pub fn permission_problems(vision_enabled: bool) -> Vec<String> {
     #[cfg(target_os = "macos")]
-    return macos::problems();
+    let mut problems = macos::problems();
     #[cfg(not(target_os = "macos"))]
-    Vec::new()
+    let mut problems = Vec::new();
+    if vision_enabled {
+        problems.extend(crate::vision::permission_problem().map(str::to_owned));
+    }
+    problems
 }
 
 pub fn get_listener() -> Box<dyn HotkeyListener> {

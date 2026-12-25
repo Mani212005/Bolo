@@ -4,6 +4,12 @@
 use super::shot::{self, Budget, Rect, Shot};
 use anyhow::Result;
 
+const SCREEN_RECORDING_REQUIRED: &str = "Bolo cannot capture screenshots. To fix this, open System Settings > Privacy & Security > Screen & System Audio Recording and turn on Bolo, or the app that starts it, such as Terminal. Then restart Bolo.";
+
+pub fn screen_recording_problem() -> Option<&'static str> {
+    (!ffi::screen_recording_allowed()).then_some(SCREEN_RECORDING_REQUIRED)
+}
+
 /// One display at its native pixels, and where it sits in logical points.
 pub struct Frame {
     display: Rect,
@@ -91,6 +97,27 @@ fn frozen_image(frozen: Option<&Frame>, display: Rect) -> Option<&image::RgbImag
 /// The whole display now, in-process or through `screencapture`;
 /// `on_captured` runs once, the moment the pixels exist.
 fn grab(display_id: u32, display: Rect, on_captured: &dyn Fn()) -> Result<image::RgbImage> {
+    grab_using(
+        ffi::screen_recording_allowed(),
+        on_captured,
+        |notify| {
+            if std::env::var_os("BOLO_CAPTURE_FALLBACK").is_some() {
+                None
+            } else {
+                ffi::grab_display(display_id, display, notify)
+            }
+        },
+        |notify| capture_rect(display, notify),
+    )
+}
+
+fn grab_using(
+    allowed: bool,
+    on_captured: &dyn Fn(),
+    in_process: impl FnOnce(&dyn Fn()) -> Option<image::RgbImage>,
+    fallback: impl FnOnce(&dyn Fn()) -> Result<image::RgbImage>,
+) -> Result<image::RgbImage> {
+    anyhow::ensure!(allowed, "{SCREEN_RECORDING_REQUIRED}");
     // Once, whichever path takes the picture.
     let fired = std::cell::Cell::new(false);
     let notify = || {
@@ -98,14 +125,9 @@ fn grab(display_id: u32, display: Rect, on_captured: &dyn Fn()) -> Result<image:
             on_captured();
         }
     };
-    let in_process = if std::env::var_os("BOLO_CAPTURE_FALLBACK").is_some() {
-        None // debugging and tests: force the `screencapture` path
-    } else {
-        ffi::grab_display(display_id, display, &notify)
-    };
-    match in_process {
+    match in_process(&notify) {
         Some(frame) => Ok(frame),
-        None => capture_rect(display, &notify),
+        None => fallback(&notify),
     }
 }
 
@@ -319,7 +341,7 @@ mod ffi {
 
     pub fn prewarm() {
         unsafe {
-            if !CGPreflightScreenCaptureAccess() {
+            if !screen_recording_allowed() {
                 return;
             }
             let Some(create) = create_image_for_rect() else {
@@ -339,20 +361,20 @@ mod ffi {
         }
     }
 
+    pub fn screen_recording_allowed() -> bool {
+        unsafe { CGPreflightScreenCaptureAccess() }
+    }
+
     /// Grabs the whole display in-process at its native pixels, without the
     /// cursor, and calls `on_captured` the moment the image exists. `None`
-    /// (nothing called) when Screen Recording is not granted (without it the
-    /// grab would silently be the wallpaper alone), when the symbol is gone, or
-    /// when the pixels are not the 32-bit BGRA this converts.
+    /// when the symbol is gone or the pixels are not the 32-bit BGRA this
+    /// converts. The caller must check Screen Recording before trying to grab.
     pub fn grab_display(
         display: u32,
         bounds: Rect,
         on_captured: &dyn Fn(),
     ) -> Option<image::RgbImage> {
         unsafe {
-            if !CGPreflightScreenCaptureAccess() {
-                return None;
-            }
             let create = create_image_for_rect()?;
             let rect = CGRect {
                 origin: CGPoint::default(),
@@ -481,6 +503,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn refused_screen_recording_never_tries_a_grab_or_a_cue() {
+        let result = grab_using(
+            false,
+            &|| panic!("no cue without permission"),
+            |_| panic!("do not grab in-process without permission"),
+            |_| panic!("do not launch the system capture tool without permission"),
+        );
+        assert_eq!(result.unwrap_err().to_string(), SCREEN_RECORDING_REQUIRED);
+    }
+
+    #[test]
     fn bgra_rows_become_rgb_and_skip_stride_padding() {
         // 2x2 frame, 12-byte rows (8 pixel bytes + 4 padding).
         let bytes = [
@@ -523,6 +556,10 @@ mod tests {
     #[test]
     #[ignore = "takes a real screenshot; needs Screen Recording for the test runner"]
     fn grabbing_the_main_display_matches_the_screencapture_fallback() {
+        assert!(
+            ffi::screen_recording_allowed(),
+            "Screen Recording is required"
+        );
         let (id, bounds) = ffi::display_at((10.0, 10.0)).expect("a display at (10, 10)");
         let fired = std::cell::Cell::new(0);
         let fast = ffi::grab_display(id, bounds, &|| fired.set(fired.get() + 1))

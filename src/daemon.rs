@@ -1691,6 +1691,11 @@ const HOTKEY_REPLY_TIMEOUT: Duration = Duration::from_millis(250);
 /// frozen: under [`HOTKEY_REPLY_TIMEOUT`], so the tap still gets the reply.
 const FREEZE_CONFIRM: Duration = Duration::from_millis(150);
 
+/// How long a finished circle waits for the grab of its Control press before
+/// it captures live. Longer than [`FREEZE_CONFIRM`]: a slow grab still holds
+/// the hover the user pointed at, only a stuck one is given up.
+const FROZEN_FRAME_WAIT: Duration = Duration::from_millis(500);
+
 /// Sends one hotkey-listener command to the daemon's socket (opened by
 /// `connect`) and says whether Bolo acted on it. The listener drops the
 /// pointer moves of a Control hold only on what this says, so it must never
@@ -1767,6 +1772,10 @@ fn freeze(
         frame
     });
     s.frozen = Some(Arc::clone(&pending));
+    // A new hold may circle the spot the last one did.
+    if let Some(detector) = s.vision_detector.as_mut() {
+        detector.reset();
+    }
     drop(s);
     pending.wait_within(confirm).is_some()
 }
@@ -1812,7 +1821,7 @@ fn start_capture(
         };
         // The frame of the Control press that began this hold, waiting for
         // its grab when the circle beat it.
-        let frozen = frozen.and_then(|f| f.wait());
+        let frozen = frozen.and_then(|f| f.wait_within(FROZEN_FRAME_WAIT));
         let result = crate::vision::capture_screen(
             pointer,
             frozen.as_deref(),
@@ -1823,6 +1832,8 @@ fn start_capture(
         );
         if finish_capture(&shared, &session_dir, &img_path, result) {
             notify(&cfg, "Screen context captured 📸");
+        } else if let Some(problem) = crate::vision::permission_problem() {
+            notify(&cfg, problem);
         }
     });
     CaptureStart::Started
@@ -2421,7 +2432,7 @@ mod tests {
         );
         let pending = shared.lock().unwrap().frozen.clone().expect("frozen");
         assert!(
-            pending.wait().is_none(),
+            pending.wait_within(Duration::from_secs(5)).is_none(),
             "a failed grab leaves a live capture"
         );
         assert_eq!(grabs.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -2430,6 +2441,34 @@ mod tests {
             "ok"
         );
         assert!(!frozen(&shared));
+    }
+
+    #[test]
+    fn the_same_spot_can_be_circled_again_in_a_new_hold() {
+        let (shared, _hub, mut cfg) = daemon_state();
+        cfg.vision.enabled = true;
+        {
+            let mut s = shared.lock().unwrap();
+            s.set_phase(Phase::Recording);
+            s.vision_session_dir = Some(std::env::temp_dir().join("bolo-same-spot-test"));
+            s.vision_detector = Some(crate::vision::CircleGestureDetector::new(
+                cfg.vision.min_angle_degrees,
+            ));
+        }
+        let circled = |start: f64| {
+            let mut s = shared.lock().unwrap();
+            let detector = s.vision_detector.as_mut().unwrap();
+            (0..=48).any(|i| {
+                let turn = f64::from(i) / 48.0;
+                let angle = turn * std::f64::consts::TAU;
+                let point = (400.0 + 60.0 * angle.cos(), 300.0 + 60.0 * angle.sin());
+                detector.add(point, start + turn).is_some()
+            })
+        };
+        assert!(circled(0.0));
+        assert!(!circled(3.0), "going round on in one hold is one capture");
+        freeze(&shared, &cfg, || None, Duration::ZERO);
+        assert!(circled(6.0));
     }
 
     #[cfg(target_os = "macos")]

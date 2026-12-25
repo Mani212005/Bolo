@@ -56,7 +56,6 @@ impl CircleGestureDetector {
         }
     }
 
-    #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.samples.clear();
         self.cooldown_until = 0.0;
