@@ -428,12 +428,51 @@ fn append_history_entry(dir: &Path, entry: &HistoryEntry<'_>) -> io::Result<()> 
     let mut line = serde_json::to_vec(entry)?;
     line.push(b'\n');
     let _lock = lock_history(dir)?;
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .mode(0o600)
-        .open(dir.join("history.jsonl"))?
-        .write_all(&line)
+        .open(dir.join("history.jsonl"))?;
+    append_whole_line(&file, &line, &file)
+}
+
+/// Appends `line` (newline included) to the history as a line of its own,
+/// whole or not at all, through `out` (the file itself, except in tests). A
+/// write the disk cuts short is taken back; a half line an older build left
+/// at the end is closed first, so the new row is never glued to it.
+fn append_whole_line(file: &File, line: &[u8], mut out: impl Write) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+
+    let len = file.metadata()?.len();
+    let mut last = [0u8; 1];
+    let open_line = len > 0 && (file.read_at(&mut last, len - 1)? == 0 || last[0] != b'\n');
+    let mut bytes = Vec::with_capacity(line.len() + 1);
+    if open_line {
+        bytes.push(b'\n');
+    }
+    bytes.extend_from_slice(line);
+    let written = out.write_all(&bytes).and_then(|()| out.flush());
+    if written.is_err() {
+        if let Err(e) = file.set_len(len) {
+            eprintln!("[history] cannot take back a partly written row: {e}");
+        }
+    }
+    written
+}
+
+/// One history line as JSON. A line that does not parse may be a row glued
+/// to the half line a full disk left before it (older builds did that): the
+/// row is read from where it starts. Rows start with their `id`, and that
+/// text cannot occur inside a JSON string, where its quotes are escaped.
+fn parse_history_line(raw: &str) -> Option<serde_json::Value> {
+    const ROW_START: &str = "{\"id\":";
+    if let Ok(val) = serde_json::from_str(raw) {
+        return Some(val);
+    }
+    raw.match_indices(ROW_START)
+        .filter(|(at, _)| *at > 0)
+        .find_map(|(at, _)| serde_json::from_str(&raw[at..]).ok())
 }
 
 pub fn read_history(max: usize) -> Vec<serde_json::Value> {
@@ -453,7 +492,7 @@ fn read_history_in(dir: &Path, max: usize) -> Vec<serde_json::Value> {
         if rows.len() == max {
             break;
         }
-        let Ok(mut val) = serde_json::from_str::<serde_json::Value>(l) else {
+        let Some(mut val) = parse_history_line(l) else {
             continue;
         };
         if val.get("id").is_none() || val["id"].is_null() {
@@ -568,7 +607,7 @@ pub fn parse_history_rows(content: &str) -> (Vec<HistoryRow>, usize) {
 }
 
 fn parse_history_row(line: usize, raw: &str) -> Option<HistoryRow> {
-    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let val = parse_history_line(raw)?;
     let ts = val.get("ts")?.as_u64()?;
     let text = val.get("text")?.as_str()?;
     if text.trim().is_empty() {
@@ -649,7 +688,7 @@ fn history_line_matches(
     ts: Option<u64>,
     text: Option<&str>,
 ) -> bool {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+    let Some(val) = parse_history_line(raw) else {
         return false;
     };
     let row_ts = val.get("ts").and_then(|t| t.as_u64());
@@ -967,6 +1006,148 @@ mod history_row_tests {
             Some("Next piece.")
         );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn entry<'a>(id: &'a str, text: &'a str) -> HistoryEntry<'a> {
+        HistoryEntry {
+            id,
+            ts: 1_700_000_000,
+            kind: "dictation",
+            text,
+            audio_id: Some(id),
+            duration_s: Some(1.0),
+            images: None,
+            context: HistoryContext::from_app(None),
+        }
+    }
+
+    fn texts(dir: &Path) -> Vec<String> {
+        read_history_in(dir, 100)
+            .iter()
+            .map(|row| row["text"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_row_cut_short_by_a_full_disk_never_hides_the_next_one() {
+        const TEST: &str =
+            "userdata::history_row_tests::a_row_cut_short_by_a_full_disk_never_hides_the_next_one";
+        if full_disk::ran_in_child(TEST) {
+            return;
+        }
+        let dir = scratch_dir("full-disk");
+        append_history_entry(&dir, &entry("rec_1", "Saved before the disk filled.")).unwrap();
+        let before = fs::metadata(dir.join("history.jsonl")).unwrap().len();
+
+        // Room for half of the next row only.
+        full_disk::limit_file_size(Some(before + 60));
+        let cut = append_history_entry(&dir, &entry("rec_2", "Spoken on a full disk."));
+        full_disk::limit_file_size(None);
+        assert!(cut.is_err(), "the write must fail on the full disk");
+
+        // Space is back: the next dictation is saved and readable.
+        append_history_entry(&dir, &entry("rec_3", "Spoken once space was back.")).unwrap();
+        assert_eq!(
+            texts(&dir),
+            [
+                "Saved before the disk filled.",
+                "Spoken once space was back."
+            ]
+        );
+        let (rows, skipped) = read_history_rows(&dir.join("history.jsonl")).unwrap();
+        assert_eq!((rows.len(), skipped), (2, 0), "no half row is left behind");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A disk with `room` bytes left: writes what fits, then fails.
+    struct FillsUp<'a> {
+        file: &'a File,
+        room: usize,
+    }
+
+    impl Write for FillsUp<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.room == 0 {
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            let n = self.file.write(&buf[..buf.len().min(self.room)])?;
+            self.room -= n;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_partly_written_row_is_taken_back() {
+        let dir = scratch_dir("taken-back");
+        let path = dir.join("history.jsonl");
+        let first = "{\"id\":\"rec_1\",\"ts\":1,\"text\":\"one\"}\n";
+        fs::write(&path, first).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let line = b"{\"id\":\"rec_2\",\"ts\":2,\"text\":\"two\"}\n";
+        let full = FillsUp {
+            file: &file,
+            room: 10,
+        };
+        let err = append_whole_line(&file, line, full).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(fs::read_to_string(&path).unwrap(), first);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_half_row_an_older_build_left_is_closed_before_the_next_row() {
+        let dir = scratch_dir("half-row");
+        let path = dir.join("history.jsonl");
+        fs::write(
+            &path,
+            "{\"id\":\"rec_1\",\"ts\":1,\"text\":\"one\"}\n{\"id\":\"rec_2\",\"ts\":2,\"te",
+        )
+        .unwrap();
+        append_history_entry(&dir, &entry("rec_3", "three")).unwrap();
+        assert_eq!(texts(&dir), ["one", "three"]);
+        let (rows, skipped) = read_history_rows(&path).unwrap();
+        assert_eq!((rows.len(), skipped), (2, 1));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_row_an_older_build_glued_to_a_half_row_is_still_read_and_deletable() {
+        let dir = scratch_dir("glued-row");
+        let path = dir.join("history.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                "{\"id\":\"rec_1\",\"ts\":1,\"text\":\"one\"}\n",
+                "{\"id\":\"rec_2\",\"ts\":2,\"text\":\"cut {\\\"id\\\":\\\"x\\\"} sh",
+                "{\"id\":\"rec_3\",\"ts\":3,\"text\":\"glued\"}\n",
+                "{\"id\":\"rec_4\",\"ts\":4,\"text\":\"four\"}\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(texts(&dir), ["one", "glued", "four"]);
+        let (rows, skipped) = read_history_rows(&path).unwrap();
+        let ids: Vec<_> = rows.iter().map(|r| r.bolo_id.clone().unwrap()).collect();
+        assert_eq!(
+            (ids, skipped),
+            (vec!["rec_1".into(), "rec_3".into(), "rec_4".into()], 0)
+        );
+        assert!(history_has_id_in(&dir, "rec_3"));
+        assert!(delete_history_item_in(&dir, "rec_3", Some(3), Some("glued")).unwrap());
+        assert_eq!(texts(&dir), ["one", "four"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn history_has_id_in(dir: &Path, id: &str) -> bool {
+        let (rows, _) = read_history_rows(&dir.join("history.jsonl")).unwrap();
+        rows.iter().any(|row| row.bolo_id.as_deref() == Some(id))
     }
 
     const CRASH_WORKER_DIR: &str = "BOLO_TEST_HISTORY_CRASH_DIR";
