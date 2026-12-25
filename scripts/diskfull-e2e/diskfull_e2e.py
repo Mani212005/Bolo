@@ -204,16 +204,27 @@ class Rig:
         log = open(self.log_path, "a")
         self.proc = subprocess.Popen([self.bolo, "daemon", "--config", self.config_path],
                                      cwd=self.home, env=self.env, stdout=log, stderr=log)
+        # Ready once the socket answers and the speech engine is up: the daemon
+        # binds its socket before it writes and starts the sidecar on the data
+        # disk, so a scenario that fills the disk right away must wait for both.
         end = time.time() + 30
-        while time.time() < end:
-            try:
-                c = socket.socket(socket.AF_UNIX)
-                c.connect(self.sock)
-                c.close()
-                return
-            except OSError:
-                time.sleep(0.1)
+        while time.time() < end and self.proc.poll() is None:
+            if self.since_start("[fw] starting sidecar"):
+                try:
+                    c = socket.socket(socket.AF_UNIX)
+                    c.connect(self.sock)
+                    c.close()
+                    return
+                except OSError:
+                    pass
+            time.sleep(0.1)
         raise RuntimeError("daemon did not start:\n" + self.tail(20))
+
+    def since_start(self, text):
+        """Whether `text` is in the log since the daemon last started."""
+        lines = self.lines()
+        starts = [i for i, line in enumerate(lines) if line.startswith("----- daemon start")]
+        return any(text in line for line in lines[starts[-1] if starts else 0:])
 
     def command(self, cmd):
         c = socket.socket(socket.AF_UNIX)
