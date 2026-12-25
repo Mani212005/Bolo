@@ -173,6 +173,14 @@ fn private_dir(dir: &Path) -> anyhow::Result<()> {
 /// Held while a sync runs, see [`Store::sync_lock`].
 pub struct SyncLock(File);
 
+impl Drop for SyncLock {
+    fn drop(&mut self) {
+        // Closing the file is not enough: a program that another thread is
+        // just starting has a copy of it, which would keep the lock.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 impl Store {
     pub fn db_path(dir: &Path) -> PathBuf {
         dir.join("library.sqlite")
