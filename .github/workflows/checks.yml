@@ -21,6 +21,7 @@ jobs:
       rust: ${{ steps.filter.outputs.rust }}
       pill: ${{ steps.filter.outputs.pill }}
       desktop_safety: ${{ steps.filter.outputs.desktop_safety }}
+      installer: ${{ steps.filter.outputs.installer }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -34,10 +35,12 @@ jobs:
           rust=false
           pill=false
           desktop_safety=false
+          installer=false
           if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
             rust=true
             pill=true
             desktop_safety=true
+            installer=true
           else
             while IFS= read -r f; do
               [ -n "$f" ] || continue
@@ -57,11 +60,16 @@ jobs:
                 scripts/*|src/ui/BoloPill.swift|.github/workflows/checks.yml)
                   desktop_safety=true ;;
               esac
+              case "$f" in
+                install.sh|config.toml|assets/*|scripts/install-hotkey.sh|scripts/bolo.service|scripts/bolo-settings.desktop|scripts/install-e2e/*|.github/workflows/checks.yml)
+                  installer=true ;;
+              esac
             done < <(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")
           fi
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
           echo "pill=$pill" >> "$GITHUB_OUTPUT"
           echo "desktop_safety=$desktop_safety" >> "$GITHUB_OUTPUT"
+          echo "installer=$installer" >> "$GITHUB_OUTPUT"
 
   lint:
     name: Lint & desktop safety
@@ -79,6 +87,19 @@ jobs:
       - name: Check Rust formatting
         if: needs.changes.outputs.rust == 'true'
         run: cargo fmt --check
+
+  installer:
+    name: Installer on a clean Ubuntu container
+    needs: changes
+    if: needs.changes.outputs.installer == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Run install.sh in a clean container
+        env:
+          BOLO_REQUIRE_DOCKER: "1"
+        run: python3 -m unittest discover -s scripts/install-e2e -v
 
   test-ubuntu:
     name: Tests (ubuntu-24.04)

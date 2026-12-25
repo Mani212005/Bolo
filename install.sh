@@ -137,7 +137,8 @@ fi
 
 # ---------------------------------------------------------------- platform integration
 if [ "$OS" = "Linux" ]; then
-    if command -v gsettings >/dev/null 2>&1 && [ "${XDG_CURRENT_DESKTOP:-}" != "${XDG_CURRENT_DESKTOP#*GNOME}" -o "${XDG_CURRENT_DESKTOP:-}" = "GNOME" ]; then
+    desktop="${XDG_CURRENT_DESKTOP:-}"
+    if command -v gsettings >/dev/null 2>&1 && [ "$desktop" != "${desktop#*GNOME}" ]; then
         say "Registering GNOME hotkeys (Ctrl+Space, Alt+P, Alt+I)…"
         "$REPO/scripts/install-hotkey.sh" || warn "hotkey registration failed — run scripts/install-hotkey.sh manually"
     fi
