@@ -18,6 +18,7 @@ mod pill;
 mod recovery;
 mod resample;
 mod sound;
+mod sound_alike;
 mod spoken_list;
 mod stt;
 mod userdata;

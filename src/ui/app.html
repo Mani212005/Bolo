@@ -908,6 +908,16 @@
     cursor: pointer;
     font-size: 11px;
   }
+  .chip-edit {
+    background: transparent;
+    border: none;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+  .chip-edit:hover { text-decoration: underline; }
+  .chip-sounds { color: var(--muted); }
   .chip-remove:hover { color: var(--danger); }
 
   /* Drag overlay */
@@ -1248,11 +1258,11 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1-2.5-2.5Z"></path><path d="M6 6h10"></path><path d="M6 10h10"></path></svg>
           Custom Vocabulary & Biasing
         </div>
-        <p class="setting-desc">Add proper nouns, company names, and technical terms to bias the Whisper speech engine.</p>
+        <p class="setting-desc">Add proper nouns, company names, and technical terms to bias the Whisper speech engine. If one still comes out wrong, name what Bolo writes instead: <code>Groq = Grok, Grock</code>. Click a term to change it.</p>
         
         <div class="chips-box" id="vocabChips"></div>
         <div style="display:flex; gap:8px; margin-top:12px;">
-          <input type="text" id="newVocabInput" placeholder="Add new term (e.g. Anthropic, Bolo, CUDA)…" style="flex:1;">
+          <input type="text" id="newVocabInput" placeholder="Add a term, e.g. Anthropic or Groq = Grok, Grock" style="flex:1;">
           <button class="action-btn" id="addVocabBtn">Add Word</button>
         </div>
       </div>
@@ -2148,11 +2158,17 @@
   function renderVocab() {
     const box = $("vocabChips");
     box.innerHTML = "";
-    (state.vocab || []).forEach((word, idx) => {
+    (state.vocab || []).forEach((line, idx) => {
+      const [word, sounds = ""] = line.split("=");
+      const count = sounds.split(",").filter(s => s.trim()).length;
       const chip = document.createElement("div");
       chip.className = "chip";
-      chip.innerHTML = `${escapeHtml(word)} <button class="chip-remove" data-idx="${idx}">✕</button>`;
-      chip.querySelector("button").onclick = () => {
+      chip.innerHTML = `<button class="chip-edit" title="${escapeAttr(escapeHtml(line))}">${escapeHtml(word.trim())}${count ? ` <span class="chip-sounds">+${count}</span>` : ""}</button> <button class="chip-remove" aria-label="Remove">✕</button>`;
+      chip.querySelector(".chip-edit").onclick = () => {
+        $("newVocabInput").value = line;
+        $("newVocabInput").focus();
+      };
+      chip.querySelector(".chip-remove").onclick = () => {
         state.vocab.splice(idx, 1);
         saveVocab();
       };
@@ -2167,9 +2183,13 @@
   }
 
   $("addVocabBtn").onclick = () => {
-    const val = $("newVocabInput").value.trim();
-    if (val) {
-      state.vocab.push(val);
+    const line = $("newVocabInput").value.trim();
+    const word = (l) => l.split("=")[0].trim();
+    if (word(line)) {
+      // A term that is already there gets the new line in its place.
+      const at = state.vocab.findIndex(l => word(l) === word(line));
+      if (at < 0) state.vocab.push(line);
+      else state.vocab[at] = line;
       $("newVocabInput").value = "";
       saveVocab();
     }

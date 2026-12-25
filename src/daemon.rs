@@ -1495,20 +1495,21 @@ fn finalize(
 
         let target = shared.lock().unwrap().paste_target.take();
         let active_app = crate::inject::target_app(target.as_ref());
-        let user_terms = if cfg.vocab.enabled {
-            crate::userdata::read_user_vocabulary_terms()
+        let vocabulary = if cfg.vocab.enabled {
+            crate::userdata::read_user_vocabulary()
         } else {
             Vec::new()
         };
+        let user_terms: Vec<String> = vocabulary.iter().map(|t| t.word.clone()).collect();
 
         let mut pieces: Vec<crate::vocab::TranscriptPiece> = resolved_pieces
             .into_iter()
             .map(|piece| match piece {
                 crate::vocab::TranscriptPiece::Spoken(s) if cfg.vocab.enabled => {
-                    crate::vocab::TranscriptPiece::Spoken(crate::vocab::clean_text(
+                    let s = crate::vocab::clean_text(&s, active_app.as_ref(), &user_terms);
+                    crate::vocab::TranscriptPiece::Spoken(crate::sound_alike::correct(
                         &s,
-                        active_app.as_ref(),
-                        &user_terms,
+                        &vocabulary,
                     ))
                 }
                 other => other,
