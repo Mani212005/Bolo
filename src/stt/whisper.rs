@@ -189,6 +189,45 @@ enum Decode {
     /// Without timestamp tokens, so the decoder cannot jump to the end of the
     /// window. Keeps the vocabulary prompt. Used for the retry.
     Plain,
+    /// As `Plain`, for when words went missing: it may not settle for
+    /// "(inaudible)" or draw random words, see [`Decode::is_careful`].
+    CarefulPlain,
+    /// With timestamp tokens but without the vocabulary prompt. The prompt is
+    /// what makes the decoder stop after an opening "Okay." with a pause
+    /// behind it, however much follows.
+    CarefulUnprimed,
+}
+
+impl Decode {
+    /// Whether this is a second listen for lost words. For text it finds
+    /// unlikely, whisper.cpp draws random words until some look likely; a lone
+    /// wrong word often does. A careful decode takes the likeliest words, and
+    /// says nothing rather than something it does not believe.
+    fn is_careful(self) -> bool {
+        matches!(self, Decode::CarefulPlain | Decode::CarefulUnprimed)
+    }
+}
+
+/// Below this mean log-probability of its tokens, Whisper is guessing.
+const UNSURE: f32 = -1.0;
+/// Above this probability of silence, unsure text is made up. Both values are
+/// whisper.cpp's own.
+const SILENCE: f32 = 0.6;
+/// The length of audio Whisper hears at once, in its 10 ms units.
+const WINDOW: i64 = 3000;
+/// Nobody says more words than this in a second.
+const FASTEST_SPEECH: f64 = 5.0;
+
+/// A stretch of text.
+struct Segment {
+    /// In 10 ms units.
+    start: i64,
+    text: String,
+    tokens: i32,
+    /// The sum over its tokens.
+    logprob: f32,
+    /// How likely its window is silence.
+    no_speech: f32,
 }
 
 impl WhisperStt {
@@ -207,9 +246,15 @@ impl WhisperStt {
             params.set_n_threads(threads);
             params.set_language(Some(&language));
             params.set_suppress_blank(true);
-            params.set_no_timestamps(mode == Decode::Plain);
+            params.set_no_timestamps(matches!(mode, Decode::Plain | Decode::CarefulPlain));
+            if mode.is_careful() {
+                params.set_suppress_nst(true);
+                // Endless repetitions still get the random draw.
+                params.set_logprob_thold(f32::NEG_INFINITY);
+            }
             // Bias toward the user's vocabulary (names, jargon).
-            let vocab = crate::userdata::vocabulary_prompt();
+            let vocab =
+                crate::userdata::vocabulary_prompt().filter(|_| mode != Decode::CarefulUnprimed);
             if let Some(v) = vocab.as_deref() {
                 eprintln!("[whisper] vocabulary prompt: {} chars", v.chars().count());
                 params.set_initial_prompt(v);
@@ -234,21 +279,40 @@ impl WhisperStt {
             let latency_ms = t0.elapsed().as_millis();
 
             let n = state.full_n_segments();
-            let mut texts = Vec::with_capacity(n as usize);
+            let mut heard = Vec::with_capacity(n as usize);
             let mut segments = Vec::with_capacity(n as usize);
             for i in 0..n {
                 let seg = state.get_segment(i).context("missing segment")?;
-                let seg_text = seg.to_str().context("segment text not utf8")?.to_string();
+                let tokens = seg.n_tokens();
+                let part = Segment {
+                    start: seg.start_timestamp(),
+                    text: seg.to_str().context("segment text not utf8")?.to_string(),
+                    tokens,
+                    logprob: (0..tokens)
+                        .filter_map(|t| seg.get_token(t))
+                        .map(|t| t.token_data().plog)
+                        .sum(),
+                    no_speech: seg.no_speech_probability(),
+                };
+                if mode.is_careful() && part.is_made_up() {
+                    continue;
+                }
                 segments.push(serde_json::json!({
                     "t0": seg.start_timestamp(),
                     "t1": seg.end_timestamp(),
-                    "text": seg_text,
+                    "text": part.text,
                 }));
-                texts.push(seg_text);
+                heard.push(part);
             }
             drop(guard);
-            let skipped_audio = skips_audio(&texts);
-            let text = texts.concat().trim().to_string();
+            if mode.is_careful() && made_up(&heard) {
+                heard.clear();
+                segments.clear();
+            }
+            let skipped_audio = skips_audio(&heard);
+            let may_lack_words = skipped_audio || lost_words(&heard, audio_s);
+            let text: String = heard.iter().map(|s| s.text.as_str()).collect();
+            let text = text.trim().to_string();
 
             let raw_json = serde_json::json!({
                 "model": model, "decode": format!("{mode:?}"), "segments": segments, "text": text,
@@ -267,6 +331,7 @@ impl WhisperStt {
                 raw_json,
                 latency_ms,
                 skipped_audio,
+                may_lack_words,
             })
         })
         .await
@@ -282,6 +347,36 @@ impl SttProvider for WhisperStt {
 
     async fn retranscribe(&self, wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
         self.decode(wav_bytes, Decode::Plain).await
+    }
+
+    async fn find_lost_words(
+        &self,
+        wav_bytes: &[u8],
+        mut heard: Option<Transcript>,
+    ) -> Option<Transcript> {
+        let audio_s = wav_bytes.len() as f64 / (2 * crate::config::PIPELINE_SAMPLE_RATE) as f64;
+        for mode in [Decode::CarefulPlain, Decode::CarefulUnprimed] {
+            if heard.as_ref().is_some_and(|t| !t.may_lack_words) {
+                break;
+            }
+            match self.decode(wav_bytes, mode).await {
+                Ok(again) => {
+                    let before = heard.as_ref().map_or("", |t| &t.text);
+                    let fuller = is_fuller(&again.text, before, audio_s);
+                    // Counts only: the log is a file on disk.
+                    eprintln!(
+                        "[whisper] listened again for lost words: {} words, now {}, kept={fuller}",
+                        words(before).len(),
+                        words(&again.text).len(),
+                    );
+                    if fuller {
+                        heard = Some(again);
+                    }
+                }
+                Err(e) => eprintln!("[whisper] listening again failed: {e:#}"),
+            }
+        }
+        heard
     }
 
     fn warmup(&self) {
@@ -302,16 +397,160 @@ impl SttProvider for WhisperStt {
 /// Whether a segment came back as punctuation only, such as the lone "," that
 /// stands in for a whole window of speech. Whisper writes no segment at all
 /// for silence, so such a segment means words went missing.
-fn skips_audio(segments: &[String]) -> bool {
-    segments.iter().any(|s| !crate::stt::has_words(s))
+fn skips_audio(segments: &[Segment]) -> bool {
+    segments.iter().any(|s| !crate::stt::has_words(&s.text))
+}
+
+impl Segment {
+    fn is_made_up(&self) -> bool {
+        self.no_speech > SILENCE && self.logprob < UNSURE * self.tokens as f32
+    }
+}
+
+/// Whether a careful decode heard nothing. It writes a sentence for any noise,
+/// but does not believe in it.
+fn made_up(segments: &[Segment]) -> bool {
+    let tokens: i32 = segments.iter().map(|s| s.tokens).sum();
+    let logprob: f32 = segments.iter().map(|s| s.logprob).sum();
+    logprob < UNSURE * tokens as f32 || segments.iter().all(|s| s.no_speech > SILENCE)
+}
+
+/// Whether words said in `audio_s` seconds may be missing: Whisper was unsure
+/// of a window, or wrote less than a word a second. People say two or three.
+/// A slow speaker costs one more listen and keeps the same text.
+fn lost_words(segments: &[Segment], audio_s: f64) -> bool {
+    let mut windows = std::collections::BTreeMap::<i64, (i32, f32)>::new();
+    for s in segments {
+        let (tokens, logprob) = windows.entry(s.start / WINDOW).or_default();
+        *tokens += s.tokens;
+        *logprob += s.logprob;
+    }
+    let unsure = windows
+        .values()
+        .any(|&(tokens, logprob)| logprob < UNSURE * tokens as f32);
+    let words: usize = segments.iter().map(|s| words(&s.text).len()).sum();
+    // Spaces do not separate the words of every language.
+    let countable = segments.iter().all(|s| !s.text.chars().any(is_unspaced));
+    unsure || (countable && audio_s > 4.0 && (words as f64) < audio_s)
+}
+
+/// Thai to Burmese, Khmer, Japanese and Chinese letters.
+fn is_unspaced(c: char) -> bool {
+    matches!(c, '\u{0e00}'..='\u{109f}' | '\u{1780}'..='\u{17ff}' | '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}')
+}
+
+/// Whether `again` has words that `before` lost. More words are not enough:
+/// a decoder that goes wrong also repeats itself, or writes more words than
+/// fit in the recording.
+fn is_fuller(again: &str, before: &str, audio_s: f64) -> bool {
+    let (again, before) = (words(again), words(before));
+    let (repeated, repeated_before) = (repeats(&again), repeats(&before));
+    again.len() - repeated > before.len() - repeated_before
+        && repeated <= repeated_before
+        && again.len() as f64 <= FASTEST_SPEECH * audio_s + 2.0
+}
+
+/// The words of `text`, without capitals and punctuation.
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split_whitespace()
+        .map(|word| word.chars().filter(|c| c.is_alphanumeric()).collect())
+        .filter(|word: &String| !word.is_empty())
+        .collect()
+}
+
+/// How many of `words` only repeat the ones right before them, up to eight
+/// at a time.
+fn repeats(words: &[String]) -> usize {
+    let (mut repeated, mut at) = (0, 0);
+    while at < words.len() {
+        let same = (1..=8.min(at).min(words.len() - at))
+            .rev()
+            .find(|&n| words[at - n..at] == words[at..at + n]);
+        repeated += same.unwrap_or(0);
+        at += same.unwrap_or(1);
+    }
+    repeated
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn segs(texts: &[&str]) -> Vec<String> {
-        texts.iter().map(|t| t.to_string()).collect()
+    /// Segments of 5 s that Whisper is sure of.
+    fn segs(texts: &[&str]) -> Vec<Segment> {
+        (0..)
+            .zip(texts)
+            .map(|(i, text)| Segment {
+                start: i * 500,
+                text: text.to_string(),
+                tokens: 10,
+                logprob: -3.0,
+                no_speech: 0.0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_sentence_for_noise_is_made_up() {
+        assert!(!made_up(&segs(&[" Remind me to call the bank."])));
+        let mut noise = segs(&[" I'm not sure what to do with this."]);
+        noise[0].logprob = -15.9;
+        assert!(made_up(&noise));
+        let mut silence = segs(&[" Thank you."]);
+        silence[0].no_speech = 0.9;
+        assert!(made_up(&silence));
+    }
+
+    #[test]
+    fn unlikely_or_very_short_text_lost_words() {
+        let full = " a sentence with as many words as were said";
+        assert!(!lost_words(&segs(&[full]), 5.0));
+        assert!(!lost_words(&segs(&[" Okay."]), 2.0));
+        // Whisper can be sure of the only word it wrote.
+        assert!(lost_words(&segs(&[" Okay."]), 14.0));
+        assert!(lost_words(&[], 14.0));
+        let mut guess = segs(&[" It is a hill."]);
+        guess[0].logprob = -13.7;
+        assert!(lost_words(&guess, 3.0));
+        // One bad window in a long dictation is enough.
+        let mut long = segs(&[full; 12]);
+        assert!(!lost_words(&long, 60.0));
+        for s in &mut long[6..] {
+            s.logprob = -14.0;
+        }
+        assert!(lost_words(&long, 60.0));
+    }
+
+    #[test]
+    fn a_text_with_more_words_is_only_fuller_if_they_were_said() {
+        assert!(is_fuller("Yeah. No, keep the old colour.", "Yeah.", 6.0));
+        assert!(is_fuller("Remind me to call.", "", 3.0));
+        assert!(!is_fuller("Yeah.", "Yeah.", 6.0));
+        assert!(!is_fuller("", "", 6.0));
+        assert!(!is_fuller(
+            "Keep the colour.",
+            "Yes, keep the old colour.",
+            6.0
+        ));
+        // Longer only because it repeats itself.
+        assert!(!is_fuller(
+            "I think so. I think so. I think so.",
+            "I think so.",
+            9.0
+        ));
+        assert!(!is_fuller("Yes, do it. Do it. Do it.", "Yes, do.", 9.0));
+        // Someone who did say a thing twice keeps it.
+        assert!(is_fuller("No, no, keep the old colour.", "No, no.", 6.0));
+        // Twelve words in a second.
+        assert!(!is_fuller("a b c d e f g h i j k l", "a", 1.0));
+    }
+
+    #[test]
+    fn a_slow_text_without_spaces_did_not_lose_words() {
+        let japanese =
+            segs(&["\u{4eca}\u{65e5}\u{306f}\u{826f}\u{3044}\u{5929}\u{6c17}\u{3067}\u{3059}"]);
+        assert!(!lost_words(&japanese, 12.0));
     }
 
     #[test]
@@ -322,6 +561,84 @@ mod tests {
         assert!(skips_audio(&segs(&[" Okay.", " . ", " And then"])));
         assert!(!skips_audio(&segs(&[" Okay, so.", " And then - fine."])));
         assert!(!skips_audio(&[]));
+    }
+
+    /// Listens as Bolo did before it looked for lost words.
+    struct WithoutSecondListen<'a>(&'a WhisperStt);
+
+    #[async_trait::async_trait]
+    impl SttProvider for WithoutSecondListen<'_> {
+        async fn transcribe(&self, wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
+            self.0.transcribe(wav_bytes).await
+        }
+        async fn retranscribe(&self, wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
+            self.0.retranscribe(wav_bytes).await
+        }
+    }
+
+    /// Every dictation of a folder made by `scripts/stt-e2e/short_dictations.py`
+    /// and `yeah_no.wav`, which the first listen gets right and a careful one
+    /// does not. Five times each in one process, as the daemon does it.
+    #[test]
+    #[ignore = "needs BOLO_SHORT_DICTATIONS and the small.en model in HOME"]
+    fn short_dictations_keep_their_words() {
+        let made = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/stt-e2e");
+        let dir = std::env::var("BOLO_SHORT_DICTATIONS").expect("BOLO_SHORT_DICTATIONS");
+        let cfg = WhisperConfig {
+            model: "small.en".to_string(),
+        };
+        let stt = WhisperStt::new(&cfg, "en").unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut files: Vec<_> = [made, &dir]
+            .iter()
+            .flat_map(|dir| std::fs::read_dir(dir).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "wav"))
+            .collect();
+        files.sort();
+        let (mut tries, mut failed_before, mut failed, mut worse) = (0, 0, 0, 0);
+        for path in &files {
+            let wav = std::fs::read(path).unwrap();
+            let said = std::fs::read_to_string(path.with_extension("txt")).unwrap();
+            // For noise, "[Silence]" is fine and a sentence is not.
+            let fails = |text: &str| {
+                if said.is_empty() {
+                    !words(text).is_empty() && !text.starts_with(['(', '['])
+                } else {
+                    words(text).len() * 10 < words(&said).len() * 7
+                }
+            };
+            for _ in 0..5 {
+                let before = runtime
+                    .block_on(crate::stt::transcribe_speech(
+                        &WithoutSecondListen(&stt),
+                        &wav,
+                    ))
+                    .unwrap();
+                let text_before = before.as_ref().map_or(String::new(), |t| t.text.clone());
+                let after = runtime.block_on(stt.find_lost_words(&wav, before));
+                let text = after.map_or(String::new(), |t| t.text);
+                tries += 1;
+                failed_before += usize::from(fails(&text_before));
+                if fails(&text) {
+                    failed += 1;
+                    println!("LOST {}: said {said:?}, heard {text:?}", path.display());
+                }
+                if fails(&text) && !fails(&text_before)
+                    || repeats(&words(&text)) > repeats(&words(&text_before))
+                {
+                    worse += 1;
+                    println!("WORSE {}: {text_before:?} became {text:?}", path.display());
+                }
+            }
+        }
+        println!("{tries} tries, failed with one listen {failed_before}, with a second {failed}");
+        assert!(tries >= 120, "only {tries} tries");
+        assert_eq!(worse, 0);
+        assert!(
+            failed * 50 <= tries,
+            "{failed} of {tries} lost words or made some up"
+        );
     }
 
     #[test]
