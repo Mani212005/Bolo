@@ -68,9 +68,15 @@ cp -R /src/assets /work/repo/
 cp /src/scripts/install-hotkey.sh /src/scripts/bolo.service /src/scripts/bolo-settings.desktop \
     /work/repo/scripts/
 mkdir -p "$HOME"
+if [ -n "${BOLO_RUNNING:-}" ]; then
+    mkdir -p "$HOME/.local/bin"
+    cp /usr/bin/sleep "$HOME/.local/bin/bolo"
+    "$HOME/.local/bin/bolo" 300 &
+fi
 cd /work/repo
 PATH="/stub:$PATH" LIBCLANG_PATH=/stub ./install.sh </dev/null
 test -x "$HOME/.local/bin/bolo"
+cmp target/release/bolo "$HOME/.local/bin/bolo"
 test -f "$HOME/.config/bolo/config.toml"
 echo "apt-get installed: $(cat /apt-installed 2>/dev/null)"
 """
@@ -96,7 +102,7 @@ class CleanLinuxInstallTests(unittest.TestCase):
             raise RuntimeError(f"BOLO_REQUIRE_DOCKER=1 but {problem}")
         raise unittest.SkipTest(f"skipping the clean-container install tests: {problem}")
 
-    def install(self, desktop, present_pc=(), sudo=True):
+    def install(self, desktop, present_pc=(), sudo=True, running=False):
         env = ["env", "-u", "XDG_CURRENT_DESKTOP", "HOME=/home/tester"]
         if not sudo:
             env.append("NO_SUDO=1")
@@ -104,6 +110,8 @@ class CleanLinuxInstallTests(unittest.TestCase):
             env.append("PRESENT_PC=" + " ".join(f"/pc/{name}" for name in present_pc))
         if desktop is not None:
             env.append(f"XDG_CURRENT_DESKTOP={desktop}")
+        if running:
+            env.append("BOLO_RUNNING=1")
         return subprocess.run(
             [
                 "docker", "run", "--rm", "--network", "none",
@@ -162,6 +170,9 @@ class CleanLinuxInstallTests(unittest.TestCase):
         result = self.install("XFCE")
         self.assert_installed(result)
         self.assertNotIn("Registering GNOME hotkeys", result.stdout)
+
+    def test_updates_while_bolo_is_running(self):
+        self.assert_installed(self.install(None, running=True))
 
 
 if __name__ == "__main__":

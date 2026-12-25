@@ -661,6 +661,13 @@ pub fn split_voice_clipboard_triggers_with(
     pieces
 }
 
+/// Ends the daemon at once. `std::process::exit` also runs whisper.cpp's exit
+/// clean-up, which aborts while a model is loaded on Metal: macOS then reports
+/// a crash at every quit.
+pub fn end_process() -> ! {
+    unsafe { libc::_exit(0) }
+}
+
 pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
     let path = socket_path();
     // Single instance: if an old daemon is alive, send it quit or take over cleanly
@@ -2323,7 +2330,7 @@ fn handle_client_with(
             let _ = writeln!(conn, "ok bye");
             let _ = std::fs::remove_file(socket_path());
             eprintln!("[daemon] quit requested, exiting");
-            std::process::exit(0);
+            end_process();
         }
         other => format!("err unknown command {other:?}"),
     };

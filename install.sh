@@ -96,10 +96,12 @@ say "Building Bolo (release)…"
 mkdir -p "$HOME/.local/bin" "$CONF_DIR"
 
 install_program() {
-    cp "$REPO/target/release/$1" "$HOME/.local/bin/$1"
     if [ "$OS" = "Darwin" ]; then
-        codesign --force --deep -s - "$HOME/.local/bin/$1"
+        codesign --force --deep -s - "$REPO/target/release/$1"
     fi
+    # Linux refuses to write to a program that is running, so put a new file in its place.
+    cp "$REPO/target/release/$1" "$HOME/.local/bin/$1.new"
+    mv -f "$HOME/.local/bin/$1.new" "$HOME/.local/bin/$1"
     say "Installed $HOME/.local/bin/$1"
     if [ -d "$HOME/.cargo/bin" ]; then
         ln -sf "$HOME/.local/bin/$1" "$HOME/.cargo/bin/$1"
