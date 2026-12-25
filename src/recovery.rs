@@ -421,6 +421,8 @@ fn pcm_to_wav(pcm: &[u8]) -> anyhow::Result<(Vec<u8>, f64)> {
 /// was never saved, or only partly.
 fn restore_recording(audio_id: &str) -> anyhow::Result<()> {
     match fs::read(checkpoint_path(audio_id)) {
+        // The disk was full all along: there is no speech to restore.
+        Ok(pcm) if pcm.len() < 2 => Ok(()),
         Ok(pcm) => {
             let (wav, _) = pcm_to_wav(&pcm)?;
             crate::userdata::save_recording_wav(audio_id, &wav)?;
@@ -546,6 +548,10 @@ async fn recover_draft(draft: &mut Draft, stt: &dyn SttProvider) -> anyhow::Resu
 /// mid-recording.
 async fn recover_checkpoint(audio_id: &str, stt: &dyn SttProvider) -> anyhow::Result<Step> {
     let pcm = fs::read(checkpoint_path(audio_id))?;
+    if pcm.len() < 2 {
+        // The disk was full all along: no speech, and no empty recording.
+        return Ok(Step::Done { saved: false });
+    }
     let (wav, duration_s) = pcm_to_wav(&pcm)?;
     crate::userdata::save_recording_wav(audio_id, &wav)?;
     match transcribe(stt, wav).await {
@@ -1034,6 +1040,47 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(history(&home).len(), 1);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn an_empty_checkpoint_a_full_disk_left_makes_no_empty_recording() {
+        const TEST: &str = "an_empty_checkpoint_a_full_disk_left_makes_no_empty_recording";
+        if std::env::var(CHILD).as_deref() == Ok("run") {
+            // The disk was full all along: the file was created, nothing more.
+            private_dir().unwrap();
+            fs::write(checkpoint_path("rec_4000"), b"").unwrap();
+            // A draft whose speech is only that empty checkpoint, with its text.
+            let mut draft = Draft::start();
+            draft.push_spoken("rec_4001", 1.0).unwrap();
+            fs::write(checkpoint_path("rec_4001"), b"").unwrap();
+            draft.finish("Said on a full disk.", "rec_4001").unwrap();
+            draft.release();
+            let stt = ScriptedStt::new(vec![]);
+            let report = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(recover_pending(&stt));
+            assert_eq!(report.dictations, 1);
+            assert!(
+                stt.calls.lock().unwrap().is_empty(),
+                "no speech to transcribe"
+            );
+            return;
+        }
+        let home = scratch_home("empty-checkpoint");
+        let out = child(TEST, &home, "run");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let data = home.join(".local/share/bolo");
+        assert!(!data.join("recordings/rec_4000.wav").exists());
+        assert!(!data.join("recordings/rec_4001.wav").exists());
+        assert_eq!(fs::read_dir(data.join("recovery")).unwrap().count(), 0);
+        let rows = history(&home);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["text"], "Said on a full disk.");
         fs::remove_dir_all(home).unwrap();
     }
 
