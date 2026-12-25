@@ -29,6 +29,9 @@ static const AudioStreamBasicDescription FORMAT = {
 };
 
 __attribute__((constructor)) static void loaded(void) {
+    // Not for the programs it starts: macOS's own cannot load this library, and where System
+    // Integrity Protection is off, as on GitHub's Macs, they would not start.
+    unsetenv("DYLD_INSERT_LIBRARIES");
     fprintf(stderr, "[test-sound] this process has no real microphone\n");
 }
 
