@@ -136,8 +136,8 @@ fn wav_bytes_to_f32(wav_bytes: &[u8]) -> anyhow::Result<Vec<f32>> {
         let pcm = &wav_bytes[44..end];
         let mut samples = Vec::with_capacity(pcm.len() / 2);
         const SCALE: f32 = 1.0 / 32768.0;
-        for pair in pcm.chunks_exact(2) {
-            samples.push(i16::from_le_bytes([pair[0], pair[1]]) as f32 * SCALE);
+        for pair in pcm.as_chunks().0 {
+            samples.push(i16::from_le_bytes(*pair) as f32 * SCALE);
         }
         return Ok(samples);
     }

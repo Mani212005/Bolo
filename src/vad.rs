@@ -104,7 +104,9 @@ impl EndpointerResources {
     pub fn speech_chunks(&mut self, samples: &[i16]) -> Vec<bool> {
         self.vad.reset();
         samples
-            .chunks_exact(VAD_CHUNK_SIZE)
+            .as_chunks::<VAD_CHUNK_SIZE>()
+            .0
+            .iter()
             .map(|chunk| self.vad.predict(chunk.iter().copied()) > 0.5)
             .collect()
     }

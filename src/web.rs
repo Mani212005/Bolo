@@ -62,7 +62,7 @@ struct Slot(&'static AtomicUsize);
 impl Slot {
     fn take(counter: &'static AtomicUsize, limit: usize) -> Option<Self> {
         counter
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < limit).then_some(n + 1)
             })
             .ok()

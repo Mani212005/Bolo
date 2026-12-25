@@ -5,7 +5,8 @@ Not run by `cargo test`. It starts a private daemon (its own HOME under /tmp, it
 and socket, hotkeys off, no banners, sounds or pill) and two scratch apps, then dictates into
 scratch window A and moves the keyboard while the speech engine is still working:
 
-  * A keeps the keyboard: the text is pasted into A and the clipboard is given back;
+  * A keeps the keyboard: the text is pasted into A and the clipboard is given back, whether
+    the user had copied text or a picture;
   * window B of the same app, a panel over it (like Spotlight) or another app gets it: nothing
     is pasted anywhere, and the text waits on the clipboard;
   * B gets it between two pieces of a split paste: the rest is not pasted into B;
@@ -283,15 +284,20 @@ def main():
             print(f"        outcome: {show(outcome)}{pressed}", flush=True)
             return
 
-    def stays(daemon, app, other, panel):
+    def stays(daemon, app, other, panel, picture=False):
+        copied = app("picture" if picture else "clip")
         outcome, presses = daemon.dictate(TEXT)
-        fields, clip = app("dump"), app("clip")["clip"]
+        fields, clip = app("dump"), app("clip")
         return outcome, presses, {
             "pasted into A": presses == 1 if args.stub_paste else fields["a"] == TEXT,
             "B is untouched": fields["b"] == "",
             "reported as pasted": outcome["kind"] == "done",
-            "the user's clipboard is back": clip == OWN_CLIP,
+            "something was copied before": bool(copied["picture"] if picture else copied["clip"]),
+            "the user's clipboard is back": clip == copied,
         }
+
+    def stays_with_picture(*scratch):
+        return stays(*scratch, picture=True)
 
     def moves(move):
         def run(daemon, app, other, panel):
@@ -332,6 +338,7 @@ def main():
 
     try:
         case("the window keeps the keyboard", stays)
+        case("the user had copied a picture", stays_with_picture)
         case("another window of the same app", moves(lambda app, other, panel: app("b")))
         case("a panel over the app", moves(lambda app, other, panel: panel("panel")))
         case("another app", moves(lambda app, other, panel: other("a")))
