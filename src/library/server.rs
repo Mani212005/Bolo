@@ -146,7 +146,7 @@ pub fn run(lib: Arc<Library>, listener: UnixListener, idle: Option<Duration>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::api::tests::{scratch, synthetic_library};
+    use crate::library::api::tests::synthetic_library;
     use crate::library::client::{request, FORWARD_TIMEOUT};
 
     fn serve_in_thread(lib: Arc<Library>, root: &Path) -> std::path::PathBuf {
@@ -231,6 +231,5 @@ mod tests {
             "still serving afterwards"
         );
         std::fs::remove_dir_all(root).unwrap();
-        let _ = scratch;
     }
 }

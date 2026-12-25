@@ -433,20 +433,17 @@ impl Store {
 
     // ---- full-text search ----
 
-    /// Prompts matching an FTS5 trigram `MATCH` expression, best first.
-    pub fn fts_search(&self, match_expr: &str) -> anyhow::Result<Vec<(PromptId, f64)>> {
+    /// Prompts matching an FTS5 trigram `MATCH` expression.
+    pub fn fts_search(&self, match_expr: &str) -> anyhow::Result<Vec<PromptId>> {
         let mut stmt = self.conn.prepare(
-            "SELECT p.id, bm25(prompt_fts) FROM prompt_fts
+            "SELECT p.id FROM prompt_fts
              JOIN prompt p ON p.rowid = prompt_fts.rowid
-             WHERE prompt_fts MATCH ?1 AND p.state = 0
-             ORDER BY bm25(prompt_fts)",
+             WHERE prompt_fts MATCH ?1 AND p.state = 0",
         )?;
         let rows = stmt
-            .query_map(params![match_expr], |r| {
-                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, f64>(1)?))
-            })?
+            .query_map(params![match_expr], |r| r.get::<_, Vec<u8>>(0))?
             .filter_map(|r| r.ok())
-            .filter_map(|(b, s)| PromptId::from_bytes(&b).map(|id| (id, s)))
+            .filter_map(|b| PromptId::from_bytes(&b))
             .collect();
         Ok(rows)
     }
@@ -543,21 +540,6 @@ impl Store {
     }
 
     // ---- owner actions (append-only) ----
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn append_action(
-        &mut self,
-        ts: u64,
-        origin: &str,
-        kind: &str,
-        body: &serde_json::Value,
-    ) -> anyhow::Result<i64> {
-        self.conn.execute(
-            "INSERT INTO owner_action(ts, origin, kind, body) VALUES(?1, ?2, ?3, ?4)",
-            params![ts as i64, origin, kind, body.to_string()],
-        )?;
-        Ok(self.conn.last_insert_rowid())
-    }
 
     /// Appends several actions atomically (a cluster assignment is one decision).
     pub fn append_actions(
@@ -777,7 +759,7 @@ mod tests {
         let mut store = Store::open(&dir).unwrap();
         store.insert_prompt(&new_prompt(1, "hello world")).unwrap();
         store
-            .append_action(1, "cli", "assign", &serde_json::json!({}))
+            .append_actions(1, "cli", &[("assign".into(), serde_json::json!({}))])
             .unwrap();
         store.tighten_permissions().unwrap();
         assert_eq!(mode(&dir), 0o700);
@@ -823,8 +805,12 @@ mod tests {
         let dir = scratch("append-only");
         let mut store = Store::open(&dir).unwrap();
         let id = store
-            .append_action(5, "inbox", "assign", &serde_json::json!({"a": 1}))
-            .unwrap();
+            .append_actions(
+                5,
+                "inbox",
+                &[("assign".into(), serde_json::json!({"a": 1}))],
+            )
+            .unwrap()[0];
         let err = store
             .conn
             .execute("UPDATE owner_action SET kind = 'x' WHERE id = ?1", [id])
@@ -879,7 +865,7 @@ mod tests {
     }
 
     #[test]
-    fn fts_finds_substrings_and_ranks_the_closer_match_first() {
+    fn fts_finds_substrings() {
         let dir = scratch("fts");
         let mut store = Store::open(&dir).unwrap();
         store
