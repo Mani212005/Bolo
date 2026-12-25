@@ -308,6 +308,7 @@ pub fn stop() {
 mod tests {
     use super::*;
     use crate::config::PillConfig;
+    use crate::events::testing::wait_for;
 
     fn pill(style: PillStyle) -> PillConfig {
         PillConfig {
@@ -370,14 +371,6 @@ mod tests {
 
     fn starts(log: &std::path::Path) -> usize {
         std::fs::read_to_string(log).map_or(0, |t| t.lines().count())
-    }
-
-    fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !ok() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
     }
 
     #[test]

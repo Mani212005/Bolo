@@ -1,5 +1,4 @@
-//! Comment-preserving config.toml editing via toml_edit — shared by the
-//! settings app backend (extracted from the retired TUI).
+//! Comment-preserving config.toml editing via toml_edit.
 
 use anyhow::Context;
 use std::path::{Path, PathBuf};

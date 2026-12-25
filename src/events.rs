@@ -323,6 +323,17 @@ pub(crate) mod testing {
         assert_eq!(next(&rx)["type"], "hello");
         rx
     }
+
+    pub(crate) fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 #[cfg(test)]
