@@ -283,6 +283,11 @@ mod tests {
     }
 }
 
+/// Whether the recording `id` is saved.
+pub fn recording_exists(id: &str) -> bool {
+    recordings_dir().join(format!("{id}.wav")).is_file()
+}
+
 pub fn read_recording_wav(id: &str) -> Option<Vec<u8>> {
     let safe_id: String = id
         .chars()
@@ -424,17 +429,89 @@ pub fn history_has_id(id: &str) -> io::Result<bool> {
     }
 }
 
+/// A row a failed write (a full disk) kept out of the history, as its line.
+struct UnsavedRow {
+    id: String,
+    line: Vec<u8>,
+}
+
+/// At most this many rows wait for each history file; past it the oldest go.
+const MAX_UNSAVED_ROWS: usize = 1000;
+
+/// Rows each history file could not take, oldest first. The next write to
+/// that history adds them first, in order, so a dictation a full disk refused
+/// goes in once there is space again (while this Bolo runs).
+static UNSAVED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<UnsavedRow>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// How many dictations wait to go into the history.
+pub fn unsaved_history_rows() -> usize {
+    UNSAVED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&data_dir())
+        .map_or(0, Vec::len)
+}
+
 fn append_history_entry(dir: &Path, entry: &HistoryEntry<'_>) -> io::Result<()> {
     let mut line = serde_json::to_vec(entry)?;
     line.push(b'\n');
-    let _lock = lock_history(dir)?;
+    let mut unsaved = UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
+    let waiting = unsaved.entry(dir.to_path_buf()).or_default();
+    // This row stands for any earlier attempt at it (recovery adds a
+    // dictation again under the same id).
+    waiting.retain(|row| row.id != entry.id);
+    waiting.push(UnsavedRow {
+        id: entry.id.to_string(),
+        line,
+    });
+    let written = (|| {
+        let _lock = lock_history(dir)?;
+        write_waiting_rows(dir, waiting)
+    })();
+    if waiting.len() > MAX_UNSAVED_ROWS {
+        let dropped = waiting.len() - MAX_UNSAVED_ROWS;
+        eprintln!("[history] {dropped} unsaved row(s) dropped: too many waiting");
+        waiting.drain(..dropped);
+    }
+    if waiting.is_empty() {
+        unsaved.remove(dir);
+    } else if let Err(e) = &written {
+        eprintln!(
+            "[history] save failed, {} row(s) waiting for the next write: {e}",
+            waiting.len()
+        );
+    }
+    written
+}
+
+/// Appends the waiting rows in order, each removed once it is in. Earlier
+/// rows the history already has (recovery added them) are not added again.
+fn write_waiting_rows(dir: &Path, waiting: &mut Vec<UnsavedRow>) -> io::Result<()> {
+    let path = dir.join("history.jsonl");
     let file = OpenOptions::new()
         .create(true)
         .read(true)
         .append(true)
         .mode(0o600)
-        .open(dir.join("history.jsonl"))?;
-    append_whole_line(&file, &line, &file)
+        .open(&path)?;
+    if waiting.len() > 1 {
+        let (rows, _) = read_history_rows(&path)?;
+        let have: std::collections::HashSet<_> =
+            rows.into_iter().filter_map(|row| row.bolo_id).collect();
+        let newest = waiting.len() - 1;
+        let mut i = 0;
+        waiting.retain(|row| {
+            i += 1;
+            i - 1 == newest || !have.contains(&row.id)
+        });
+    }
+    while let Some(row) = waiting.first() {
+        append_whole_line(&file, &row.line, &file)?;
+        waiting.remove(0);
+    }
+    Ok(())
 }
 
 /// Appends `line` (newline included) to the history as a line of its own,
@@ -1045,17 +1122,19 @@ mod history_row_tests {
         full_disk::limit_file_size(None);
         assert!(cut.is_err(), "the write must fail on the full disk");
 
-        // Space is back: the next dictation is saved and readable.
+        // Space is back: the next dictation is saved and readable, and the
+        // cut row goes in whole with it.
         append_history_entry(&dir, &entry("rec_3", "Spoken once space was back.")).unwrap();
         assert_eq!(
             texts(&dir),
             [
                 "Saved before the disk filled.",
+                "Spoken on a full disk.",
                 "Spoken once space was back."
             ]
         );
         let (rows, skipped) = read_history_rows(&dir.join("history.jsonl")).unwrap();
-        assert_eq!((rows.len(), skipped), (2, 0), "no half row is left behind");
+        assert_eq!((rows.len(), skipped), (3, 0), "no half row is left behind");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1142,6 +1221,57 @@ mod history_row_tests {
         assert!(history_has_id_in(&dir, "rec_3"));
         assert!(delete_history_item_in(&dir, "rec_3", Some(3), Some("glued")).unwrap());
         assert_eq!(texts(&dir), ["one", "four"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_row_a_full_disk_refused_goes_in_with_the_next_one() {
+        const TEST: &str =
+            "userdata::history_row_tests::a_row_a_full_disk_refused_goes_in_with_the_next_one";
+        if full_disk::ran_in_child(TEST) {
+            return;
+        }
+        let dir = scratch_dir("refused-row");
+        append_history_entry(&dir, &entry("rec_1", "Saved before the disk filled.")).unwrap();
+        let before = fs::metadata(dir.join("history.jsonl")).unwrap().len();
+
+        full_disk::limit_file_size(Some(before));
+        assert!(append_history_entry(&dir, &entry("rec_2", "Spoken on a full disk.")).is_err());
+        assert!(append_history_entry(&dir, &entry("rec_3", "Spoken on it again.")).is_err());
+        full_disk::limit_file_size(None);
+        assert_eq!(texts(&dir), ["Saved before the disk filled."]);
+
+        // Space is back: the next write brings the refused rows along, and a
+        // row written again (recovery saves rec_2) goes in once.
+        append_history_entry(&dir, &entry("rec_2", "Spoken on a full disk.")).unwrap();
+        append_history_entry(&dir, &entry("rec_4", "Spoken once space was back.")).unwrap();
+        assert_eq!(
+            texts(&dir),
+            [
+                "Saved before the disk filled.",
+                "Spoken on it again.",
+                "Spoken on a full disk.",
+                "Spoken once space was back.",
+            ]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_refused_row_recovery_saved_meanwhile_is_not_added_twice() {
+        const TEST: &str = "userdata::history_row_tests::a_refused_row_recovery_saved_meanwhile_is_not_added_twice";
+        if full_disk::ran_in_child(TEST) {
+            return;
+        }
+        let dir = scratch_dir("refused-then-recovered");
+        full_disk::limit_file_size(Some(0));
+        assert!(append_history_entry(&dir, &entry("rec_1", "Spoken on a full disk.")).is_err());
+        full_disk::limit_file_size(None);
+        // Another writer (an older Bolo, a hand edit) put it in meanwhile.
+        let row = serde_json::to_string(&entry("rec_1", "Spoken on a full disk.")).unwrap();
+        fs::write(dir.join("history.jsonl"), format!("{row}\n")).unwrap();
+        append_history_entry(&dir, &entry("rec_2", "Next one.")).unwrap();
+        assert_eq!(texts(&dir), ["Spoken on a full disk.", "Next one."]);
         fs::remove_dir_all(dir).unwrap();
     }
 

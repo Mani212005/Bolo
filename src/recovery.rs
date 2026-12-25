@@ -389,10 +389,10 @@ impl Draft {
     /// The session failed: save what is known and leave its files for
     /// [`recover_pending`].
     pub fn release(self) {
-        if let Err(e) = self.save() {
-            eprintln!("[recovery] draft save failed: {e}");
+        match self.save() {
+            Ok(()) => eprintln!("[recovery] draft {} kept for recovery", self.id),
+            Err(e) => eprintln!("[recovery] draft {} could not be kept: {e}", self.id),
         }
-        eprintln!("[recovery] draft {} kept for recovery", self.id);
         self.release_files();
     }
 }

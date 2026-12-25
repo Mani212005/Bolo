@@ -555,7 +555,11 @@ pub(crate) fn route(
     }
     if method == "POST" && clean_path == "/api/toggle" {
         let status = match crate::daemon::toggle(shared, start_tx, pipeline_tx, cfg)? {
-            Toggle::Started | Toggle::Debounced => "recording",
+            Toggle::Started => {
+                crate::daemon::warn_if_disk_low(cfg);
+                "recording"
+            }
+            Toggle::Debounced => "recording",
             Toggle::Stopping => "stopping",
             Toggle::Finishing | Toggle::Busy => "processing",
         };
@@ -932,6 +936,7 @@ fn poll(
         "pill_style": doc.str_at(&["pill", "style"], PillConfig::default().style.as_str()),
         "pill_show_when_idle": doc.bool_at(&["pill", "show_when_idle"], true),
         "history_rev": history_rev,
+        "save_notices": crate::disk::notices(),
     });
     if let Some(history) = history {
         out["history"] = Value::Array(history);
@@ -982,6 +987,7 @@ fn state(config_path: &Path, shared: &Arc<Mutex<Shared>>) -> anyhow::Result<Valu
         // Only macOS has a pill renderer so far.
         "pill_supported": cfg!(target_os = "macos"),
         "permission_problems": crate::hotkey::permission_problems(doc.bool_at(&["vision", "enabled"], true)),
+        "save_notices": crate::disk::notices(),
         "jev_timeout_ms": doc.int_at(
             &["formatting", "jev", "timeout_ms"],
             crate::jev::DEFAULT_TIMEOUT_MS as i64,

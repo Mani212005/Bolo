@@ -203,7 +203,7 @@ enum Piece {
         /// `None`: no words even after the retry.
         handle: tokio::task::JoinHandle<anyhow::Result<Option<crate::stt::Transcript>>>,
         /// Background save of the recording WAV, checked before history append.
-        save_handle: Option<tokio::task::JoinHandle<Result<(), String>>>,
+        save_handle: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
         audio_id: String,
         duration_s: f64,
     },
@@ -278,7 +278,7 @@ fn add_segment(
             Err(e) => {
                 // Logged here too: a failed session may never look at it.
                 eprintln!("[wav] save failed audio_id={audio_id_for_disk}: {e}");
-                Err(e.to_string())
+                Err(e)
             }
         }
     });
@@ -487,6 +487,15 @@ fn notify(cfg: &Config, body: &str) {
         .show();
 }
 
+/// Says so as a take starts when Bolo's data disk is nearly full: what is
+/// said may not be saved, though it is still pasted. Capture has started.
+pub(crate) fn warn_if_disk_low(cfg: &Config) {
+    if let Some(warning) = crate::disk::low_space_warning() {
+        eprintln!("[disk] {warning}");
+        notify_warning(cfg, &warning);
+    }
+}
+
 /// A banner that only says what the pill already shows ("Listening…",
 /// "Paused", "Transcribing…"). It is skipped while a pill is on screen and
 /// kept otherwise (plain `cargo build`, Linux, Hidden style), where it is the
@@ -527,8 +536,9 @@ fn hub_of(shared: &Arc<Mutex<Shared>>) -> EventHub {
 /// Result notification with an Enhance action button. GNOME shows the button
 /// on the banner; clicking it feeds "enhance" back through our own socket so
 /// all state transitions stay on the socket thread. Falls back to a plain
-/// notification body if the server ignores actions.
-fn notify_result(cfg: &Config, body: &str) {
+/// notification body if the server ignores actions. `then`, a warning, is
+/// shown right after it, so it is the banner on top.
+fn notify_result(cfg: &Config, body: &str, then: Option<String>) {
     if !cfg.daemon.notifications {
         return;
     }
@@ -539,20 +549,42 @@ fn notify_result(cfg: &Config, body: &str) {
         .timeout(notify_rust::Timeout::Milliseconds(15000))
         .finalize();
     // wait_for_action blocks until click/close/timeout - needs its own thread.
-    std::thread::spawn(move || match notification.show() {
-        Ok(handle) => handle.wait_for_action(|action| {
-            if action == "enhance" {
-                if let Ok(mut c) = UnixStream::connect(socket_path()) {
-                    let _ = writeln!(c, "enhance");
-                    // Read the reply so the daemon's write doesn't hit a
-                    // closed pipe (was logging "client error: Broken pipe").
-                    let mut reply = String::new();
-                    let _ = BufReader::new(c).read_line(&mut reply);
+    std::thread::spawn(move || {
+        let shown = notification.show();
+        if let Some(warning) = then {
+            let _ = warning_notification(&warning).show();
+        }
+        match shown {
+            Ok(handle) => handle.wait_for_action(|action| {
+                if action == "enhance" {
+                    if let Ok(mut c) = UnixStream::connect(socket_path()) {
+                        let _ = writeln!(c, "enhance");
+                        // Read the reply so the daemon's write doesn't hit a
+                        // closed pipe (was logging "client error: Broken pipe").
+                        let mut reply = String::new();
+                        let _ = BufReader::new(c).read_line(&mut reply);
+                    }
                 }
-            }
-        }),
-        Err(e) => eprintln!("[notify] failed: {e}"),
+            }),
+            Err(e) => eprintln!("[notify] failed: {e}"),
+        }
     });
+}
+
+/// A banner about something that went wrong and stays so (a full disk):
+/// shown longer than the passing ones.
+fn warning_notification(body: &str) -> notify_rust::Notification {
+    notify_rust::Notification::new()
+        .summary("Bolo")
+        .body(body)
+        .timeout(notify_rust::Timeout::Milliseconds(10_000))
+        .finalize()
+}
+
+fn notify_warning(cfg: &Config, body: &str) {
+    if cfg.daemon.notifications {
+        let _ = warning_notification(body).show();
+    }
 }
 
 fn read_clipboard() -> Option<String> {
@@ -1399,14 +1431,19 @@ fn finalize(
     }
     let mut draft = session.draft.take();
     // Set once the dictation is in the history.
-    let mut saved: Option<Result<(), String>> = None;
-    let mut recording_failures: Vec<String> = Vec::new();
+    let mut saved: Option<std::io::Result<()>> = None;
+    // Each with the audio id of the recording that was not saved.
+    let mut recording_failures: Vec<(String, std::io::Error)> = Vec::new();
     // Taken first so they are awaited even when a transcription fails.
     let save_handles: Vec<_> = session
         .pieces
         .iter_mut()
         .filter_map(|piece| match piece {
-            Piece::Spoken { save_handle, .. } => save_handle.take(),
+            Piece::Spoken {
+                save_handle,
+                audio_id,
+                ..
+            } => save_handle.take().map(|handle| (audio_id.clone(), handle)),
             Piece::Inserted(_) => None,
         })
         .collect();
@@ -1471,11 +1508,14 @@ fn finalize(
         .await;
         // Every recording WAV write is checked before history references it,
         // and before a failed session is left for recovery to read.
-        for save_handle in save_handles {
+        for (audio_id, save_handle) in save_handles {
             match save_handle.await {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => recording_failures.push(e),
-                Err(e) => recording_failures.push(format!("save task failed: {e}")),
+                Ok(Err(e)) => recording_failures.push((audio_id, e)),
+                Err(e) => recording_failures.push((
+                    audio_id,
+                    std::io::Error::other(format!("save task failed: {e}")),
+                )),
             }
         }
         let (resolved_pieces, breaks_before, last_audio_id, total_duration_s, not_caught) =
@@ -1557,7 +1597,7 @@ fn finalize(
         if let Err(e) = &history {
             eprintln!("[history] save failed: {e}");
         }
-        saved = Some(history.map_err(|e| e.to_string()));
+        saved = Some(history);
         // Alt+I types it again, even if the paste below fails.
         shared.lock().unwrap().last_text = Some(text.clone());
 
@@ -1587,23 +1627,21 @@ fn finalize(
         Ok(Ending::Delivered(Transcribed { injected, text }))
     });
     let closing = finalize_outcome(&outcome, capped);
-    if !recording_failures.is_empty() {
-        notify(
-            cfg,
-            &format!(
-                "Could not save the recording: {}",
-                recording_failures.join("; ")
-            ),
-        );
-    }
     let in_history = matches!(saved, Some(Ok(())));
-    if let Some(Err(e)) = &saved {
-        notify(
-            cfg,
-            &format!(
-                "Could not save to History ({e}). The dictation is kept and goes to History when Bolo next starts or after the next failed dictation"
-            ),
-        );
+    // What could not be saved is said once, plainly, after the result; the
+    // text was pasted regardless.
+    let delivered = matches!(outcome, Ok(Ending::Delivered(_)));
+    let recording_failed = recording_failures.into_iter().next();
+    let history_failed = saved.and_then(Result::err);
+    let mut unsaved = crate::disk::unsaved_message(
+        "this dictation",
+        recording_failed.as_ref().map(|(_, e)| e),
+        history_failed.as_ref(),
+        delivered,
+    );
+    let history_tried = in_history || history_failed.is_some();
+    if n_pieces > 0 {
+        crate::disk::set_last_unsaved(recording_failed, history_failed, delivered);
     }
     match &outcome {
         Ok(Ending::Silence) => {
@@ -1620,7 +1658,7 @@ fn finalize(
                 "macos" => "Pasted",
                 _ => "On clipboard - paste with Ctrl+V",
             };
-            notify_result(cfg, &format!("{head}\n{text}"));
+            notify_result(cfg, &format!("{head}\n{text}"), unsaved.take());
         }
         Err(e) if in_history => {
             eprintln!("[daemon] paste failed after saving: {e:#}");
@@ -1628,6 +1666,11 @@ fn finalize(
                 cfg,
                 &format!("Paste failed: {e}. The text is in History; Alt+I types it"),
             );
+        }
+        Err(e) if history_tried => {
+            // The message below says where the text is.
+            eprintln!("[daemon] paste failed after a failed save: {e:#}");
+            notify(cfg, &format!("Paste failed: {e}."));
         }
         Err(e) => {
             eprintln!("[daemon] session failed: {e:#}");
@@ -1638,6 +1681,9 @@ fn finalize(
                 ),
             );
         }
+    }
+    if let Some(message) = unsaved {
+        notify_warning(cfg, &message);
     }
     // The draft goes once its words are in the history, or when there were
     // none to keep; otherwise recovery picks it up.
@@ -2069,6 +2115,7 @@ fn handle_client_with(
         "toggle" => match toggle(shared, start_tx, pipeline_tx, cfg)? {
             Toggle::Started => {
                 notify_listening(cfg, &hub_of(shared));
+                warn_if_disk_low(cfg);
                 "ok recording".to_string()
             }
             Toggle::Stopping => "ok stopping".to_string(),
@@ -2188,6 +2235,7 @@ fn handle_client_with(
                     drop(s);
                     start_tx.send(()).context("audio thread gone")?;
                     notify_listening(cfg, &hub);
+                    warn_if_disk_low(cfg);
                     "ok recording".to_string()
                 }
                 phase => format!("err not recording (phase: {})", phase.as_str()),

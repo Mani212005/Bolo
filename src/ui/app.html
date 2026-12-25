@@ -991,6 +991,9 @@
   <!-- What macOS has not allowed; empty and hidden when all is well -->
   <div class="permission-notice" id="permissionNotice" role="status" hidden></div>
 
+  <!-- A nearly full disk, or what the last dictation could not save -->
+  <div class="permission-notice" id="saveNotice" role="status" hidden></div>
+
   <!-- VIEW 1: History & Transcriptions -->
   <section class="view-section active" id="view-history">
     
@@ -1565,7 +1568,8 @@
       state.pill_show_when_idle = data.pill_show_when_idle;
       state.pill_live_words = data.pill_live_words;
       renderPillCard();
-      renderPermissionProblems(data.permission_problems);
+      renderNotice("permissionNotice", data.permission_problems);
+      renderNotice("saveNotice", data.save_notices);
       updateStatusUI();
       const feed = $("feed");
       const hasCards = feed ? feed.querySelectorAll(".card").length > 0 : false;
@@ -1575,15 +1579,15 @@
     } catch (e) {}
   }, 1000);
 
-  function renderPermissionProblems(problems = []) {
-    const box = $("permissionNotice");
-    const text = problems.join("\n");
+  function renderNotice(id, lines = []) {
+    const box = $(id);
+    const text = lines.join("\n");
     if (box.dataset.shown === text) return;
     box.dataset.shown = text;
-    box.hidden = !problems.length;
-    box.replaceChildren(...problems.map((problem) => {
+    box.hidden = !lines.length;
+    box.replaceChildren(...lines.map((text) => {
       const line = document.createElement("p");
-      line.textContent = problem;
+      line.textContent = text;
       return line;
     }));
   }
@@ -1614,6 +1618,8 @@
 
   function render() {
     updateStatusUI();
+    renderNotice("permissionNotice", state.permission_problems);
+    renderNotice("saveNotice", state.save_notices);
     renderFeed();
     renderVocab();
     
