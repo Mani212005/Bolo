@@ -958,6 +958,24 @@
   .permission-notice[hidden] { display: none; }
   .permission-notice p { margin: 0; }
   .permission-notice p + p { margin-top: 8px; }
+  .status-dot.off { background: var(--muted); box-shadow: none; }
+  #padStatus { flex: 1; min-width: 200px; font-size: 12px; color: var(--muted); }
+  #padStatus.unsaved { color: var(--warning); }
+  .pad-newer {
+    margin-top: 12px;
+    padding: 12px 16px;
+    border: 1px solid rgba(245, 158, 11, 0.35);
+    border-radius: var(--radius-md);
+    font-size: 13px;
+  }
+  .pad-newer pre {
+    margin: 8px 0 12px;
+    max-height: 160px;
+    overflow: auto;
+    white-space: pre-wrap;
+    font: inherit;
+    color: var(--text-secondary);
+  }
   .toast.show {
     opacity: 1;
     transform: translateX(-50%) translateY(0);
@@ -1021,8 +1039,14 @@
     <div class="card">
       <h2 style="font-size:13px; font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); margin-bottom:12px;">Quick Scratchpad</h2>
       <textarea id="scratchpadInput" rows="16" placeholder="A persistent workspace for notes, thoughts, and pasted transcriptions…"></textarea>
+      <div class="pad-newer" id="padNewer" role="alert" hidden>
+        These notes were changed in another window. That version:
+        <pre id="padNewerText"></pre>
+        <button class="action-btn" id="padKeepBoth">Keep both</button>
+        <button class="action-btn" id="padUseNewer">Use that version</button>
+      </div>
       <div style="display:flex; justify-content:space-between; align-items:center; margin-top:12px; gap:8px; flex-wrap:wrap;">
-        <span style="font-size:12px; color:var(--muted);">Saved automatically to ~/.local/share/bolo/scratchpad.md</span>
+        <span id="padStatus" role="status">Saved automatically to ~/.local/share/bolo/scratchpad.md</span>
         <div style="display:flex; gap:8px;">
           <button class="action-btn" id="enhanceScratchpad">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"></path></svg>
@@ -1058,7 +1082,7 @@
           <select id="settingProvider">
             <option value="groq">Groq Cloud</option>
             <option value="whisper">Whisper (Local)</option>
-            <option value="fasterwhisper">Faster-Whisper (Local)</option>
+            <option value="faster-whisper">Faster-Whisper (Local)</option>
           </select>
         </div>
 
@@ -1494,6 +1518,7 @@
     provider: "groq",
     model: "small.en",
     max_len: 1800000,
+    versions: {},
   };
 
   const $ = (id) => document.getElementById(id);
@@ -1516,21 +1541,43 @@
     };
   }
 
-  function toast(msg) {
+  let toastTimer = null;
+  function toast(msg, ms = 2200) {
     const t = $("toast");
     t.textContent = msg;
     t.classList.add("show");
-    setTimeout(() => t.classList.remove("show"), 2200);
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove("show"), ms);
   }
 
   async function api(path, opts = {}) {
     opts.cache = "no-store";
     const sep = path.includes("?") ? "&" : "?";
     const res = await fetch(`/api/${path}${sep}_t=${Date.now()}`, opts);
+    if (res.status === 409) {
+      const now = await res.json();
+      throw Object.assign(new Error(now.error), { now });
+    }
     if (!res.ok) throw new Error(await res.text());
     const ct = res.headers.get("content-type") || "";
     if (ct.includes("application/json")) return res.json();
     return res.text();
+  }
+
+  // fetch throws a TypeError when nobody answers.
+  const whyNot = (e) => e instanceof TypeError ? "Bolo is not running" : e.message;
+
+  // Saves and says how it went. Returns the answer, or null if nothing was saved.
+  async function save(done, path, method, body) {
+    try {
+      const res = await api(path, { method, body });
+      if (res.needs_restart) toast(`${done}. Bolo uses it from its next start.`, 4000);
+      else toast(done);
+      return res;
+    } catch (e) {
+      toast(`Not saved: ${whyNot(e)}`, 6000);
+      return null;
+    }
   }
 
   async function loadState(retryCount = 0) {
@@ -1549,9 +1596,11 @@
 
   // Poll state periodically. History comes back only when it changed since
   // the revision this page shows, so an idle dashboard costs almost nothing.
+  let unanswered = 0;
   setInterval(async () => {
     try {
       const data = await api(`poll?history_rev=${encodeURIComponent(state.history_rev || "")}`);
+      unanswered = 0;
       const hasChanged = Array.isArray(data.history);
       state.status = data.status;
       state.history_rev = data.history_rev;
@@ -1564,7 +1613,14 @@
       renderPermissionProblems(data.permission_problems);
       updateStatusUI();
       if (hasChanged) renderFeed();
-    } catch (e) {}
+      if (data.scratchpad_version !== pad.version && !padUnsaved()) loadState();
+    } catch (e) {
+      unanswered += 1;
+      if (unanswered >= 2 && e instanceof TypeError) {
+        state.status = "off";
+        updateStatusUI();
+      }
+    }
   }, 1000);
 
   function renderPermissionProblems(problems = []) {
@@ -1597,6 +1653,10 @@
       dot.className = "status-dot busy";
       text.textContent = "Paused";
       orb.classList.remove("active");
+    } else if (state.status === "off") {
+      dot.className = "status-dot off";
+      text.textContent = "Bolo is not running";
+      orb.classList.remove("active");
     } else {
       dot.className = "status-dot";
       text.textContent = "Ready";
@@ -1604,16 +1664,18 @@
     }
   }
 
-  function render() {
-    updateStatusUI();
-    renderFeed();
-    renderVocab();
-    
-    $("scratchpadInput").value = state.scratchpad || "";
-    $("enhancePromptInput").value = state.enhance_prompt || "";
-    $("settingProvider").value = state.provider || "groq";
-    $("settingModel").value = state.model || "small.en";
-    $("settingMaxLen").value = String(state.max_len || 1800000);
+  // Selects `value`, also one that was set by hand and is not in the list.
+  function choose(id, value) {
+    const list = $(id);
+    if (![...list.options].some(option => option.value === value)) list.add(new Option(value, value));
+    list.value = value;
+  }
+
+  function renderSettings() {
+    choose("settingProvider", state.provider || "groq");
+    choose("settingModel", state.model || "small.en");
+    choose("settingMaxLen", String(state.max_len || 1800000));
+    choose("enhanceModelSelect", state.enhance_model || "llama-3.3-70b-versatile");
     $("settingSounds").checked = !!state.sounds;
     $("settingNotifications").checked = !!state.notifications;
     renderPillCard();
@@ -1623,6 +1685,19 @@
     $("settingJevTimeout").value = state.jev_timeout_ms || 2500;
     $("settingParagraphs").checked = state.paragraphs !== false;
     $("settingListCues").checked = state.list_cues !== false;
+  }
+
+  function render() {
+    updateStatusUI();
+    renderFeed();
+    renderVocab();
+    showPad();
+    if ($("enhancePromptInput").value === shownPrompt) {
+      $("enhancePromptInput").value = state.enhance_prompt || "";
+      shownPrompt = $("enhancePromptInput").value;
+      promptVersion = state.versions["enhance-prompt"];
+    }
+    renderSettings();
     const st = state.jev_stats;
     if (st && st.dictations > 0) {
       const avg = st.avg_latency_ms != null ? `, avg ${st.avg_latency_ms}ms` : "";
@@ -1654,7 +1729,6 @@
     } else {
       setBadge("openrouterKeyStatusBadge", "Not Set", "red");
     }
-    $("enhanceModelSelect").value = state.enhance_model || "llama-3.3-70b-versatile";
 
     if (state.has_groq_api_key) {
       setBadge("groqKeyStatusBadge", "Configured", "green");
@@ -2107,7 +2181,7 @@
   function renderVocab() {
     const box = $("vocabChips");
     box.innerHTML = "";
-    (state.vocab || []).forEach((line, idx) => {
+    (state.vocab || []).forEach((line) => {
       const [word, sounds] = splitTerm(line);
       const count = sounds.split(",").filter(s => s.trim()).length;
       const chip = document.createElement("div");
@@ -2117,31 +2191,49 @@
         $("newVocabInput").value = line;
         $("newVocabInput").focus();
       };
-      chip.querySelector(".chip-remove").onclick = () => {
-        state.vocab.splice(idx, 1);
-        saveVocab();
-      };
+      chip.querySelector(".chip-remove").onclick = () => changeVocab(words => words.filter(w => w !== line));
       box.appendChild(chip);
     });
   }
 
-  async function saveVocab() {
-    await api("vocab", { method: "PUT", body: state.vocab.join("\n") });
-    renderVocab();
-    toast("Vocabulary saved");
+  // Applies `change` to the words. If another window saved others meanwhile,
+  // applies it to those. Returns whether it was saved.
+  async function changeVocab(change) {
+    const put = (words, version) => api(`vocab?version=${version}`, { method: "PUT", body: words.join("\n") });
+    try {
+      let words = change(state.vocab), res;
+      try {
+        res = await put(words, state.versions.vocab);
+      } catch (e) {
+        if (!e.now) throw e;
+        words = change(e.now.text.split("\n").filter(Boolean));
+        res = await put(words, e.now.version);
+      }
+      state.vocab = words;
+      state.versions.vocab = res.version;
+      renderVocab();
+      toast("Vocabulary saved");
+      return true;
+    } catch (e) {
+      toast(`Not saved: ${whyNot(e)}`, 6000);
+      return false;
+    }
   }
 
-  $("addVocabBtn").onclick = () => {
-    const line = $("newVocabInput").value.trim();
-    const word = (l) => splitTerm(l)[0];
-    if (word(line)) {
-      // A term that is already there gets the new line in its place.
-      const at = state.vocab.findIndex(l => word(l) === word(line));
-      if (at < 0) state.vocab.push(line);
-      else state.vocab[at] = line;
-      $("newVocabInput").value = "";
-      saveVocab();
-    }
+  $("addVocabBtn").onclick = async () => {
+    const input = $("newVocabInput");
+    const line = input.value.trim();
+    const word = splitTerm(line)[0];
+    if (!word) return;
+    const matches = l => splitTerm(l)[0] === word;
+    const original = state.vocab.find(matches);
+    const saved = await changeVocab(words => {
+      const current = words.find(matches);
+      if (current === line) return words;
+      if (current !== original) throw new Error("This word changed in another window. Reload to compare spellings.");
+      return current ? words.map(l => l === current ? line : l) : [...words, line];
+    });
+    if (saved && input.value.trim() === line) input.value = "";
   };
 
   $("newVocabInput").onkeydown = (e) => {
@@ -2190,8 +2282,12 @@
 
   $("clearHistoryBtn").onclick = async () => {
     if (confirm("Clear all transcription history? Your audio recordings are kept on disk.")) {
-      await api("history", { method: "DELETE" });
-      toast("History cleared. Recordings kept.");
+      try {
+        await api("history", { method: "DELETE" });
+        toast("History cleared. Recordings kept.");
+      } catch (e) {
+        toast(`Not cleared: ${whyNot(e)}`, 6000);
+      }
       loadState();
     }
   };
@@ -2200,14 +2296,74 @@
     document.querySelector('[data-tab="settings"]').click();
   };
 
-  // Scratchpad Autosave
-  let padTimer = null;
+  // Scratchpad: saved as you type, and tried again until it is. Each save names
+  // the version it started from, so it never replaces newer notes unseen.
+  const pad = { saved: "", version: "", newer: null, busy: false, timer: null };
+  const PAD_SAVED = $("padStatus").textContent;
+  const padUnsaved = () => $("scratchpadInput").value !== pad.saved;
+
+  function sayPad(text, unsaved) {
+    $("padStatus").textContent = text;
+    $("padStatus").classList.toggle("unsaved", unsaved);
+  }
+
+  function showPad() {
+    if (padUnsaved() || pad.busy) return;
+    $("scratchpadInput").value = state.scratchpad || "";
+    pad.saved = $("scratchpadInput").value;
+    pad.version = state.versions.scratchpad;
+  }
+
+  function savePadIn(ms) {
+    clearTimeout(pad.timer);
+    pad.timer = setTimeout(savePad, ms);
+  }
+
+  async function savePad() {
+    if (pad.busy || pad.newer) return;
+    if (!padUnsaved()) return sayPad(PAD_SAVED, false);
+    pad.busy = true;
+    const text = $("scratchpadInput").value;
+    let again = 500;
+    try {
+      const res = await api(`scratchpad?version=${pad.version}`, { method: "PUT", body: text });
+      pad.saved = text;
+      pad.version = res.version;
+      sayPad(PAD_SAVED, false);
+    } catch (e) {
+      if (e.now) {
+        pad.newer = e.now;
+        $("padNewerText").textContent = e.now.text;
+        $("padNewer").hidden = false;
+        sayPad("Not saved: choose above which notes to keep.", true);
+      } else {
+        sayPad(`Not saved: ${whyNot(e)}. Keep this page open, it tries again.`, true);
+        again = 2000;
+      }
+    }
+    pad.busy = false;
+    if (padUnsaved()) savePadIn(again);
+  }
+
+  // Goes on from the newer notes, with `text` in the box.
+  function leaveNewer(text) {
+    pad.saved = pad.newer.text;
+    pad.version = pad.newer.version;
+    pad.newer = null;
+    $("padNewer").hidden = true;
+    $("scratchpadInput").value = text;
+    savePad();
+  }
+  $("padKeepBoth").onclick = () => leaveNewer(`${pad.newer.text.trimEnd()}\n\n${$("scratchpadInput").value}`);
+  $("padUseNewer").onclick = () => leaveNewer(pad.newer.text);
+
   $("scratchpadInput").oninput = () => {
-    clearTimeout(padTimer);
-    padTimer = setTimeout(async () => {
-      await api("scratchpad", { method: "PUT", body: $("scratchpadInput").value });
-    }, 500);
+    if (!pad.newer) sayPad("Saving…", false);
+    savePadIn(500);
   };
+  window.addEventListener("beforeunload", (e) => {
+    if (padUnsaved()) e.preventDefault();
+  });
   $("copyScratchpad").onclick = () => {
     navigator.clipboard.writeText($("scratchpadInput").value);
     toast("Scratchpad copied");
@@ -2217,8 +2373,8 @@
     if (!val) return toast("Scratchpad is empty");
     enhance(val, $("enhanceScratchpad"), async (res) => {
       $("scratchpadInput").value = res.text;
-      await api("scratchpad", { method: "PUT", body: res.text });
-      toast("Enhanced scratchpad & saved");
+      await savePad();
+      toast("Scratchpad enhanced");
     });
   };
 
@@ -2245,13 +2401,9 @@
     const previous = { pill_style: state.pill_style, pill_show_when_idle: state.pill_show_when_idle, pill_live_words: state.pill_live_words };
     Object.assign(state, change);
     renderPillCard();
-    try {
-      await api("config", { method: "POST", body: JSON.stringify(change) });
-      toast("Recording indicator updated");
-    } catch (err) {
+    if (!await save("Recording indicator updated", "config", "POST", JSON.stringify(change))) {
       Object.assign(state, previous);
       renderPillCard();
-      toast("Could not save: " + err.message);
     }
   }
   document.querySelectorAll(".pill-tile").forEach((tile) => {
@@ -2270,56 +2422,64 @@
   $("settingPillIdle").onchange = () => savePill({ pill_show_when_idle: $("settingPillIdle").checked });
   $("settingPillWords").onchange = () => savePill({ pill_live_words: $("settingPillWords").checked });
 
-  async function saveConfig() {
-    const payload = {
-      provider: $("settingProvider").value,
-      model: $("settingModel").value,
-      max_utterance_ms: parseInt($("settingMaxLen").value, 10),
-      sounds: $("settingSounds").checked,
-      notifications: $("settingNotifications").checked,
-      smart_code: $("settingSmartCode").checked,
-      jev_enabled: $("settingJevEnabled").checked,
-      jev_model: $("settingJevModel").value,
-      jev_timeout_ms: parseInt($("settingJevTimeout").value, 10),
-      paragraphs: $("settingParagraphs").checked,
-      list_cues: $("settingListCues").checked,
-      enhance_model: $("enhanceModelSelect").value,
-    };
-    await api("config", { method: "POST", body: JSON.stringify(payload) });
-    toast("Settings saved (applies to next dictation)");
+  // Settings: each control saves only itself, so an older page never turns
+  // back what another window has changed.
+  async function saveSetting(name, value) {
+    if (Number.isNaN(value)) toast("Not saved: enter a number", 6000);
+    else if (await save("Setting saved", "config", "POST", JSON.stringify({ [name]: value }))) {
+      state[name === "max_utterance_ms" ? "max_len" : name] = value;
+      return;
+    }
+    renderSettings();
   }
-  for (const id of [
-    "settingProvider", "settingModel", "settingMaxLen", "settingSounds",
-    "settingNotifications", "settingSmartCode", "settingJevEnabled",
-    "settingParagraphs", "settingListCues", "settingJevModel",
-    "settingJevTimeout", "enhanceModelSelect",
-  ]) {
-    $(id).onchange = saveConfig;
-  }
+  const switches = {
+    settingSounds: "sounds", settingNotifications: "notifications", settingSmartCode: "smart_code",
+    settingJevEnabled: "jev_enabled", settingParagraphs: "paragraphs", settingListCues: "list_cues",
+  };
+  const choices = {
+    settingProvider: "provider", settingModel: "model", settingJevModel: "jev_model", enhanceModelSelect: "enhance_model",
+  };
+  const numbers = { settingMaxLen: "max_utterance_ms", settingJevTimeout: "jev_timeout_ms" };
+  const savedBy = (names, read) => Object.entries(names).forEach(([id, name]) => {
+    $(id).onchange = () => saveSetting(name, read($(id)));
+  });
+  savedBy(switches, input => input.checked);
+  savedBy(choices, input => input.value);
+  savedBy(numbers, input => parseInt(input.value, 10));
 
+  // Save Enhance Prompt
+  let shownPrompt = "", promptVersion = "";
   $("saveEnhancePrompt").onclick = async () => {
-    await api("enhance-prompt", { method: "PUT", body: $("enhancePromptInput").value });
-    toast("Enhance prompt template saved");
+    const text = $("enhancePromptInput").value;
+    try {
+      const res = await api(`enhance-prompt?version=${promptVersion}`, { method: "PUT", body: text });
+      shownPrompt = text;
+      promptVersion = res.version;
+      toast("Enhance prompt template saved");
+    } catch (e) {
+      if (!e.now) return toast(`Not saved: ${whyNot(e)}`, 6000);
+      promptVersion = e.now.version;
+      toast("Not saved: the template was changed in another window. Save again to replace it.", 6000);
+    }
   };
 
-  function wireApiKey({ input, toggle, save, field, hint, label }) {
+  function wireApiKey({ input, toggle, button, field, hint, label }) {
     $(toggle).onclick = () => {
       const inp = $(input);
       inp.type = inp.type === "password" ? "text" : "password";
     };
-    $(save).onclick = async () => {
+    $(button).onclick = async () => {
       const key = $(input).value.trim();
       if (!key) return toast(`Enter a valid ${label} API key (${hint})`);
-      await api("config", { method: "POST", body: JSON.stringify({ [field]: key }) });
+      if (!await save(`${label} API key saved`, "config", "POST", JSON.stringify({ [field]: key }))) return;
       $(input).value = "";
-      toast(`${label} API key saved successfully!`);
       loadState();
     };
   }
   wireApiKey({
     input: "groqApiKeyInput",
     toggle: "toggleGroqKeyVisibility",
-    save: "saveGroqApiKeyBtn",
+    button: "saveGroqApiKeyBtn",
     field: "groq_api_key",
     hint: "gsk_…",
     label: "Groq",
@@ -2327,7 +2487,7 @@
   wireApiKey({
     input: "openrouterApiKeyInput",
     toggle: "toggleOpenRouterKeyVisibility",
-    save: "saveOpenRouterApiKeyBtn",
+    button: "saveOpenRouterApiKeyBtn",
     field: "openrouter_api_key",
     hint: "sk-or-...",
     label: "OpenRouter",
