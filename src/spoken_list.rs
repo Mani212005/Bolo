@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 /// Longest dictation (in sentences) sent to Jev as a list candidate, so one
 /// long monologue never makes a huge request. A dictation that answers nine
 /// questions aloud runs to a few dozen sentences, so this is generous.
-pub const MAX_SENTENCES: usize = 60;
+const MAX_SENTENCES: usize = 60;
 /// Minimum Choice confidence for Jev's "item" role on at least one sentence.
 const ITEM_CONFIDENCE: f64 = 0.6;
 
