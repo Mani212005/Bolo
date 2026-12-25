@@ -297,8 +297,10 @@ pub fn pack_f16(v: &[f32]) -> Vec<u8> {
 }
 
 pub fn unpack_f16(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(2)
-        .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+    b.as_chunks()
+        .0
+        .iter()
+        .map(|c| f16_to_f32(u16::from_le_bytes(*c)))
         .collect()
 }
 

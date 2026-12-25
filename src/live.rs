@@ -745,7 +745,7 @@ mod tests {
                         ));
                     }
                 };
-                for (i, chunk) in samples.chunks_exact(VAD_CHUNK_SIZE).enumerate() {
+                for (i, chunk) in samples.as_chunks::<VAD_CHUNK_SIZE>().0.iter().enumerate() {
                     listen((i + 1) as f64 * chunk_s);
                     hub.hear(chunk, speech[i]);
                 }

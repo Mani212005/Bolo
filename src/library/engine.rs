@@ -732,8 +732,8 @@ impl Engine {
         let (a, b) = seg.unit_range;
         let dim = p.emb[a].len();
         let mut v = vec![0f32; dim];
-        for k in a..=b {
-            for (x, y) in v.iter_mut().zip(&p.emb[k]) {
+        for unit in &p.emb[a..=b] {
+            for (x, y) in v.iter_mut().zip(unit) {
                 *x += y;
             }
         }
