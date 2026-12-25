@@ -83,14 +83,122 @@ pub fn save_recording_wav(id: &str, wav_bytes: &[u8]) -> std::io::Result<PathBuf
 
 fn save_recording_wav_in(dir: &Path, id: &str, wav_bytes: &[u8]) -> std::io::Result<PathBuf> {
     let path = dir.join(format!("{id}.wav"));
-    write_private_file(&path, wav_bytes)?;
+    replace_private_file(&path, wav_bytes)?;
     Ok(path)
+}
+
+/// Writes `bytes` to `path` as an owner-only (0600) file in an owner-only
+/// directory, all or nothing: they go to a temporary file beside it, renamed
+/// over `path` only once they are all on disk. A failed write (a full disk)
+/// leaves `path` as it was and removes the temporary file.
+pub fn replace_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_private_file_via(path, |mut file| file.write_all(bytes))
+}
+
+fn replace_private_file_via(
+    path: &Path,
+    write: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("not a file path: {}", path.display()),
+        ));
+    };
+    ensure_private_dir(dir)?;
+    let temp = dir.join(format!(
+        ".{}.{}-{}.partial",
+        name.to_string_lossy(),
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        write(&file)?;
+        file.sync_all()?;
+        fs::rename(&temp, path)
+    })();
+    if written.is_err() {
+        let _ = remove_if_present(&temp);
+    }
+    written
+}
+
+/// Test help: a process whose files cannot grow past a size, so its writes
+/// stop part way exactly as they do on a full disk (`EFBIG`, not `ENOSPC`).
+#[cfg(test)]
+pub(crate) mod full_disk {
+    const CHILD: &str = "BOLO_TEST_FULL_DISK_CHILD";
+
+    /// In the test process: runs `test` (its full path) again in a child
+    /// process, asserts it passed there, and returns true. In that child:
+    /// returns false, and the caller runs the test body.
+    pub fn ran_in_child(test: &str) -> bool {
+        if std::env::var_os(CHILD).is_some() {
+            return false;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{test} failed in its child:\n{log}");
+        assert!(log.contains("1 passed"), "{test} did not run:\n{log}");
+        true
+    }
+
+    /// No file may grow past `bytes` from now on; `None` lifts the limit.
+    pub fn limit_file_size(bytes: Option<u64>) {
+        // SAFETY: plain libc calls on valid, owned rlimit values.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut limit = std::mem::zeroed::<libc::rlimit>();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
+            limit.rlim_cur = bytes.map_or(limit.rlim_max, |b| b.min(limit.rlim_max));
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_full_disk_never_leaves_a_cut_off_recording_under_its_name() {
+        const TEST: &str =
+            "userdata::tests::a_full_disk_never_leaves_a_cut_off_recording_under_its_name";
+        if full_disk::ran_in_child(TEST) {
+            return;
+        }
+        let dir = std::env::temp_dir()
+            .join(format!("bolo-full-disk-rec-{}", std::process::id()))
+            .join("recordings");
+        let _ = std::fs::remove_dir_all(&dir);
+        full_disk::limit_file_size(Some(1000));
+        let saved = save_recording_wav_in(&dir, "rec_1", &[7u8; 4000]);
+        full_disk::limit_file_size(None);
+        assert!(saved.is_err(), "the write must fail on the full disk");
+        assert!(
+            !dir.join("rec_1.wav").exists(),
+            "a cut-off recording was left under its final name"
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
 
     #[test]
     fn private_session_directory_has_private_mode() {
@@ -118,6 +226,42 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"RIFF");
         assert_eq!(mode(&dir), 0o700);
         assert_eq!(mode(&path), 0o600);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A writer that gets `room` bytes onto the disk, then finds it full.
+    fn write_until_full(mut file: &File, bytes: &[u8], room: usize) -> io::Result<()> {
+        file.write_all(&bytes[..room])?;
+        Err(io::Error::from_raw_os_error(libc::ENOSPC))
+    }
+
+    #[test]
+    fn a_recording_cut_short_by_a_full_disk_leaves_no_file_behind() {
+        let root = std::env::temp_dir().join(format!("bolo-full-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("recordings");
+        let path = dir.join("rec_1.wav");
+        let wav = vec![7u8; 4000];
+
+        let err =
+            replace_private_file_via(&path, |file| write_until_full(file, &wav, 1000)).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
+        assert!(
+            !path.exists(),
+            "no truncated recording under its final name"
+        );
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "no temp file left"
+        );
+
+        // An earlier recording under that name is kept whole.
+        save_recording_wav_in(&dir, "rec_1", &wav).unwrap();
+        replace_private_file_via(&path, |file| write_until_full(file, &[1u8; 4000], 10))
+            .unwrap_err();
+        assert_eq!(std::fs::read(&path).unwrap(), wav);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 
