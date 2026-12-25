@@ -2,6 +2,7 @@
 //! a real UI exists. Read fresh on every use so edits apply without a
 //! daemon restart.
 
+use crate::sound_alike::Term;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -595,9 +596,11 @@ pub fn write_keeping_comments(name: &str, body: &str) -> std::io::Result<()> {
 }
 
 const VOCAB_STARTER: &str = "\
-# Bolo vocabulary — one term per line, exact spelling.
+# Bolo vocabulary - one term per line, exact spelling.
 # These are fed to the speech-to-text engine so names and jargon come out
 # right (e.g. Groq, Claude). Lines starting with # are ignored.
+# If a word still comes out wrong, name what Bolo writes instead:
+#   Groq = Grok, Grock
 Groq
 Claude
 Bolo
@@ -665,7 +668,7 @@ pub fn vocabulary_prompt() -> Option<String> {
     read_uncommented("vocabulary.txt").and_then(|terms| {
         let sanitized: Vec<String> = terms
             .lines()
-            .map(sanitize_vocabulary_term)
+            .map(|line| sanitize_vocabulary_term(&Term::parse(line).word))
             .filter(|t| !t.is_empty())
             .collect();
         if sanitized.is_empty() {
@@ -681,13 +684,13 @@ pub fn enhance_prompt() -> Option<String> {
     read_uncommented("enhance_prompt.txt")
 }
 
-pub fn read_user_vocabulary_terms() -> Vec<String> {
+pub fn read_user_vocabulary() -> Vec<Term> {
     read_uncommented("vocabulary.txt")
         .map(|terms| {
             terms
                 .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
+                .map(Term::parse)
+                .filter(|t| !t.word.is_empty())
                 .collect()
         })
         .unwrap_or_default()
