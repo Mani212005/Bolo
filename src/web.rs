@@ -936,6 +936,8 @@ fn poll(
         "pill_style": doc.str_at(&["pill", "style"], PillConfig::default().style.as_str()),
         "pill_show_when_idle": doc.bool_at(&["pill", "show_when_idle"], true),
         "history_rev": history_rev,
+        // The page re-renders both notices from every poll.
+        "permission_problems": crate::hotkey::permission_problems(doc.bool_at(&["vision", "enabled"], true)),
         "save_notices": crate::disk::notices(),
     });
     if let Some(history) = history {
@@ -1738,6 +1740,17 @@ mod tests {
                 body.len()
             ),
         )
+    }
+
+    #[test]
+    fn every_poll_carries_the_notices_the_page_renders_from_it() {
+        let port = spawn_dashboard(scratch_config("poll-notices"));
+        let (head, body) = lib_get(port, "/api/poll?history_rev=");
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let poll: Value = serde_json::from_str(&body).unwrap();
+        // An absent list hides the notice the full state showed a second before.
+        assert!(poll["permission_problems"].is_array(), "{body}");
+        assert!(poll["save_notices"].is_array(), "{body}");
     }
 
     #[test]
