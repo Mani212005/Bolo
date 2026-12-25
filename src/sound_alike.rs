@@ -54,35 +54,145 @@ impl Term {
     }
 }
 
-/// A term with everything that stands for it, itself included, as [`plain`].
-struct Listed<'a> {
-    term: &'a Term,
-    named: Vec<String>,
+/// How some words are spelled and sound.
+struct Spelling {
+    /// "AI-DOs" is "ai dos": what makes two spellings the same words.
+    plain: String,
+    /// The letters and digits, in lower case. Empty if there are others than
+    /// English ones, which this cannot sound out.
+    letters: Vec<u8>,
+    sounds: Vec<u8>,
 }
 
-fn list(terms: &[Term]) -> Vec<Listed<'_>> {
-    terms
-        .iter()
-        .map(|term| Listed {
-            term,
-            named: term
-                .sounds
+impl Spelling {
+    fn new(words: &str) -> Self {
+        let lower = words.to_lowercase();
+        let english: &[u8] = if lower.is_ascii() {
+            lower.as_bytes()
+        } else {
+            &[]
+        };
+        Self {
+            letters: english
                 .iter()
-                .chain([&term.word])
-                .map(|s| plain(s))
+                .copied()
+                .filter(u8::is_ascii_alphanumeric)
                 .collect(),
+            sounds: sounds(english),
+            plain: lower.replace(['-', '.'], " ").replace('\u{2019}', "'"),
+        }
+    }
+}
+
+/// A term ready to be looked for.
+struct Listed<'a> {
+    term: &'a Term,
+    spelling: Spelling,
+    /// Everything that always stands for it, as [`Spelling::plain`].
+    named: Vec<String>,
+    /// Of how many parts it is: "New Delhi", "Next.js" and "Bloc-inv" have two.
+    parts: usize,
+    /// Whether an "'s" is part of what was heard, not an ending.
+    ends_in_s: bool,
+}
+
+impl<'a> Listed<'a> {
+    fn new(term: &'a Term) -> Self {
+        let spelling = Spelling::new(&term.word);
+        let sounds = term.sounds.iter().map(|s| Spelling::new(s).plain);
+        Self {
+            term,
+            named: sounds.chain([spelling.plain.clone()]).collect(),
+            parts: spelling.plain.split_whitespace().count(),
+            ends_in_s: spelling.plain.ends_with('s'),
+            spelling,
+        }
+    }
+
+    /// Whether `heard` is this term without its breaks: "Nextjs", "GPT5",
+    /// "wifi".
+    fn runs_together(&self, heard: &Spelling) -> bool {
+        self.parts > 1 && !heard.letters.is_empty() && heard.letters == self.spelling.letters
+    }
+
+    /// Whether `heard`, of `count` words, is close to this term.
+    fn sounds_like(&self, heard: &Spelling, count: usize) -> bool {
+        let (sounds, meant) = (&self.spelling.sounds, &self.spelling.letters);
+        let heard_letters = &heard.letters;
+        if !same_sounds(&heard.sounds, sounds)
+            || meant.len() < MIN_LETTERS
+            || heard_letters.len() < MIN_LETTERS
+        {
+            return false;
+        }
+        let far = distance(heard_letters, meant);
+        // A name that fell apart is spelled right but for a letter.
+        let allowed = if count > self.parts {
+            1
+        } else {
+            (meant.len() / 3).min(3)
+        };
+        let (first, first_meant) = (heard_letters[0], meant[0]);
+        far <= allowed
+            && (first == first_meant
+                || far <= 1 && vowel(first) && vowel(first_meant)
+                || [b"ckq", b"sxz"]
+                    .iter()
+                    .any(|alike| alike.contains(&first) && alike.contains(&first_meant)))
+    }
+}
+
+/// One to three words as they were heard, and what they are without an "'s".
+struct Phrase<'t> {
+    whole: Spelling,
+    stem: Option<(Spelling, &'t str)>,
+}
+
+impl<'t> Phrase<'t> {
+    fn new(text: &'t str) -> Self {
+        let stem = ["'s", "\u{2019}s"].iter().find_map(|ending| {
+            let stem = text.strip_suffix(ending)?;
+            Some((Spelling::new(stem), &text[stem.len()..]))
+        });
+        Self {
+            whole: Spelling::new(text),
+            stem,
+        }
+    }
+
+    /// What to compare with `term`, and the ending to keep: `Bolo's` is `Bolo`
+    /// and an ending, but "AIDO's" is how a term that ends in an s was heard.
+    fn against(&self, term: &Listed) -> (&Spelling, &'t str) {
+        match &self.stem {
+            Some((stem, ending)) if !term.ends_in_s => (stem, ending),
+            _ => (&self.whole, ""),
+        }
+    }
+
+    /// The term that this always stands for.
+    fn named<'a>(&self, terms: &[Listed<'a>]) -> Option<(&'a Term, &'t str)> {
+        terms.iter().find_map(|listed| {
+            let (stem, ending) = self.against(listed);
+            if listed.named.contains(&self.whole.plain) {
+                Some((listed.term, ""))
+            } else {
+                let named = listed.named.contains(&stem.plain);
+                named.then_some((listed.term, ending))
+            }
         })
-        .collect()
+    }
 }
 
 /// `text` with every sound-alike of a term replaced by the term.
 pub fn correct(text: &str, terms: &[Term]) -> String {
-    let terms = list(terms);
+    let terms: Vec<_> = terms.iter().map(Listed::new).collect();
     let words = words(text);
     let mut out = String::with_capacity(text.len());
     let (mut done, mut i) = (0, 0);
     while i < words.len() {
-        let Some((term, count, ending)) = find(text, &words[i..], &terms) else {
+        let found = find(text, &words[i..], &terms)
+            .filter(|&(_, count, _)| !in_address(text, words[i].start, words[i + count - 1].end));
+        let Some((term, count, ending)) = found else {
             i += 1;
             continue;
         };
@@ -97,95 +207,57 @@ pub fn correct(text: &str, terms: &[Term]) -> String {
     out
 }
 
+/// Whether `text[start..end]` is a piece of a file path or a web address,
+/// which must stay as it is: "target/release/bolo", "app.aideos.com".
+fn in_address(text: &str, start: usize, end: usize) -> bool {
+    let before = text[..start].rsplit(char::is_whitespace).next();
+    let after = text[end..].split(char::is_whitespace).next();
+    let (before, after) = (before.unwrap_or(""), after.unwrap_or(""));
+    let joins = |dot: Option<char>, next: Option<char>| {
+        dot == Some('.') && next.is_some_and(char::is_alphanumeric)
+    };
+    let mut ahead = after.chars();
+    before.contains(['/', '\\', '@', '_'])
+        || after.contains(['/', '\\', '@', '_'])
+        || before.ends_with('.')
+        || joins(ahead.next(), ahead.next())
+}
+
 /// The term that the first of `words` stand for, how many of them, and an
 /// ending to keep.
-fn find<'a>(
-    text: &'a str,
+fn find<'a, 't>(
+    text: &'t str,
     words: &[Range<usize>],
     terms: &[Listed<'a>],
-) -> Option<(&'a Term, usize, &'a str)> {
-    let phrases: Vec<&str> = (1..=words.len().min(MAX_WORDS))
+) -> Option<(&'a Term, usize, &'t str)> {
+    let phrases: Vec<Phrase> = (1..=words.len().min(MAX_WORDS))
         .take_while(|&n| {
             n == 1 || matches!(&text[words[n - 2].end..words[n - 1].start], " " | "-" | ".")
         })
-        .map(|n| &text[words[0].start..words[n - 1].end])
+        .map(|n| Phrase::new(&text[words[0].start..words[n - 1].end]))
         .collect();
-    let named = |phrase: &'a str| {
-        let whole = plain(phrase);
-        terms.iter().find_map(|Listed { term, named }| {
-            if named.contains(&whole) {
-                return Some((*term, ""));
-            }
-            let (stem, ending) = split_ending(phrase, term);
-            (!ending.is_empty() && named.contains(&plain(stem))).then_some((*term, ending))
-        })
-    };
     for (n, phrase) in phrases.iter().enumerate().rev() {
-        if let Some((term, ending)) = named(phrase) {
+        if let Some((term, ending)) = phrase.named(terms) {
             return Some((term, n + 1, ending));
         }
     }
     for (n, phrase) in phrases.iter().enumerate() {
-        let parts: Vec<&str> = words[..n + 1].iter().map(|w| &text[w.clone()]).collect();
+        let parts = || words[..n + 1].iter().map(|w| &text[w.clone()]);
         // "DOs" in "AI DOs" is a piece of a name, not the word "dos".
-        let real = |word: &&str| ordinary(word) && !(n > 0 && mixed_case(word));
-        for Listed { term, .. } in terms {
-            let (stem, ending) = split_ending(phrase, term);
-            if sounds_like(stem, term, n + 1)
-                && !parts.iter().all(real)
-                // "a aideos" is not one word, whatever it sounds like.
-                && (n == 0 || !parts.iter().any(|&part| named(part).is_some()))
-            {
-                return Some((term, n + 1, ending));
+        let real = |word: &str| ordinary(word) && !(n > 0 && mixed_case(word));
+        for listed in terms {
+            let (stem, ending) = phrase.against(listed);
+            let close = n == 0 && listed.runs_together(stem)
+                || listed.sounds_like(stem, n + 1)
+                    && !parts().all(real)
+                    // "a aideos" is not one word, whatever it sounds like.
+                    && (n == 0 || !parts().any(|part| Phrase::new(part).named(terms).is_some()));
+            if close {
+                return Some((listed.term, n + 1, ending));
             }
         }
     }
     None
-}
-
-/// `Bolo's` is `Bolo` and an ending to keep. But for a term that ends in an s,
-/// "AIDO's" is how the whole word was heard.
-fn split_ending<'a>(phrase: &'a str, term: &Term) -> (&'a str, &'a str) {
-    let own_s = term.word.ends_with(['s', 'S']);
-    let at = ["'s", "\u{2019}s"]
-        .iter()
-        .find_map(|ending| phrase.strip_suffix(ending))
-        .map_or(phrase.len(), str::len);
-    let kept = if own_s { phrase.len() } else { at };
-    (if own_s { phrase } else { &phrase[..at] }, &phrase[kept..])
-}
-
-/// What makes two spellings the same words: "AI-DOs" is "AI DOS".
-fn plain(words: &str) -> String {
-    words
-        .to_lowercase()
-        .replace(['-', '.'], " ")
-        .replace('\u{2019}', "'")
-}
-
-/// Whether `phrase`, heard as `count` words, is close to `term`.
-fn sounds_like(phrase: &str, term: &Term, count: usize) -> bool {
-    if phrase.len().abs_diff(term.word.len()) > 5
-        || !phrase.is_ascii()
-        || !term.word.bytes().all(|b| b.is_ascii_alphabetic())
-    {
-        return false;
-    }
-    let letters = |s: &str| -> Vec<u8> {
-        s.bytes()
-            .filter(u8::is_ascii_alphabetic)
-            .map(|b| b.to_ascii_lowercase())
-            .collect()
-    };
-    let (heard, meant) = (letters(phrase), letters(&term.word));
-    if meant.len() < MIN_LETTERS || heard.len() < MIN_LETTERS {
-        return false;
-    }
-    let far = distance(&heard, &meant);
-    let allowed = if count > 1 { 1 } else { meant.len() / 3 };
-    far <= allowed.min(3)
-        && (heard[0] == meant[0] || far <= 1 && vowel(heard[0]) && vowel(meant[0]))
-        && sounds(&heard) == sounds(&meant)
 }
 
 fn vowel(letter: u8) -> bool {
@@ -196,12 +268,15 @@ fn vowel(letter: u8) -> bool {
 }
 
 /// The sounds of a word, roughly: consonants that are easily mistaken for each
-/// other are one, and so are all the vowels between two consonants.
-fn sounds(letters: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::with_capacity(letters.len());
-    for (i, &letter) in letters.iter().enumerate() {
-        let next = letters.get(i + 1);
+/// other are one, and so are all the vowels between two consonants. An e at
+/// the end is silent.
+fn sounds(text: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(text.len());
+    for (i, &letter) in text.iter().enumerate() {
+        let next = text.get(i + 1);
         let sound = match letter {
+            _ if !letter.is_ascii_alphanumeric() => continue,
+            b'e' if next.is_none() && i > 0 && !vowel(text[i - 1]) => continue,
             _ if vowel(letter) => b'a',
             b'p' if next == Some(&b'h') => b'f',
             b'c' if matches!(next, Some(b'e' | b'i' | b'y')) => b's',
@@ -213,11 +288,30 @@ fn sounds(letters: &[u8]) -> Vec<u8> {
             b'm' => b'n',
             other => other,
         };
-        if out.last() != Some(&sound) {
+        if out.last() != Some(&sound) || sound.is_ascii_digit() {
             out.push(sound);
         }
     }
     out
+}
+
+/// Whether a word with the sounds `heard` may be the one with the sounds
+/// `meant`. Four consonants are enough to know a word without its vowels, and
+/// without an r that has no vowel behind it, which many people do not say.
+fn same_sounds(heard: &[u8], meant: &[u8]) -> bool {
+    let consonants = |sounds: &[u8]| -> Vec<u8> {
+        let next = sounds.iter().skip(1).map(Some).chain([None]);
+        sounds
+            .iter()
+            .zip(next)
+            .filter(|&(&s, next)| s != b'a' && (s != b'r' || next == Some(&b'a')))
+            .map(|(&s, _)| s)
+            .collect()
+    };
+    heard == meant || {
+        let meant = consonants(meant);
+        meant.len() >= 4 && consonants(heard) == meant
+    }
 }
 
 /// How many letters to add, drop or change to turn `a` into `b`.
@@ -372,6 +466,57 @@ mod tests {
             "Priya uses Vercel and Supabase"
         );
         assert_eq!(correct("Preya's page", &terms), "Priya's page");
+        let terms = ["Coimbatore", "Kubernetes", "Xiomara", "Chatwoot"].map(Term::parse);
+        assert_eq!(
+            correct("Superbase, Coimbator, Kubernets, Siomara, Chadwood", &terms),
+            "Superbase, Coimbatore, Kubernetes, Xiomara, Chatwoot"
+        );
+        assert_eq!(
+            correct("use Superbase", &[Term::parse("Supabase")]),
+            "use Supabase"
+        );
+    }
+
+    #[test]
+    fn a_term_may_have_breaks_digits_and_capitals() {
+        let terms = [
+            "Bloc-inv",
+            "Next.js",
+            "Three.js",
+            "GPT-5",
+            "New Delhi",
+            "Wi-Fi",
+            "PostgreSQL",
+            "Rolls-Royce",
+            "Web3",
+        ]
+        .map(Term::parse);
+        for (heard, written) in [
+            ("the block inv page", "the Bloc-inv page"),
+            (
+                "Bloc inv, BlocInv and block-inv",
+                "Bloc-inv, Bloc-inv and Bloc-inv",
+            ),
+            ("next js, NextJS, Next.JS", "Next.js, Next.js, Next.js"),
+            ("GPT 5, GPT5 and gpt-5", "GPT-5, GPT-5 and GPT-5"),
+            ("new delhi and New Dehli", "New Delhi and New Delhi"),
+            ("wifi and Rolls Royse", "Wi-Fi and Rolls-Royce"),
+            (
+                "a Postgre SQL and a PostgresQL",
+                "a PostgreSQL and a PostgreSQL",
+            ),
+        ] {
+            assert_eq!(correct(heard, &terms), written);
+        }
+        for text in [
+            "GPT 4, GPT-51 and GPT",
+            "a new deli, new dolly and the new daily",
+            "it was blocking, in a block, in block five",
+            "next, just the three jays",
+            "on the web 3 people wrote",
+        ] {
+            assert_eq!(correct(text, &terms), text);
+        }
     }
 
     #[test]
@@ -429,6 +574,14 @@ mod tests {
             aideos("see aideos.com and app.aideos.com"),
             "see aideos.com and app.aideos.com"
         );
+        for text in [
+            "run target/release/aidos/x",
+            "open aidos.mp4",
+            "src/aidos",
+            "me@aidos",
+        ] {
+            assert_eq!(aideos(text), text);
+        }
         assert_eq!(
             correct("iPhone and npm", &["iPhone", "npm"].map(Term::parse)),
             "iPhone and npm"
@@ -463,7 +616,7 @@ mod tests {
             .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
             .map(Term::parse)
             .collect();
-        let terms = list(&terms);
+        let terms: Vec<_> = terms.iter().map(Listed::new).collect();
         let mut changes = std::collections::BTreeMap::<(String, String), usize>::new();
         let (mut transcripts, mut count) = (0, 0);
         for line in read("BOLO_TRANSCRIPTS").lines() {
