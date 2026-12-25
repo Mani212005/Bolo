@@ -700,14 +700,21 @@ pub fn end_process() -> ! {
     unsafe { libc::_exit(0) }
 }
 
-/// Quits Bolo: the rows a full disk kept out of the history go in first if
-/// they can now, and the user is told of any that cannot, as they are lost.
-pub(crate) fn quit(cfg: &Config) -> ! {
-    if let Err(e) = crate::userdata::flush_unsaved_history() {
-        let left = crate::userdata::unsaved_history_rows();
-        eprintln!("[history] quitting with {left} row(s) not saved: {e}");
-        notify_warning(cfg, &crate::disk::unsaved_at_quit(left, &e));
-    }
+/// Before Bolo quits or restarts: the rows a full disk kept out of the
+/// history go in if they can now, and the user is told of any that cannot,
+/// as they are lost. Returns what the user was told.
+pub(crate) fn save_waiting_history(cfg: &Config) -> Option<String> {
+    let e = crate::userdata::flush_unsaved_history().err()?;
+    let left = crate::userdata::unsaved_history_rows();
+    eprintln!("[history] quitting with {left} row(s) not saved: {e}");
+    let message = crate::disk::unsaved_at_quit(left, &e);
+    notify_warning(cfg, &message);
+    Some(message)
+}
+
+/// Quits Bolo, saving the rows still waiting for the history first.
+fn quit(cfg: &Config) -> ! {
+    save_waiting_history(cfg);
     end_process()
 }
 
@@ -2432,6 +2439,48 @@ mod tests {
 
     use crate::events::testing::{next, subscribe};
     use serde_json::json;
+
+    #[test]
+    fn quitting_saves_the_rows_a_full_disk_refused_or_says_they_are_lost() {
+        const TEST: &str =
+            "daemon::tests::quitting_saves_the_rows_a_full_disk_refused_or_says_they_are_lost";
+        if crate::userdata::full_disk::ran_in_child(TEST) {
+            return;
+        }
+        let home = std::env::temp_dir().join(format!("bolo-quit-waiting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::env::set_var("HOME", &home);
+        std::fs::create_dir_all(crate::userdata::data_dir()).unwrap();
+        let mut cfg = Config::load(std::path::Path::new("config.toml")).unwrap();
+        cfg.daemon.notifications = false;
+        let row = || crate::userdata::HistoryRecord {
+            id: Some("rec_1"),
+            kind: "dictation",
+            text: "Spoken on a full disk.",
+            audio_id: Some("rec_1"),
+            duration_s: Some(1.0),
+            images: None,
+            context: crate::userdata::HistoryContext::from_app(None),
+        };
+
+        crate::userdata::full_disk::limit_file_size(Some(0));
+        assert!(crate::userdata::save_history(row()).is_err());
+        let told = save_waiting_history(&cfg).unwrap();
+        crate::userdata::full_disk::limit_file_size(None);
+        assert!(
+            told.starts_with("Bolo could not save 1 dictation to History")
+                && told.ends_with("Its text is not kept after Bolo quits."),
+            "{told}"
+        );
+
+        assert_eq!(save_waiting_history(&cfg), None);
+        let texts: Vec<_> = crate::userdata::read_history(10)
+            .iter()
+            .map(|row| row["text"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(texts, ["Spoken on a full disk."]);
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     /// Daemon state with a live event hub, as `run` builds it.
     fn daemon_state() -> (Arc<Mutex<Shared>>, EventHub, Config) {

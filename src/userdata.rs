@@ -843,12 +843,15 @@ pub fn clear_history() -> io::Result<()> {
     clear_history_in(&data_dir())
 }
 
-/// Drops every history row. Recordings are never deleted, so the recordings
-/// folder is left alone.
+/// Drops every history row, those still waiting to go in too. Recordings are
+/// never deleted, so the recordings folder is left alone.
 fn clear_history_in(dir: &Path) -> io::Result<()> {
+    let mut unsaved = UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
     let _lock = lock_history(dir)?;
     remove_if_present(&dir.join("history.jsonl"))?;
-    remove_if_present(&dir.join("history.jsonl.tmp"))
+    remove_if_present(&dir.join("history.jsonl.tmp"))?;
+    unsaved.remove(dir);
+    Ok(())
 }
 
 // ---- scratchpad ----
@@ -1346,6 +1349,31 @@ mod history_row_tests {
         );
         flush_unsaved_history_in(&dir).unwrap();
         assert_eq!(texts(&dir).len(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rows_waiting_on_a_full_disk_do_not_come_back_after_clearing_history() {
+        const TEST: &str = "userdata::history_row_tests::rows_waiting_on_a_full_disk_do_not_come_back_after_clearing_history";
+        if full_disk::ran_in_child(TEST) {
+            return;
+        }
+        let dir = scratch_dir("clear-waiting");
+        let recording = save_recording_wav_in(&dir.join("recordings"), "rec_2", b"RIFF").unwrap();
+        append_history_entry(&dir, &entry("rec_1", "Saved before the disk filled.")).unwrap();
+        let before = fs::metadata(dir.join("history.jsonl")).unwrap().len();
+
+        full_disk::limit_file_size(Some(before));
+        assert!(append_history_entry(&dir, &entry("rec_2", "Spoken on a full disk.")).is_err());
+        clear_history_in(&dir).unwrap();
+        full_disk::limit_file_size(None);
+
+        assert_eq!(unsaved_history_rows_in(&dir), 0);
+        flush_unsaved_history_in(&dir).unwrap();
+        assert!(texts(&dir).is_empty());
+        append_history_entry(&dir, &entry("rec_3", "Spoken after clearing.")).unwrap();
+        assert_eq!(texts(&dir), ["Spoken after clearing."]);
+        assert_eq!(fs::read(&recording).unwrap(), b"RIFF");
         fs::remove_dir_all(dir).unwrap();
     }
 

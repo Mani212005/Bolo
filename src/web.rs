@@ -705,6 +705,7 @@ pub(crate) fn route(
         let cfg = cfg.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
+            crate::daemon::save_waiting_history(&cfg);
             let managed = std::process::Command::new("systemctl")
                 .args(["--user", "restart", "bolo.service"])
                 .status()
@@ -712,7 +713,7 @@ pub(crate) fn route(
             if !managed {
                 // Fallback: launch a fresh daemon and exit this one.
                 match crate::spawn_background_daemon(&config_path) {
-                    Ok(()) => crate::daemon::quit(&cfg),
+                    Ok(()) => crate::daemon::end_process(),
                     Err(e) => eprintln!("[daemon] restart failed: {e:#}"),
                 }
             }
