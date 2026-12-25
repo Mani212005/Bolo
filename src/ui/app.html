@@ -2155,15 +2155,22 @@
     return str.replace(/"/g, "&quot;");
   }
 
+  // "word = sound, sound". Only an = that stands alone splits, as in
+  // Term::parse: "E=mc2" is a word.
+  function splitTerm(line) {
+    const [, word, sounds = ""] = /^(?:(.*?)\s)?\s*=(?:\s(.*))?$/.exec(line) || [, line];
+    return [(word || "").trim(), sounds];
+  }
+
   function renderVocab() {
     const box = $("vocabChips");
     box.innerHTML = "";
     (state.vocab || []).forEach((line, idx) => {
-      const [word, sounds = ""] = line.split("=");
+      const [word, sounds] = splitTerm(line);
       const count = sounds.split(",").filter(s => s.trim()).length;
       const chip = document.createElement("div");
       chip.className = "chip";
-      chip.innerHTML = `<button class="chip-edit" title="${escapeAttr(escapeHtml(line))}">${escapeHtml(word.trim())}${count ? ` <span class="chip-sounds">+${count}</span>` : ""}</button> <button class="chip-remove" aria-label="Remove">✕</button>`;
+      chip.innerHTML = `<button class="chip-edit" title="${escapeAttr(escapeHtml(line))}">${escapeHtml(word)}${count ? ` <span class="chip-sounds">+${count}</span>` : ""}</button> <button class="chip-remove" aria-label="Remove">✕</button>`;
       chip.querySelector(".chip-edit").onclick = () => {
         $("newVocabInput").value = line;
         $("newVocabInput").focus();
@@ -2184,7 +2191,7 @@
 
   $("addVocabBtn").onclick = () => {
     const line = $("newVocabInput").value.trim();
-    const word = (l) => l.split("=")[0].trim();
+    const word = (l) => splitTerm(l)[0];
     if (word(line)) {
       // A term that is already there gets the new line in its place.
       const at = state.vocab.findIndex(l => word(l) === word(line));

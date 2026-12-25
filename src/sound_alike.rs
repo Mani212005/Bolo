@@ -3,9 +3,9 @@
 //!
 //! Two ways to catch one. A line of the vocabulary may name its sound-alikes,
 //! `aideos = AIDO, AI DOS`; these are always replaced. Any other word is
-//! replaced only if it is no word at all, neither English nor known to Bolo,
-//! and is close to a vocabulary word in both sound and spelling. So "ideas",
-//! "audio" and "adios" stay whatever the vocabulary has.
+//! replaced only if it is no word at all, neither English nor known to Bolo
+//! nor a name in code, and is close to a vocabulary word in both sound and
+//! spelling. So "ideas", "audio" and "to_uri" stay whatever the vocabulary has.
 
 use crate::vocab::DEV_TERMS;
 use std::ops::Range;
@@ -24,9 +24,16 @@ pub struct Term {
 }
 
 impl Term {
-    /// `aideos` or `aideos = AIDUS, AIDO, AI DOS`.
+    /// `aideos` or `aideos = AIDUS, AIDO, AI DOS`. Only an = that stands alone
+    /// begins the sound-alikes: `E=mc2` is a word. The settings page splits
+    /// lines by the same rule.
     pub fn parse(line: &str) -> Self {
-        let (word, sounds) = line.split_once('=').unwrap_or((line, ""));
+        let blank = |c: Option<char>| c.is_none_or(char::is_whitespace);
+        let (word, sounds) = line
+            .match_indices('=')
+            .map(|(at, _)| (&line[..at], &line[at + 1..]))
+            .find(|(word, sounds)| blank(word.chars().next_back()) && blank(sounds.chars().next()))
+            .unwrap_or((line, ""));
         Self {
             word: word.trim().to_string(),
             sounds: sounds
@@ -109,8 +116,7 @@ impl<'a> Listed<'a> {
         }
     }
 
-    /// Whether `heard` is this term without its breaks: "Nextjs", "GPT5",
-    /// "wifi".
+    /// Whether `heard` is this term without its breaks: "Threejs", "GPT5".
     fn runs_together(&self, heard: &Spelling) -> bool {
         self.parts > 1 && !heard.letters.is_empty() && heard.letters == self.spelling.letters
     }
@@ -161,10 +167,11 @@ impl<'t> Phrase<'t> {
     }
 
     /// What to compare with `term`, and the ending to keep: `Bolo's` is `Bolo`
-    /// and an ending, but "AIDO's" is how a term that ends in an s was heard.
+    /// and an ending, and so is `Kubernetes's`, but "AIDO's" is how a term that
+    /// ends in an s was heard.
     fn against(&self, term: &Listed) -> (&Spelling, &'t str) {
         match &self.stem {
-            Some((stem, ending)) if !term.ends_in_s => (stem, ending),
+            Some((stem, ending)) if !term.ends_in_s || stem.plain.ends_with('s') => (stem, ending),
             _ => (&self.whole, ""),
         }
     }
@@ -243,11 +250,15 @@ fn find<'a, 't>(
     }
     for (n, phrase) in phrases.iter().enumerate() {
         let parts = || words[..n + 1].iter().map(|w| &text[w.clone()]);
+        if parts().any(in_code) {
+            break;
+        }
         // "DOs" in "AI DOs" is a piece of a name, not the word "dos".
         let real = |word: &str| ordinary(word) && !(n > 0 && mixed_case(word));
         for listed in terms {
             let (stem, ending) = phrase.against(listed);
-            let close = n == 0 && listed.runs_together(stem)
+            // "Threejs" is Three.js, but "anyone" is not "Any one".
+            let close = n == 0 && listed.runs_together(stem) && !ordinary(&stem.plain)
                 || listed.sounds_like(stem, n + 1)
                     && !parts().all(real)
                     // "a aideos" is not one word, whatever it sounds like.
@@ -342,6 +353,11 @@ fn ordinary(word: &str) -> bool {
 /// Capitals after the first letter, but not only capitals: "DOs", "AIDeos".
 fn mixed_case(word: &str) -> bool {
     word.chars().skip(1).any(char::is_uppercase) && word.chars().any(char::is_lowercase)
+}
+
+/// Whether `word` is written as only names in code are: "to_uri", "toUri".
+fn in_code(word: &str) -> bool {
+    word.contains('_') || word.starts_with(char::is_lowercase) && mixed_case(word)
 }
 
 fn is_dev_term(word: &str) -> bool {
@@ -497,10 +513,10 @@ mod tests {
                 "Bloc inv, BlocInv and block-inv",
                 "Bloc-inv, Bloc-inv and Bloc-inv",
             ),
-            ("next js, NextJS, Next.JS", "Next.js, Next.js, Next.js"),
+            ("next js, ThreeJS, Next.JS", "Next.js, Three.js, Next.js"),
             ("GPT 5, GPT5 and gpt-5", "GPT-5, GPT-5 and GPT-5"),
             ("new delhi and New Dehli", "New Delhi and New Delhi"),
-            ("wifi and Rolls Royse", "Wi-Fi and Rolls-Royce"),
+            ("wi fi and Rolls Royse", "Wi-Fi and Rolls-Royce"),
             (
                 "a Postgre SQL and a PostgresQL",
                 "a PostgreSQL and a PostgreSQL",
@@ -517,6 +533,72 @@ mod tests {
         ] {
             assert_eq!(correct(text, &terms), text);
         }
+    }
+
+    #[test]
+    fn real_words_stay_when_a_term_has_them_in_two() {
+        let terms = [
+            "Any one",
+            "Note Book",
+            "Out-look",
+            "Every day",
+            "E-mail",
+            "Wi-Fi",
+            "Back end",
+            "Code base",
+            "Git Hub",
+        ];
+        let terms = terms.map(Term::parse);
+        for text in [
+            "is anyone in my notebook",
+            "the outlook for everyday email",
+            "the backend and its codebase are on GitHub",
+            "Notebooks and emails over wifi, not anyone's",
+        ] {
+            assert_eq!(correct(text, &terms), text);
+        }
+    }
+
+    #[test]
+    fn names_in_code_stay() {
+        let terms = ["Tauri", "Bloc-inv"].map(Term::parse);
+        for text in ["call to_uri and _tauri_", "call toUri", "set bloc_inv"] {
+            assert_eq!(correct(text, &terms), text);
+        }
+        // Unless the line names them.
+        let named = [Term::parse("Tauri = to_uri")];
+        assert_eq!(correct("open to_uri", &named), "open Tauri");
+    }
+
+    #[test]
+    fn a_term_may_contain_an_equals_sign() {
+        for word in ["E=mc2", "a==b", "x=1, y=2"] {
+            assert_eq!(Term::parse(word).word, word);
+            assert!(Term::parse(word).sounds.is_empty());
+        }
+        assert_eq!(correct("so E=mc2", &[Term::parse("E=mc2")]), "so E=mc2");
+        let named = Term::parse("E=mc2 = E equals MC squared");
+        assert_eq!(
+            (&*named.word, &*named.sounds[0]),
+            ("E=mc2", "E equals MC squared")
+        );
+        // A line that is not finished yet.
+        assert_eq!(Term::parse("Groq =").word, "Groq");
+        assert_eq!(Term::parse("= Grok").word, "");
+    }
+
+    #[test]
+    fn a_possessive_after_an_s_stays() {
+        let terms = ["Kubernetes", "aideos = AIDO"].map(Term::parse);
+        assert_eq!(
+            correct(
+                "Kubernetes's docs, kubernets's docs and AIDOS's page",
+                &terms
+            ),
+            "Kubernetes's docs, Kubernetes's docs and aideos's page"
+        );
+        // Here the 's is how the end of the word was heard.
+        assert_eq!(correct("the AIDO's page", &terms), "the aideos page");
     }
 
     #[test]
