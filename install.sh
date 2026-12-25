@@ -34,6 +34,7 @@ if [ "$OS" = "Linux" ]; then
     command -v cmake >/dev/null 2>&1 || need_pkgs+=(cmake)
     command -v pkg-config >/dev/null 2>&1 || need_pkgs+=(pkg-config)
     pkg-config --exists alsa 2>/dev/null || need_pkgs+=(libasound2-dev)
+    pkg-config --exists openssl 2>/dev/null || need_pkgs+=(libssl-dev)
     ls /usr/lib/llvm-*/lib/libclang*.so* >/dev/null 2>&1 \
         || ls /usr/lib/x86_64-linux-gnu/libclang*.so* >/dev/null 2>&1 \
         || [ -n "${LIBCLANG_PATH:-}" ] || need_pkgs+=(libclang-dev)
