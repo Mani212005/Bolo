@@ -126,25 +126,13 @@
     display: flex;
     align-items: center;
   }
-  .search-box .search-input,
   input[type="text"].search-input {
-    width: 100%;
-    background: var(--surface);
-    border: 1px solid var(--card-border);
     border-radius: var(--radius-md);
     padding: 12px 42px 12px 46px !important;
     font-size: 14px;
     line-height: 1.4;
-    color: var(--text);
-    outline: none;
     transition: border-color 0.2s, box-shadow 0.2s;
   }
-  .search-box .search-input:focus,
-  input[type="text"].search-input:focus {
-    border-color: rgba(56, 189, 248, 0.4);
-    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.12);
-  }
-  .search-box .search-input::placeholder,
   input[type="text"].search-input::placeholder {
     color: var(--muted);
     font-weight: 400;
@@ -254,7 +242,6 @@
     overflow: hidden;
   }
   .show-more-btn {
-    background: none;
     border: 1px solid rgba(255, 255, 255, 0.08);
     background: rgba(255, 255, 255, 0.04);
     color: var(--text-secondary);
@@ -1501,7 +1488,6 @@
 
   const $ = (id) => document.getElementById(id);
 
-  // Month names for date formatting matching macOS screenshot
   const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
   function formatDate(ts) {
@@ -1567,11 +1553,7 @@
       renderPillCard();
       renderPermissionProblems(data.permission_problems);
       updateStatusUI();
-      const feed = $("feed");
-      const hasCards = feed ? feed.querySelectorAll(".card").length > 0 : false;
-      if (hasChanged || (!hasCards && state.history.length > 0)) {
-        renderFeed();
-      }
+      if (hasChanged) renderFeed();
     } catch (e) {}
   }, 1000);
 
@@ -1625,60 +1607,49 @@
     $("settingSounds").checked = !!state.sounds;
     $("settingNotifications").checked = !!state.notifications;
     renderPillCard();
-    if ($("settingSmartCode")) $("settingSmartCode").checked = state.smart_code !== false;
-    if ($("settingJevEnabled")) $("settingJevEnabled").checked = state.jev_enabled !== false;
-    if ($("settingJevModel")) $("settingJevModel").value = state.jev_model || "jev-latest";
-    if ($("settingJevTimeout")) $("settingJevTimeout").value = state.jev_timeout_ms || 2500;
-    if ($("settingParagraphs")) $("settingParagraphs").checked = state.paragraphs !== false;
-    if ($("settingListCues")) $("settingListCues").checked = state.list_cues !== false;
+    $("settingSmartCode").checked = state.smart_code !== false;
+    $("settingJevEnabled").checked = state.jev_enabled !== false;
+    $("settingJevModel").value = state.jev_model || "jev-latest";
+    $("settingJevTimeout").value = state.jev_timeout_ms || 2500;
+    $("settingParagraphs").checked = state.paragraphs !== false;
+    $("settingListCues").checked = state.list_cues !== false;
     const st = state.jev_stats;
-    if ($("jevStats") && st && st.dictations > 0) {
+    if (st && st.dictations > 0) {
       const avg = st.avg_latency_ms != null ? `, avg ${st.avg_latency_ms}ms` : "";
       $("jevStats").textContent = `Since Bolo started: ${st.dictations} dictations, ${st.local_only} formatted locally, ${st.calls} Jev calls${avg}, ${st.fallbacks} fallbacks.`;
     }
 
-    const jevBadge = $("jevStatusBadge");
-    if (jevBadge) {
-      if (state.jev_enabled === false) {
-        jevBadge.textContent = "Disabled";
-        jevBadge.style.background = "rgba(255, 255, 255, 0.08)";
-        jevBadge.style.color = "var(--text-secondary)";
-      } else if (state.has_jev_api_key ?? state.has_openrouter_api_key) {
-        jevBadge.textContent = "Active";
-        jevBadge.style.background = "rgba(16, 185, 129, 0.18)";
-        jevBadge.style.color = "#34d399";
-      } else {
-        jevBadge.textContent = "No API Key (Fallback)";
-        jevBadge.style.background = "rgba(251, 191, 36, 0.18)";
-        jevBadge.style.color = "#fbbf24";
-      }
+    const BADGE_TONES = {
+      green: ["rgba(16, 185, 129, 0.18)", "#34d399"],
+      amber: ["rgba(251, 191, 36, 0.18)", "#fbbf24"],
+      red: ["rgba(244, 63, 94, 0.18)", "#f87171"],
+      muted: ["rgba(255, 255, 255, 0.08)", "var(--text-secondary)"],
+    };
+    const setBadge = (id, text, tone) => {
+      const el = $(id);
+      el.textContent = text;
+      [el.style.background, el.style.color] = BADGE_TONES[tone];
+    };
+
+    if (state.jev_enabled === false) {
+      setBadge("jevStatusBadge", "Disabled", "muted");
+    } else if (state.has_jev_api_key) {
+      setBadge("jevStatusBadge", "Active", "green");
+    } else {
+      setBadge("jevStatusBadge", "No API Key (Fallback)", "amber");
     }
 
-    const orBadge = $("openrouterKeyStatusBadge");
-    if (orBadge) {
-      if (state.has_jev_api_key ?? state.has_openrouter_api_key) {
-        orBadge.textContent = state.jev_provider === "openrouter" ? "Configured (OpenRouter)" : "Configured (TypeSafe)";
-        orBadge.style.background = "rgba(16, 185, 129, 0.18)";
-        orBadge.style.color = "#34d399";
-      } else {
-        orBadge.textContent = "Not Set";
-        orBadge.style.background = "rgba(244, 63, 94, 0.18)";
-        orBadge.style.color = "#f87171";
-      }
+    if (state.has_jev_api_key) {
+      setBadge("openrouterKeyStatusBadge", state.jev_provider === "openrouter" ? "Configured (OpenRouter)" : "Configured (TypeSafe)", "green");
+    } else {
+      setBadge("openrouterKeyStatusBadge", "Not Set", "red");
     }
-    if ($("enhanceModelSelect")) $("enhanceModelSelect").value = state.enhance_model || "llama-3.3-70b-versatile";
+    $("enhanceModelSelect").value = state.enhance_model || "llama-3.3-70b-versatile";
 
-    const keyBadge = $("groqKeyStatusBadge");
-    if (keyBadge) {
-      if (state.has_groq_api_key) {
-        keyBadge.textContent = "Configured";
-        keyBadge.style.background = "rgba(16, 185, 129, 0.18)";
-        keyBadge.style.color = "#34d399";
-      } else {
-        keyBadge.textContent = "Not Set";
-        keyBadge.style.background = "rgba(244, 63, 94, 0.18)";
-        keyBadge.style.color = "#f87171";
-      }
+    if (state.has_groq_api_key) {
+      setBadge("groqKeyStatusBadge", "Configured", "green");
+    } else {
+      setBadge("groqKeyStatusBadge", "Not Set", "red");
     }
   }
 
@@ -1712,7 +1683,7 @@
       this.stop();
       this.currentId = audioId;
       this.currentBtn = btn;
-      this.setBtnLoading(btn);
+      this.setBtn(btn, "loading");
 
       const url = `/api/audio?id=${encodeURIComponent(audioId)}`;
 
@@ -1752,7 +1723,7 @@
       this.pauseOffset = offset;
       this.isPlaying = true;
       this.isPaused = false;
-      if (this.currentBtn) this.setBtnPlaying(this.currentBtn);
+      if (this.currentBtn) this.setBtn(this.currentBtn, "playing");
 
       this.source.onended = () => {
         if (this.isPlaying) {
@@ -1768,13 +1739,13 @@
       this.audio.onplay = () => {
         this.isPlaying = true;
         this.isPaused = false;
-        if (this.currentBtn) this.setBtnPlaying(this.currentBtn);
+        if (this.currentBtn) this.setBtn(this.currentBtn, "playing");
       };
       this.audio.onpause = () => {
         if (this.isPlaying) {
           this.isPlaying = false;
           this.isPaused = true;
-          if (this.currentBtn) this.setBtnPaused(this.currentBtn);
+          if (this.currentBtn) this.setBtn(this.currentBtn, "paused");
         }
       };
       this.audio.onended = () => {
@@ -1799,7 +1770,7 @@
         this.isPaused = true;
         try { this.source.stop(); } catch(e) {}
         this.source = null;
-        if (this.currentBtn) this.setBtnPaused(this.currentBtn);
+        if (this.currentBtn) this.setBtn(this.currentBtn, "paused");
       } else if (this.audio) {
         this.audio.pause();
       }
@@ -1825,7 +1796,7 @@
         this.audio = null;
       }
       if (this.currentBtn) {
-        this.setBtnIdle(this.currentBtn);
+        this.setBtn(this.currentBtn, "idle");
       }
       this.currentId = null;
       this.currentBtn = null;
@@ -1835,35 +1806,17 @@
       this.pauseOffset = 0;
     }
 
-    setBtnIdle(btn) {
+    setBtn(btn, mode) {
+      const playIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>`;
+      const icons = {
+        idle: playIcon,
+        paused: playIcon,
+        loading: `<svg class="spin" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10" stroke-dasharray="32" stroke-linecap="round"></circle></svg>`,
+        playing: `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>`,
+      };
       btn.classList.remove("playing", "paused", "loading");
-      btn.innerHTML = `
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
-      `;
-    }
-
-    setBtnLoading(btn) {
-      btn.classList.remove("playing", "paused");
-      btn.classList.add("loading");
-      btn.innerHTML = `
-        <svg class="spin" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10" stroke-dasharray="32" stroke-linecap="round"></circle></svg>
-      `;
-    }
-
-    setBtnPlaying(btn) {
-      btn.classList.remove("paused", "loading");
-      btn.classList.add("playing");
-      btn.innerHTML = `
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>
-      `;
-    }
-
-    setBtnPaused(btn) {
-      btn.classList.remove("playing", "loading");
-      btn.classList.add("paused");
-      btn.innerHTML = `
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
-      `;
+      if (mode !== "idle") btn.classList.add(mode);
+      btn.innerHTML = icons[mode];
     }
   }
 
@@ -1891,13 +1844,9 @@
   }
 
   async function copyAllImages(imgPaths, btn) {
-    const urls = (imgPaths || []).map(imageUrlFor);
-    if (!urls.length) {
-      toast("No images on this transcription");
-      return;
-    }
-    const originalHtml = btn ? btn.innerHTML : "";
-    if (btn) btn.innerHTML = `Copying…`;
+    const urls = imgPaths.map(imageUrlFor);
+    const originalHtml = btn.innerHTML;
+    btn.innerHTML = `Copying…`;
     try {
       const blobs = [];
       for (const url of urls) {
@@ -1933,7 +1882,25 @@
       downloadAllImages(urls);
       toast(`Clipboard unavailable — downloaded ${urls.length} image${urls.length === 1 ? "" : "s"} instead`);
     } finally {
-      if (btn) btn.innerHTML = originalHtml;
+      btn.innerHTML = originalHtml;
+    }
+  }
+
+  async function enhance(text, btn, onDone) {
+    if (!state.has_groq_api_key) {
+      toast("Groq API key required \u2014 Configure in Settings");
+      document.querySelector('[data-tab="settings"]').click();
+      setTimeout(() => { $("groqApiKeyInput").focus(); }, 150);
+      return;
+    }
+    btn.innerHTML = `<svg class="spin" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10" stroke-dasharray="32" stroke-linecap="round"></circle></svg> Enhancing…`;
+    try {
+      const res = await api("enhance", { method: "POST", body: text });
+      await onDone(res);
+    } catch (err) {
+      toast("Enhance failed: " + err.message);
+    } finally {
+      btn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"></path></svg> Enhance`;
     }
   }
 
@@ -1974,17 +1941,16 @@
     }
 
     feed.innerHTML = "";
-    items.forEach((item, index) => {
+    items.forEach((item) => {
       const card = document.createElement("div");
       card.className = "card";
       
-      const itemId = item.id || ('hist_' + item.ts + '_' + index);
+      const itemId = item.id;
       const { dateStr, timeStr } = formatDate(item.ts);
       const isLong = (item.text || "").length > 180 || (item.text || "").includes("\n\n");
-      const hasAudio = !!(item.audio_id || item.id);
       const audioId = item.audio_id || item.id;
-      const hasImages = Array.isArray(item.images) && item.images.length > 0;
       const imageCount = Array.isArray(item.images) ? item.images.length : 0;
+      const hasImages = imageCount > 0;
       const thumbsHtml = hasImages ? `
         <div class="card-images">
           ${item.images.map((img, idx) => `
@@ -2030,11 +1996,9 @@
           </div>
 
           <div class="card-actions">
-            ${hasAudio ? `
-              <button class="action-btn icon-only play-audio-btn" data-audio="${audioId}" title="Play voice recording">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
-              </button>
-            ` : ''}
+            <button class="action-btn icon-only play-audio-btn" data-audio="${audioId}" title="Play voice recording">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+            </button>
             <button class="action-btn icon-only" data-action="copy" data-text="${escapeAttr(item.text)}" title="Copy text">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
             </button>
@@ -2049,12 +2013,10 @@
         </div>
       `;
 
-      // Image Lightbox handlers
       card.querySelectorAll(".card-image-thumb").forEach((thumb, index) => {
         thumb.onclick = () => openLightbox(item.images, index, thumb);
       });
 
-      // Show more / less handler
       const toggleBtn = card.querySelector(".show-more-btn");
       if (toggleBtn) {
         toggleBtn.onclick = () => {
@@ -2069,53 +2031,33 @@
         };
       }
 
-      // Audio Playback
       const audioBtn = card.querySelector(".play-audio-btn");
-      if (audioBtn) {
-        audioBtn.onclick = (e) => {
-          e.stopPropagation();
-          voicePlayer.toggle(audioId, audioBtn);
-        };
-      }
+      audioBtn.onclick = (e) => {
+        e.stopPropagation();
+        voicePlayer.toggle(audioId, audioBtn);
+      };
 
-      // Copy Action
       card.querySelector('[data-action="copy"]').onclick = () => {
         navigator.clipboard.writeText(item.text);
         toast("Copied to clipboard");
       };
 
-      // Copy-all-images Action
       const copyAllBtn = card.querySelector('[data-action="copy-all-images"]');
       if (copyAllBtn) {
         copyAllBtn.onclick = (e) => {
           e.stopPropagation();
-          copyAllImages(item.images || [], copyAllBtn);
+          copyAllImages(item.images, copyAllBtn);
         };
       }
 
-      // Enhance Action
-      card.querySelector('[data-action="enhance"]').onclick = async (e) => {
-        if (!state.has_groq_api_key) {
-          toast("Groq API key required — Configure in Settings");
-          document.querySelector('[data-tab="settings"]').click();
-          setTimeout(() => { if ($("groqApiKeyInput")) $("groqApiKeyInput").focus(); }, 150);
-          return;
-        }
-        const btn = e.currentTarget;
-        btn.innerHTML = `<svg class="spin" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10" stroke-dasharray="32" stroke-linecap="round"></circle></svg> Enhancing…`;
-        try {
-          const res = await api("enhance", { method: "POST", body: item.text });
+      card.querySelector('[data-action="enhance"]').onclick = (e) => {
+        enhance(item.text, e.currentTarget, async (res) => {
           await navigator.clipboard.writeText(res.text);
           toast("Enhanced and copied to clipboard");
           loadState();
-        } catch (err) {
-          toast("Enhance failed: " + err.message);
-        } finally {
-          btn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"></path></svg> Enhance`;
-        }
+        });
       };
 
-      // Delete Action
       card.querySelector('[data-action="delete"]').onclick = async () => {
         if (confirm("Delete this transcription from your history? Its audio recording is kept on disk.")) {
           try {
@@ -2179,7 +2121,6 @@
     if (e.key === "Enter") $("addVocabBtn").click();
   };
 
-  // Tab Switching
   document.querySelectorAll(".nav-tab").forEach(tab => {
     tab.onclick = () => {
       document.querySelectorAll(".nav-tab").forEach(t => t.classList.remove("active"));
@@ -2196,14 +2137,12 @@
     };
   });
 
-  // Search input live filtering
   $("searchInput").oninput = renderFeed;
   $("searchClear").onclick = () => {
     $("searchInput").value = "";
     renderFeed();
   };
 
-  // Images-only filter toggle
   $("imagesOnlyToggle").onclick = () => {
     imagesOnlyFilter = !imagesOnlyFilter;
     $("imagesOnlyToggle").classList.toggle("active", imagesOnlyFilter);
@@ -2211,7 +2150,6 @@
     renderFeed();
   };
 
-  // Record Orb & Toggle
   async function toggleRecord() {
     try {
       const res = await api("toggle", { method: "POST" });
@@ -2223,7 +2161,6 @@
   $("recordOrb").onclick = toggleRecord;
   $("micToggleBtn").onclick = toggleRecord;
 
-  // Clear History
   $("clearHistoryBtn").onclick = async () => {
     if (confirm("Clear all transcription history? Your audio recordings are kept on disk.")) {
       await api("history", { method: "DELETE" });
@@ -2232,7 +2169,6 @@
     }
   };
 
-  // Settings Tool button
   $("openSettingsBtn").onclick = () => {
     document.querySelector('[data-tab="settings"]').click();
   };
@@ -2249,27 +2185,14 @@
     navigator.clipboard.writeText($("scratchpadInput").value);
     toast("Scratchpad copied");
   };
-  $("enhanceScratchpad").onclick = async () => {
+  $("enhanceScratchpad").onclick = () => {
     const val = $("scratchpadInput").value.trim();
     if (!val) return toast("Scratchpad is empty");
-    if (!state.has_groq_api_key) {
-      toast("Groq API key required — Configure in Settings");
-      document.querySelector('[data-tab="settings"]').click();
-      setTimeout(() => { if ($("groqApiKeyInput")) $("groqApiKeyInput").focus(); }, 150);
-      return;
-    }
-    const btn = $("enhanceScratchpad");
-    btn.innerHTML = `<svg class="spin" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10" stroke-dasharray="32" stroke-linecap="round"></circle></svg> Enhancing…`;
-    try {
-      const res = await api("enhance", { method: "POST", body: val });
+    enhance(val, $("enhanceScratchpad"), async (res) => {
       $("scratchpadInput").value = res.text;
       await api("scratchpad", { method: "PUT", body: res.text });
       toast("Enhanced scratchpad & saved");
-    } catch (err) {
-      toast("Enhance failed: " + err.message);
-    } finally {
-      btn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3Z"></path></svg> Enhance`;
-    }
+    });
   };
 
   // Recording indicator: saved on its own and applied by the daemon at once (no restart).
@@ -2320,7 +2243,6 @@
   $("settingPillIdle").onchange = () => savePill({ pill_show_when_idle: $("settingPillIdle").checked });
   $("settingPillWords").onchange = () => savePill({ pill_live_words: $("settingPillWords").checked });
 
-  // Config Changes
   async function saveConfig() {
     const payload = {
       provider: $("settingProvider").value,
@@ -2328,73 +2250,61 @@
       max_utterance_ms: parseInt($("settingMaxLen").value, 10),
       sounds: $("settingSounds").checked,
       notifications: $("settingNotifications").checked,
-      smart_code: $("settingSmartCode") ? $("settingSmartCode").checked : true,
-      jev_enabled: $("settingJevEnabled") ? $("settingJevEnabled").checked : true,
-      jev_model: $("settingJevModel") ? $("settingJevModel").value : "",
-      jev_timeout_ms: $("settingJevTimeout") ? parseInt($("settingJevTimeout").value, 10) : 2500,
-      paragraphs: $("settingParagraphs") ? $("settingParagraphs").checked : true,
-      list_cues: $("settingListCues") ? $("settingListCues").checked : true,
-      enhance_model: $("enhanceModelSelect") ? $("enhanceModelSelect").value : "llama-3.3-70b-versatile",
+      smart_code: $("settingSmartCode").checked,
+      jev_enabled: $("settingJevEnabled").checked,
+      jev_model: $("settingJevModel").value,
+      jev_timeout_ms: parseInt($("settingJevTimeout").value, 10),
+      paragraphs: $("settingParagraphs").checked,
+      list_cues: $("settingListCues").checked,
+      enhance_model: $("enhanceModelSelect").value,
     };
     await api("config", { method: "POST", body: JSON.stringify(payload) });
     toast("Settings saved (applies to next dictation)");
   }
-  $("settingProvider").onchange = saveConfig;
-  $("settingModel").onchange = saveConfig;
-  $("settingMaxLen").onchange = saveConfig;
-  $("settingSounds").onchange = saveConfig;
-  $("settingNotifications").onchange = saveConfig;
-  if ($("settingSmartCode")) $("settingSmartCode").onchange = saveConfig;
-  if ($("settingJevEnabled")) $("settingJevEnabled").onchange = saveConfig;
-  if ($("settingParagraphs")) $("settingParagraphs").onchange = saveConfig;
-  if ($("settingListCues")) $("settingListCues").onchange = saveConfig;
-  if ($("settingJevModel")) $("settingJevModel").onchange = saveConfig;
-  if ($("settingJevTimeout")) $("settingJevTimeout").onchange = saveConfig;
-  if ($("enhanceModelSelect")) $("enhanceModelSelect").onchange = saveConfig;
+  for (const id of [
+    "settingProvider", "settingModel", "settingMaxLen", "settingSounds",
+    "settingNotifications", "settingSmartCode", "settingJevEnabled",
+    "settingParagraphs", "settingListCues", "settingJevModel",
+    "settingJevTimeout", "enhanceModelSelect",
+  ]) {
+    $(id).onchange = saveConfig;
+  }
 
-  // Save Enhance Prompt
   $("saveEnhancePrompt").onclick = async () => {
     await api("enhance-prompt", { method: "PUT", body: $("enhancePromptInput").value });
     toast("Enhance prompt template saved");
   };
 
-  // Groq API Key
-  if ($("toggleGroqKeyVisibility")) {
-    $("toggleGroqKeyVisibility").onclick = () => {
-      const inp = $("groqApiKeyInput");
+  function wireApiKey({ input, toggle, save, field, hint, label }) {
+    $(toggle).onclick = () => {
+      const inp = $(input);
       inp.type = inp.type === "password" ? "text" : "password";
     };
-  }
-
-  if ($("saveGroqApiKeyBtn")) {
-    $("saveGroqApiKeyBtn").onclick = async () => {
-      const key = $("groqApiKeyInput").value.trim();
-      if (!key) return toast("Enter a valid Groq API key (gsk_…)");
-      await api("config", { method: "POST", body: JSON.stringify({ groq_api_key: key }) });
-      $("groqApiKeyInput").value = "";
-      toast("Groq API key saved successfully!");
+    $(save).onclick = async () => {
+      const key = $(input).value.trim();
+      if (!key) return toast(`Enter a valid ${label} API key (${hint})`);
+      await api("config", { method: "POST", body: JSON.stringify({ [field]: key }) });
+      $(input).value = "";
+      toast(`${label} API key saved successfully!`);
       loadState();
     };
   }
-
-  // OpenRouter API Key for Jev
-  if ($("toggleOpenRouterKeyVisibility")) {
-    $("toggleOpenRouterKeyVisibility").onclick = () => {
-      const inp = $("openrouterApiKeyInput");
-      inp.type = inp.type === "password" ? "text" : "password";
-    };
-  }
-
-  if ($("saveOpenRouterApiKeyBtn")) {
-    $("saveOpenRouterApiKeyBtn").onclick = async () => {
-      const key = $("openrouterApiKeyInput").value.trim();
-      if (!key) return toast("Enter a valid OpenRouter API key (sk-or-...)");
-      await api("config", { method: "POST", body: JSON.stringify({ openrouter_api_key: key }) });
-      $("openrouterApiKeyInput").value = "";
-      toast("OpenRouter API key saved successfully!");
-      loadState();
-    };
-  }
+  wireApiKey({
+    input: "groqApiKeyInput",
+    toggle: "toggleGroqKeyVisibility",
+    save: "saveGroqApiKeyBtn",
+    field: "groq_api_key",
+    hint: "gsk_…",
+    label: "Groq",
+  });
+  wireApiKey({
+    input: "openrouterApiKeyInput",
+    toggle: "toggleOpenRouterKeyVisibility",
+    save: "saveOpenRouterApiKeyBtn",
+    field: "openrouter_api_key",
+    hint: "sk-or-...",
+    label: "OpenRouter",
+  });
 
   const lightbox = $("imageLightboxModal");
   const lightboxStage = $("lightboxStage");
@@ -2581,13 +2491,11 @@
       toast(`Transcribing ${file.name}…`);
       try {
         const buffer = await file.arrayBuffer();
-        const res = await fetch("/api/upload-transcribe", {
+        const out = await api("upload-transcribe", {
           method: "POST",
           body: buffer,
           headers: { "Content-Type": "audio/wav" }
         });
-        if (!res.ok) throw new Error(await res.text());
-        const out = await res.json();
         toast(`Transcribed: "${out.text}"`);
         loadState();
       } catch (err) {
@@ -2596,7 +2504,6 @@
     }
   };
 
-  // Initial load
   loadState();
 </script>
 </body>
