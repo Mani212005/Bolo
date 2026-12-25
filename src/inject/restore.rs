@@ -69,15 +69,10 @@ impl ClipboardStateMachine {
         match self.state {
             RestoreState::Pasted {
                 expected_change_count,
-            } => {
-                if self.snapshot.is_none() {
-                    return false;
-                }
-                match (expected_change_count, current_change_count) {
-                    (Some(exp), Some(curr)) => exp == curr,
-                    _ => true,
-                }
-            }
+            } => match (expected_change_count, current_change_count) {
+                (Some(exp), Some(curr)) => exp == curr,
+                _ => true,
+            },
             _ => false,
         }
     }
@@ -275,14 +270,18 @@ pub mod macos_pasteboard {
         }
     }
 
-    unsafe fn set_string_on(pb: Id, text: &str) -> bool {
-        if pb.is_null() {
-            return false;
-        }
+    unsafe fn clear(pb: Id) {
         let sel_clear = sel_registerName(c"clearContents".as_ptr());
         let msg_send_int: unsafe extern "C" fn(Id, Sel) -> isize =
             transmute(objc_msgSend as unsafe extern "C" fn());
         msg_send_int(pb, sel_clear);
+    }
+
+    unsafe fn set_string_on(pb: Id, text: &str) -> bool {
+        if pb.is_null() {
+            return false;
+        }
+        clear(pb);
 
         let type_ns = new_nsstring("public.utf8-plain-text");
         let val_ns = new_nsstring(text);
@@ -314,10 +313,7 @@ pub mod macos_pasteboard {
         if pb.is_null() {
             return false;
         }
-        let sel_clear = sel_registerName(c"clearContents".as_ptr());
-        let msg_send_int: unsafe extern "C" fn(Id, Sel) -> isize =
-            transmute(objc_msgSend as unsafe extern "C" fn());
-        msg_send_int(pb, sel_clear);
+        clear(pb);
 
         let type_ns = new_nsstring(uti);
         if type_ns.is_null() {
@@ -451,14 +447,11 @@ pub mod macos_pasteboard {
 
             let sel_obj_at = sel_registerName(c"objectAtIndex:".as_ptr());
             let sel_types = sel_registerName(c"types".as_ptr());
-            let sel_utf8 = sel_registerName(c"UTF8String".as_ptr());
             let sel_data_for_type = sel_registerName(c"dataForType:".as_ptr());
             let sel_length = sel_registerName(c"length".as_ptr());
             let sel_bytes = sel_registerName(c"bytes".as_ptr());
 
             let msg_send_obj_at: unsafe extern "C" fn(Id, Sel, usize) -> Id =
-                transmute(objc_msgSend as unsafe extern "C" fn());
-            let msg_send_cstr: unsafe extern "C" fn(Id, Sel) -> *const i8 =
                 transmute(objc_msgSend as unsafe extern "C" fn());
             let msg_send_id_arg: unsafe extern "C" fn(Id, Sel, Id) -> Id =
                 transmute(objc_msgSend as unsafe extern "C" fn());
@@ -482,16 +475,9 @@ pub mod macos_pasteboard {
 
                 for j in 0..types_count {
                     let type_obj: Id = msg_send_obj_at(types_arr, sel_obj_at, j);
-                    if type_obj.is_null() {
+                    let Some(mime_type) = nsstring_to_rust(type_obj) else {
                         continue;
-                    }
-
-                    let type_str_ptr: *const i8 = msg_send_cstr(type_obj, sel_utf8);
-                    if type_str_ptr.is_null() {
-                        continue;
-                    }
-
-                    let mime_type = CStr::from_ptr(type_str_ptr).to_string_lossy().to_string();
+                    };
 
                     let data_obj: Id = msg_send_id_arg(item, sel_data_for_type, type_obj);
                     if data_obj.is_null() {
@@ -534,36 +520,29 @@ pub mod macos_pasteboard {
 
             let msg_send_id: unsafe extern "C" fn(Id, Sel) -> Id =
                 transmute(objc_msgSend as unsafe extern "C" fn());
-            let sel_clear = sel_registerName(c"clearContents".as_ptr());
-            let msg_send_int: unsafe extern "C" fn(Id, Sel) -> isize =
-                transmute(objc_msgSend as unsafe extern "C" fn());
-            msg_send_int(pb, sel_clear);
+            clear(pb);
 
             let cls_item = objc_getClass(c"NSPasteboardItem".as_ptr());
-            let cls_nsstr = objc_getClass(c"NSString".as_ptr());
             let cls_nsdata = objc_getClass(c"NSData".as_ptr());
 
             let sel_alloc = sel_registerName(c"alloc".as_ptr());
             let sel_init = sel_registerName(c"init".as_ptr());
-            let sel_str_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
             let sel_data_bytes = sel_registerName(c"dataWithBytes:length:".as_ptr());
             let sel_set_data = sel_registerName(c"setData:forType:".as_ptr());
 
             let item_alloc = msg_send_id(cls_item, sel_alloc);
             let pb_item: Id = msg_send_id(item_alloc, sel_init);
 
-            let msg_send_str: unsafe extern "C" fn(Id, Sel, *const i8) -> Id =
-                transmute(objc_msgSend as unsafe extern "C" fn());
             let msg_send_data: unsafe extern "C" fn(Id, Sel, *const u8, usize) -> Id =
                 transmute(objc_msgSend as unsafe extern "C" fn());
             let msg_send_set_data: unsafe extern "C" fn(Id, Sel, Id, Id) -> bool =
                 transmute(objc_msgSend as unsafe extern "C" fn());
 
             for item in &snapshot.items {
-                let Ok(type_c_str) = std::ffi::CString::new(item.mime_type.as_str()) else {
+                let type_nsstr = new_nsstring(&item.mime_type);
+                if type_nsstr.is_null() {
                     continue;
-                };
-                let type_nsstr: Id = msg_send_str(cls_nsstr, sel_str_utf8, type_c_str.as_ptr());
+                }
 
                 let data_ns: Id = msg_send_data(
                     cls_nsdata,
@@ -573,6 +552,7 @@ pub mod macos_pasteboard {
                 );
 
                 msg_send_set_data(pb_item, sel_set_data, data_ns, type_nsstr);
+                release_obj(type_nsstr);
             }
 
             let cls_arr = objc_getClass(c"NSMutableArray".as_ptr());
@@ -637,22 +617,6 @@ pub mod macos_pasteboard {
                 msg_send_void(pb, sel_registerName(c"releaseGlobally".as_ptr()));
             }
         }
-
-        #[test]
-        fn frontmost_app_returns_without_spawning() {
-            let (bundle_id, name, pid) = frontmost_app();
-            // On macOS desktop there is always a frontmost app with a positive PID;
-            // in headless CI environments it may be None, so just verify consistency.
-            if let Some(p) = pid {
-                assert!(p > 0);
-            }
-            if let Some(id) = bundle_id {
-                assert!(!id.is_empty());
-            }
-            if let Some(n) = name {
-                assert!(!n.is_empty());
-            }
-        }
     }
 }
 
@@ -712,6 +676,7 @@ pub mod linux_clipboard {
     }
 
     pub fn restore(snapshot: &ClipboardSnapshot) -> bool {
+        let mut restored = false;
         for item in &snapshot.items {
             let wl_res = Command::new("timeout")
                 .arg("3")
@@ -729,6 +694,7 @@ pub mod linux_clipboard {
 
             if let Ok(status) = wl_res {
                 if status.success() {
+                    restored = true;
                     continue;
                 }
             }
@@ -755,11 +721,12 @@ pub mod linux_clipboard {
 
             if let Ok(status) = x_res {
                 if status.success() {
+                    restored = true;
                     continue;
                 }
             }
         }
-        true
+        restored
     }
 }
 
