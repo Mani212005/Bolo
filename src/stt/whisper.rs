@@ -441,13 +441,27 @@ fn is_unspaced(c: char) -> bool {
 
 /// Whether `again` has words that `before` lost. More words are not enough:
 /// a decoder that goes wrong also repeats itself, or writes more words than
-/// fit in the recording.
+/// fit in the recording. And where the first listen heard no words at all,
+/// "Thank you." in eight seconds of hiss is not what was said.
 fn is_fuller(again: &str, before: &str, audio_s: f64) -> bool {
-    let (again, before) = (words(again), words(before));
+    let again = words(again);
+    let before = if is_note(before) {
+        Vec::new()
+    } else {
+        words(before)
+    };
     let (repeated, repeated_before) = (repeats(&again), repeats(&before));
+    let said = again.len() as f64;
     again.len() - repeated > before.len() - repeated_before
         && repeated <= repeated_before
-        && again.len() as f64 <= FASTEST_SPEECH * audio_s + 2.0
+        && said <= FASTEST_SPEECH * audio_s + 2.0
+        && (!before.is_empty() || said >= audio_s)
+}
+
+/// Whether `text` only says what kind of sound there was: "[Silence]".
+fn is_note(text: &str) -> bool {
+    let text = text.trim();
+    text.starts_with(['[', '(']) && text.ends_with([']', ')'])
 }
 
 /// The words of `text`, without capitals and punctuation.
@@ -542,6 +556,10 @@ mod tests {
         assert!(!is_fuller("Yes, do it. Do it. Do it.", "Yes, do.", 9.0));
         // Someone who did say a thing twice keeps it.
         assert!(is_fuller("No, no, keep the old colour.", "No, no.", 6.0));
+        // Whisper writes this for noise.
+        assert!(!is_fuller("Thank you.", "[Silence]", 8.0));
+        assert!(!is_fuller("Thank you.", "", 8.0));
+        assert!(is_fuller("Keep it.", "(speaking in foreign language)", 1.5));
         // Twelve words in a second.
         assert!(!is_fuller("a b c d e f g h i j k l", "a", 1.0));
     }
