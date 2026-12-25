@@ -240,7 +240,8 @@ impl WhisperStt {
         let threads = self.threads;
         // whisper.cpp inference is compute-bound and synchronous.
         tokio::task::spawn_blocking(move || {
-            let audio_s = samples.len() as f64 / crate::config::PIPELINE_SAMPLE_RATE as f64;
+            let audio_s = seconds(samples.len());
+            let sound_s = sound_seconds(&samples);
 
             let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
             params.set_n_threads(threads);
@@ -310,7 +311,7 @@ impl WhisperStt {
                 segments.clear();
             }
             let skipped_audio = skips_audio(&heard);
-            let may_lack_words = skipped_audio || lost_words(&heard, audio_s);
+            let may_lack_words = skipped_audio || lost_words(&heard, sound_s);
             let text: String = heard.iter().map(|s| s.text.as_str()).collect();
             let text = text.trim().to_string();
 
@@ -354,7 +355,6 @@ impl SttProvider for WhisperStt {
         wav_bytes: &[u8],
         mut heard: Option<Transcript>,
     ) -> Option<Transcript> {
-        let audio_s = wav_bytes.len() as f64 / (2 * crate::config::PIPELINE_SAMPLE_RATE) as f64;
         for mode in [Decode::CarefulPlain, Decode::CarefulUnprimed] {
             if heard.as_ref().is_some_and(|t| !t.may_lack_words) {
                 break;
@@ -362,7 +362,10 @@ impl SttProvider for WhisperStt {
             match self.decode(wav_bytes, mode).await {
                 Ok(again) => {
                     let before = heard.as_ref().map_or("", |t| &t.text);
-                    let fuller = is_fuller(&again.text, before, audio_s);
+                    let fuller = wav_bytes_to_f32(wav_bytes).is_ok_and(|samples| {
+                        let (all, sound) = (seconds(samples.len()), sound_seconds(&samples));
+                        is_fuller(&again.text, before, all, sound)
+                    });
                     // Counts only: the log is a file on disk.
                     eprintln!(
                         "[whisper] listened again for lost words: {} words, now {}, kept={fuller}",
@@ -415,10 +418,10 @@ fn made_up(segments: &[Segment]) -> bool {
     logprob < UNSURE * tokens as f32 || segments.iter().all(|s| s.no_speech > SILENCE)
 }
 
-/// Whether words said in `audio_s` seconds may be missing: Whisper was unsure
-/// of a window, or wrote less than a word a second. People say two or three.
-/// A slow speaker costs one more listen and keeps the same text.
-fn lost_words(segments: &[Segment], audio_s: f64) -> bool {
+/// Whether words may be missing of what was said in `sound_s` seconds of
+/// sound: Whisper was unsure of a window, or wrote less than a word a second.
+/// People say two or three.
+fn lost_words(segments: &[Segment], sound_s: f64) -> bool {
     let mut windows = std::collections::BTreeMap::<i64, (i32, f32)>::new();
     for s in segments {
         let (tokens, logprob) = windows.entry(s.start / WINDOW).or_default();
@@ -431,7 +434,45 @@ fn lost_words(segments: &[Segment], audio_s: f64) -> bool {
     let words: usize = segments.iter().map(|s| words(&s.text).len()).sum();
     // Spaces do not separate the words of every language.
     let countable = segments.iter().all(|s| !s.text.chars().any(is_unspaced));
-    unsure || (countable && audio_s > 4.0 && (words as f64) < audio_s)
+    unsure || (countable && sound_s > 2.0 && (words as f64) < sound_s)
+}
+
+fn seconds(samples: usize) -> f64 {
+    samples as f64 / crate::config::PIPELINE_SAMPLE_RATE as f64
+}
+
+/// For how many seconds something stands out from the quiet of the recording,
+/// short gaps included. A quiet start and the pauses between words do not
+/// count, so a "yes" after a long silence is a whole answer. Steady noise has
+/// nothing quiet and counts in full.
+fn sound_seconds(samples: &[f32]) -> f64 {
+    /// 20 ms.
+    const FRAME: usize = 320;
+    /// Of 0.3 s, as between the words of a sentence.
+    const GAP: usize = 15;
+    let loud: Vec<f32> = samples
+        .chunks_exact(FRAME)
+        .map(|frame| (frame.iter().map(|s| s * s).sum::<f32>() / FRAME as f32).sqrt())
+        .collect();
+    let mut sorted = loud.clone();
+    sorted.sort_by(f32::total_cmp);
+    let n = sorted.len();
+    let Some(quiet) = sorted.get(n / 10) else {
+        return 0.0;
+    };
+    let top = &sorted[n - (n / 50).max(5).min(n)..];
+    let top = top.iter().sum::<f32>() / top.len() as f32;
+    let limit = quiet + 0.15 * (top - quiet);
+    let (mut sound, mut gap) = (0, GAP + 1);
+    for frame in loud {
+        if frame > limit {
+            sound += 1 + if gap <= GAP { gap } else { 0 };
+            gap = 0;
+        } else {
+            gap += 1;
+        }
+    }
+    seconds(sound * FRAME)
 }
 
 /// Thai to Burmese, Khmer, Japanese and Chinese letters.
@@ -442,8 +483,9 @@ fn is_unspaced(c: char) -> bool {
 /// Whether `again` has words that `before` lost. More words are not enough:
 /// a decoder that goes wrong also repeats itself, or writes more words than
 /// fit in the recording. And where the first listen heard no words at all,
-/// "Thank you." in eight seconds of hiss is not what was said.
-fn is_fuller(again: &str, before: &str, audio_s: f64) -> bool {
+/// "Thank you." for eight seconds of hiss is not what was said, but "Do it."
+/// for a short sound after a long silence is.
+fn is_fuller(again: &str, before: &str, audio_s: f64, sound_s: f64) -> bool {
     let again = words(again);
     let before = if is_note(before) {
         Vec::new()
@@ -455,7 +497,7 @@ fn is_fuller(again: &str, before: &str, audio_s: f64) -> bool {
     again.len() - repeated > before.len() - repeated_before
         && repeated <= repeated_before
         && said <= FASTEST_SPEECH * audio_s + 2.0
-        && (!before.is_empty() || said >= audio_s)
+        && (!before.is_empty() || said >= sound_s)
 }
 
 /// Whether `text` only says what kind of sound there was: "[Silence]".
@@ -538,30 +580,68 @@ mod tests {
 
     #[test]
     fn a_text_with_more_words_is_only_fuller_if_they_were_said() {
-        assert!(is_fuller("Yeah. No, keep the old colour.", "Yeah.", 6.0));
-        assert!(is_fuller("Remind me to call.", "", 3.0));
-        assert!(!is_fuller("Yeah.", "Yeah.", 6.0));
-        assert!(!is_fuller("", "", 6.0));
-        assert!(!is_fuller(
+        let fuller = |again, before, sound_s| is_fuller(again, before, 9.0, sound_s);
+        assert!(fuller("Yeah. No, keep the old colour.", "Yeah.", 3.0));
+        assert!(fuller("Remind me to call.", "", 2.0));
+        assert!(!fuller("Yeah.", "Yeah.", 3.0));
+        assert!(!fuller("", "", 3.0));
+        assert!(!fuller(
             "Keep the colour.",
             "Yes, keep the old colour.",
-            6.0
+            3.0
         ));
         // Longer only because it repeats itself.
-        assert!(!is_fuller(
+        assert!(!fuller(
             "I think so. I think so. I think so.",
             "I think so.",
             9.0
         ));
-        assert!(!is_fuller("Yes, do it. Do it. Do it.", "Yes, do.", 9.0));
+        assert!(!fuller("Yes, do it. Do it. Do it.", "Yes, do.", 9.0));
         // Someone who did say a thing twice keeps it.
-        assert!(is_fuller("No, no, keep the old colour.", "No, no.", 6.0));
-        // Whisper writes this for noise.
-        assert!(!is_fuller("Thank you.", "[Silence]", 8.0));
-        assert!(!is_fuller("Thank you.", "", 8.0));
-        assert!(is_fuller("Keep it.", "(speaking in foreign language)", 1.5));
+        assert!(fuller("No, no, keep the old colour.", "No, no.", 3.0));
+        // Whisper writes this for noise, but it can also have been said.
+        assert!(!fuller("Thank you.", "[Silence]", 8.0));
+        assert!(!fuller("Thank you.", "", 8.0));
+        assert!(fuller("Do it.", "[BLANK_AUDIO]", 0.3));
+        assert!(fuller("Keep it.", "(speaking in foreign language)", 1.5));
         // Twelve words in a second.
-        assert!(!is_fuller("a b c d e f g h i j k l", "a", 1.0));
+        assert!(!is_fuller("a b c d e f g h i j k l", "a", 1.0, 1.0));
+    }
+
+    #[test]
+    fn only_what_stands_out_from_the_quiet_is_sound() {
+        // Seconds of sound (true) and of quiet (false), with a little noise.
+        let recording = |parts: &[(bool, f64)]| -> Vec<f32> {
+            let mut samples = Vec::new();
+            for &(sound, seconds) in parts {
+                for i in 0..(seconds * 16_000.0) as usize {
+                    let noise = ((i * 7919) % 101) as f32 / 101.0 - 0.5;
+                    let tone = if sound { (i as f32 * 0.07).sin() } else { 0.0 };
+                    samples.push(0.002 * noise + 0.1 * tone);
+                }
+            }
+            samples
+        };
+        let near = |parts: &[(bool, f64)], seconds: f64| {
+            let sound = sound_seconds(&recording(parts));
+            assert!((sound - seconds).abs() < 0.1, "{sound} for {parts:?}");
+        };
+        // "Yes." after a long quiet start.
+        near(&[(false, 7.0), (true, 0.4), (false, 1.0)], 0.4);
+        // Slow speech: the pauses do not count, the gaps between words do.
+        near(
+            &[
+                (true, 0.5),
+                (false, 4.0),
+                (true, 0.5),
+                (false, 0.2),
+                (true, 0.5),
+            ],
+            1.7,
+        );
+        // Sound all the time has nothing quiet to stand out from.
+        near(&[(true, 6.0)], 6.0);
+        assert_eq!(sound_seconds(&[]), 0.0);
     }
 
     #[test]
