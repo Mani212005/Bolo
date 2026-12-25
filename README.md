@@ -192,6 +192,9 @@ optional local `ollama` on 127.0.0.1 is the only thing it will ever talk to).
 
 What it gives you, in the dashboard's **Library** tab:
 
+- **Direction** shows sessions, weekly attention and speech by project, and prompting
+  trends such as median prompt length and follow-up corrections. Attention is an estimate
+  from gaps between prompts in a session, capped at 30 minutes per gap.
 - **Projects**: one card per project with its activity over the last 12 weeks. Open one to
   see its history in chapters of 7 to 10 prompts, each with a short summary made of your
   own most central sentences (extractive: it never writes new text).
@@ -208,7 +211,8 @@ What it gives you, in the dashboard's **Library** tab:
 
 How it decides: project names (spoken and misheard variants), words typical of each
 project, similarity to prompts you labelled, and "same project as the one before"
-stickiness. Your answers are kept in an append-only log (`bolo library export-actions`);
+stickiness. When you configure a Firstmate home, strongly matching task briefs can add
+weak label evidence. Your own labels take precedence. Your answers are kept in an append-only log (`bolo library export-actions`);
 marking text **Noise** drops that text for good, **Forget** erases a whole prompt.
 
 Turn it on:
@@ -223,13 +227,18 @@ bolo settings                           # open the Library tab; it starts the li
 ```toml
 [library]
 enabled = true
-registry = "/path/to/projects.md"       # Firstmate's list: "- Name [active] - description" lines
+firstmate_home = "/path/to/firstmate"   # optional: read Firstmate's local records
+firstmate_exclude = []                  # task prefixes to ignore, for a name several projects share
+registry = "/path/to/projects.md"       # optional override for the Firstmate project list
 projects_root = "/path/to/projects"     # optional: one folder per project, README read for vocabulary
 routers = ["firstmate"]                 # registry names that are dispatchers, never a project
 embedder = "hash"                       # or "ollama" (see below)
 ```
 
-Without a `registry` only projects you create in the tab exist. To try it first with invented
+With `firstmate_home` set, Bolo reads `data/projects.md`, task `brief.md` files,
+`data/done-archive.md`, `data/backlog.md`, and `data/captain.md` locally. It uses these
+for weak labels and priority comparisons. Firstmate files stay read-only. Set `registry` on its own to use only a project list. With
+neither setting, only projects you create in the tab exist. To try it first with invented
 data: `bolo library demo /tmp/bolo-demo` writes a made-up history and prints a `[library]` block
 (it refuses to overwrite an existing `history.jsonl` or `projects.md`). Add the block to a
 scratch copy of Bolo's config, replacing any existing `[library]` block, and run

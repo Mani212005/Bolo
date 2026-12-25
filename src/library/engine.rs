@@ -6,6 +6,8 @@
 //! relabelling the corpus (the previous prompt's label feeds the next prompt, so a
 //! correction can move later prompts too).
 
+use super::embed::HashEmbedder;
+use super::firstmate::{Link, Records};
 use super::label::{
     alias_forms_only, label_prompt, segments, unit_features, Carry, Examples, FeatCtx, PromptData,
     Segment, StateSet, UnitLabel, Weights,
@@ -31,6 +33,8 @@ pub struct Corpus {
     pub states: StateSet,
     pub prompts: Vec<PromptData>,
     pub index: HashMap<PromptId, usize>,
+    pub firstmate: Records,
+    pub firstmate_links: Vec<Link>,
 }
 
 /// Cuts every prompt into sentences and gathers per-sentence evidence.
@@ -75,6 +79,17 @@ pub fn prepare(
         states,
         prompts,
         index,
+        firstmate: Records::default(),
+        firstmate_links: Vec::new(),
+    }
+}
+
+impl Corpus {
+    pub fn apply_firstmate(&mut self, records: Records, hash: &HashEmbedder) {
+        let links = records.links(self, hash);
+        super::firstmate::apply_examples(&links, &mut self.prompts);
+        self.firstmate = records;
+        self.firstmate_links = links;
     }
 }
 
@@ -104,7 +119,14 @@ pub fn label_corpus(c: &Corpus, owner: &OwnerState, w: &Weights) -> Labelled {
             carry.map(|c| c.state),
         ));
         if let Some(last) = l.last() {
-            prev = Some((last.state, p.row.ts));
+            prev = Some((
+                if last.weak {
+                    c.states.unfiled()
+                } else {
+                    last.state
+                },
+                p.row.ts,
+            ));
         }
         labels.push(l);
     }
@@ -216,7 +238,7 @@ pub fn local_day(ts: u64) -> u64 {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: both pointers are valid for the call.
     unsafe { libc::localtime_r(&t, &mut tm) };
-    (ts as i64 + tm.tm_gmtoff).div_euclid(DAY as i64) as u64
+    (ts as i64 + tm.tm_gmtoff).div_euclid(DAY as i64).max(0) as u64
 }
 
 /// `YYYY-MM` of a timestamp (UTC; only used to stratify the gold sample).

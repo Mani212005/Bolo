@@ -17,7 +17,7 @@ const USAGE: &str = "usage: bolo library <command>
                            measure the labeller against the prompts you labelled in Gold
                            mode (--synthetic: against a generated corpus instead)
   status                   what the library holds and where it stands
-  export-actions           print everything you have decided, one JSON object per line
+  export-actions           print your library actions, one JSON object per line
   demo <dir>               write an invented history and project list into <dir> and print
                            the [library] settings that use them (to try the tab safely)
   serve                    run the library process (the dashboard starts it for you)";
@@ -65,9 +65,11 @@ fn set_enabled(config_path: &Path, on: bool) -> anyhow::Result<()> {
     if on {
         let cfg = Config::load(config_path)?;
         println!("[library] enabled in {}", config_path.display());
-        if cfg.library.registry.is_empty() {
-            println!("[library] no `registry` set: only projects you create yourself will exist.");
-            println!("          To use a project list, add under [library]:  registry = \"/path/to/projects.md\"");
+        if cfg.library.registry.is_empty() && cfg.library.firstmate_home.is_empty() {
+            println!(
+                "[library] no project list set: only projects you create yourself will exist."
+            );
+            println!("          To use a project list, set `firstmate_home` or `registry` under [library]");
         }
         println!("[library] next: `bolo library sync --dry-run`, then open the Library tab in `bolo settings`.");
     } else {
@@ -384,7 +386,11 @@ fn status(cfg: &Config) -> anyhow::Result<()> {
         "registry:  {}",
         paths
             .registry
-            .as_ref()
+            .clone()
+            .or_else(|| paths
+                .firstmate_home
+                .as_ref()
+                .map(|p| p.join("data/projects.md")))
             .map_or("(none)".to_string(), |p| p.display().to_string())
     );
     let sock = paths.socket();

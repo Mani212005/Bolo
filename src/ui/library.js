@@ -15,6 +15,7 @@
     names: {},
     hues: {},
     project: null,
+    direction: null,
     inboxMode: "low",
     days: 30,
     queue: [], qi: 0, total: 0,
@@ -101,6 +102,7 @@
   }
   function chapterWhen(a, b) {
     const da = dayFmt.format(D(a)), db = dayFmt.format(D(b));
+    if (a === b) return `${da}, ${clockFmt.format(D(a))}`;
     return da === db ? `${da}, ${clockFmt.format(D(a))} to ${clockFmt.format(D(b))}` : `${da} to ${db}`;
   }
 
@@ -183,6 +185,7 @@
       if (S.status.sync.error) toast("Sync failed: " + S.status.sync.error, { error: true });
       else toast("Sync finished");
       await loadOverview();
+      await refreshStory();
       render();
     }, 1500);
   }
@@ -224,11 +227,17 @@
     }
     if (S.view === "projects") renderProjects();
     else if (S.view === "project") renderProject();
+    else if (S.view === "direction") renderDirection();
     else if (S.view === "inbox") renderInbox();
     else if (S.view === "search") renderSearch();
   }
   for (const t of document.querySelectorAll(".tab")) {
-    t.onclick = () => { S.view = t.dataset.view; if (S.view === "inbox") loadInbox(); else render(); };
+    t.onclick = () => {
+      S.view = t.dataset.view;
+      if (S.view === "inbox") loadInbox();
+      else if (S.view === "direction") loadDirection();
+      render();
+    };
   }
 
   // ---------- projects ----------
@@ -258,7 +267,7 @@
   function renderProjects() {
     const o = S.overview;
     if (!o) return setMain(h("div", { class: "center" }, h("div", { class: "spin" })));
-    if (o.prompts === 0) {
+    if (o.prompts === 0 && o.projects.length === 0) {
       const running = S.status.sync && S.status.sync.running;
       return setMain(h("div", { class: "center" },
         h("h1", {}, running ? "Reading your dictations…" : "Nothing in the library yet"),
@@ -293,13 +302,29 @@
       h("h2", {}, "Active"),
       h("div", { class: "grid" }, cards.length ? cards : h("p", { class: "muted" }, "No prompts have been sorted into a project yet. Try the Inbox.")),
       quiet.length ? h("h2", {}, "Quiet") : null,
-      quiet.length ? h("p", { class: "muted", style: "line-height:1.8" }, quiet.map((p) => p.name).join(" · ")) : null,
+      quiet.length ? h("div", { class: "row" }, quiet.map((p) =>
+        h("button", { class: "opt", onclick: () => openProject(p.id) }, swatch("project:" + p.id), p.name))) : null,
       o.other.length ? h("h2", {}, "Not in a project") : null,
       o.other.length ? h("div", { class: "stats", style: "margin-top:0" }, o.other.map((p) => stat(p.prompts.toLocaleString(), p.name.toLowerCase()))) : null));
   }
   function stat(n, label) { return h("div", { class: "stat" }, h("b", {}, n), label); }
 
   // ---------- one project: chapters ----------
+  async function loadDirection() {
+    const r = await api("GET", "direction");
+    S.direction = r.status === 200 ? r.data : { error: "Could not load activity." };
+    if (S.view === "direction") renderDirection();
+  }
+
+  async function refreshStory() {
+    if (S.view === "direction") return loadDirection();
+    if (S.view !== "project") return;
+    const p = S.project;
+    const r = await api("GET", "project/" + encodeURIComponent(p.project));
+    if (r.status !== 200 || S.project !== p || S.view !== "project") return;
+    S.project = r.data;
+  }
+
   async function openProject(id) {
     const r = await api("GET", "project/" + encodeURIComponent(id));
     if (r.status !== 200) return toast("Could not open that project", { error: true });
@@ -316,7 +341,7 @@
       h("div", { class: "row" }, swatch("project:" + p.project), h("h1", {}, p.name)),
       p.description ? h("p", { class: "sub" }, p.description) : null,
       h("p", { class: "muted", style: "margin-top:6px" }, `${p.prompts.toLocaleString()} prompts in ${p.chapters.length} chapters`),
-      chapters.length ? chapters.map((c) => chapterCard(c, p)) : h("p", { class: "muted", style: "margin-top:24px" }, "Nothing here yet.")));
+      chapters.length ? chapters.map((c) => chapterCard(c, p)) : empty("No prompts in this project.")));
   }
 
   function chapterCard(c, p) {
@@ -337,6 +362,109 @@
           h("div", { class: "ts" }, clockFmt.format(D(e.ts)), h("br"), dayFmt.format(D(e.ts))),
           h("div", {}, h("div", { class: "tx" }, e.segments.map((s) => s.text).join(" ")),
             e.also.length ? h("div", { class: "also" }, "also touched: " + e.also.map((l) => labelName(l)).join(", ")) : null)))) : null);
+  }
+
+  function empty(text) { return h("p", { class: "sub story-gap" }, text); }
+  function loading() { return h("div", { class: "story-gap", role: "status" }, h("div", { class: "spin" }), h("span", { class: "sr-only" }, "Loading")); }
+  function retryCard(message, retry) {
+    return h("div", { class: "card story-gap row" },
+      h("span", {}, message), h("button", { class: "btn", onclick: retry }, "Retry"));
+  }
+
+  function sourceQuote(q) {
+    return h("blockquote", { class: "source-quote" },
+      h("div", {}, q.text),
+      h("button", { class: "source-link", onclick: () => openPrompt(q.prompt), title: fullFmt.format(D(q.ts)) },
+        `Open prompt · ${dayFmt.format(D(q.ts))}`));
+  }
+
+  function insightCard(i) {
+    return h("article", { class: "card story-card" },
+      h("h3", {}, i.title), h("p", { class: "sub" }, i.detail), h("p", { class: "story-suggestion" }, i.suggestion),
+      i.evidence.length ? h("details", {}, h("summary", {}, "Evidence"), i.evidence.map(sourceQuote)) : null);
+  }
+
+  function table(headers, rows) {
+    return h("div", { class: "table-scroll", tabindex: "0" },
+      h("table", {}, h("thead", {}, h("tr", {}, headers.map((name) => h("th", { scope: "col" }, name)))),
+        h("tbody", {}, rows.map((row) => h("tr", {}, row.map((value, i) =>
+          i === 0 ? h("th", { scope: "row" }, value) : h("td", {}, value)))))));
+  }
+
+  function directionShares(weeks) {
+    const groups = {};
+    for (const week of weeks) {
+      for (const [label, time] of Object.entries(week.activity)) {
+        const row = groups[label] ||= { attention: 0, speech: 0 };
+        row.attention += time.attention_minutes;
+        row.speech += time.speech_seconds;
+      }
+    }
+    const total = Object.values(groups).reduce((sum, group) => sum + group.attention, 0);
+    for (const group of Object.values(groups)) group.share = total ? group.attention / total : null;
+    return groups;
+  }
+
+  function renderDirection() {
+    const d = S.direction;
+    if (!d) return setMain(loading());
+    if (d.error) return setMain(h("div", { class: "wrap" }, retryCard(d.error, loadDirection)));
+    const now = directionShares(d.weeks.slice(-1));
+    const previous = directionShares(d.weeks.slice(-5, -1));
+    const priority = new Map(d.priorities.map((p) => [`project:${p.project}`, p.source]));
+    const labels = [...new Set([...Object.keys(now), ...Object.keys(previous), ...priority.keys()])]
+      .sort((a, b) => (now[b]?.attention || 0) - (now[a]?.attention || 0) || labelName(a).localeCompare(labelName(b)));
+    const share = (v, total) => v?.share != null ? pct(v.share) : total ? "0%" : "–";
+    const thisWeek = Object.values(now).some((v) => v.share != null);
+    const priorWeeks = Object.values(previous).some((v) => v.share != null);
+    const mins = (n) => Math.round(n || 0) + " min";
+    const speech = (seconds = 0) => seconds < 60 ? `${Math.round(seconds)} sec` : mins(seconds / 60);
+    const rate = (n, total) => total ? pct(n / total) : "–";
+    const rows = labels.map((label) => {
+      const project = label.startsWith("project:");
+      const name = h("div", { class: "row" }, swatch(label),
+        project ? h("button", { class: "source-link", onclick: () => openProject(label.slice(8)) }, labelName(label)) : labelName(label));
+      return [name, h("div", { class: "attention-cell" },
+        h("span", { class: "attention-bar", "aria-hidden": "true" },
+          h("i", { style: `width:${(now[label]?.share || 0) * 100}%;background:${color(label)}` })),
+        share(now[label], thisWeek)),
+      share(previous[label], priorWeeks), mins(now[label]?.attention), speech(now[label]?.speech), priority.get(label) || "–"];
+    });
+    const weekly = h("div", {});
+    const weeklyLabels = [...new Set(d.weeks.flatMap((week) => Object.keys(week.activity)))];
+    weeklyLabels.sort((a, b) => (now[b]?.attention || 0) - (now[a]?.attention || 0) || labelName(a).localeCompare(labelName(b)));
+    function showWeekly(label) {
+      weekly.replaceChildren(table(["Week of", "Attention", "Attention share", "Speech"],
+        [...d.weeks].reverse().map((w) => {
+          const groups = directionShares([w]);
+          return [w.start, mins(groups[label]?.attention),
+            share(groups[label], Object.values(groups).some((group) => group.share != null)),
+            speech(groups[label]?.speech)];
+        })));
+    }
+    if (weeklyLabels.length) showWeekly(weeklyLabels[0]);
+    setMain(h("div", { class: "wrap" },
+      h("h1", {}, "Direction"),
+      h("h2", {}, "Attention by project"),
+      h("section", { class: "card story-card" }, rows.length ? table(
+        ["Project", "This week", "Prior 4 weeks", "Attention", "Speech", "Priority source"], rows) : empty("No activity yet."),
+        h("p", { class: "sub" }, "Attention uses gaps between prompts in the same session, capped at 30 minutes. Speech uses recorded duration."),
+        weeklyLabels.length ? h("details", {}, h("summary", {}, "Weekly attention"),
+          h("div", { class: "row week-picker" }, h("label", { for: "activity-project" }, "Project"),
+            h("select", { id: "activity-project", onchange: (e) => showWeekly(e.currentTarget.value) },
+              weeklyLabels.map((label) => h("option", { value: label }, labelName(label))))), weekly) : null),
+      d.insights.length ? h("section", {}, h("h2", {}, "Insights"), h("div", { class: "story-grid" }, d.insights.map(insightCard))) : null,
+      h("h2", {}, "Prompting trends"),
+      h("section", { class: "card" }, table(["Week of", "Prompts", "Median words", "Multiple projects", "Named project", "Stated reasons", "Corrections"],
+        [...d.weeks].reverse().map((w) => [w.start, w.prompts, w.prompts ? w.median_words : "–",
+          rate(w.multi_project, w.prompts), rate(w.named_project, w.prompts), rate(w.stated_reasons, w.decisions), rate(w.corrections, w.prompts)]))),
+      h("h2", {}, "Recent sessions"),
+      h("div", { class: "story-stack" }, d.sessions.length ? d.sessions.map((s) =>
+        h("details", { class: "card session" }, h("summary", {}, chapterWhen(s.start_ts, s.end_ts),
+          h("span", { class: "sub" }, ` · ${s.prompts} ${s.prompts === 1 ? "prompt" : "prompts"}`)),
+        table(["Project", "Attention", "Speech"], Object.entries(s.activity).map(([label, time]) =>
+          [labelName(label), mins(time.attention_minutes), speech(time.speech_seconds)])),
+        s.first_prompt ? sourceQuote(s.first_prompt) : null)) : empty("No recent sessions."))));
   }
 
   // ---------- the prompt view (modal) ----------
@@ -464,7 +592,8 @@
   async function afterChange(after) {
     await loadOverview();
     if (after && after.refresh) await after.refresh();
-    if (S.view === "projects") render();
+    if (S.view === "project" || S.view === "direction") await refreshStory();
+    if (["projects", "project", "direction"].includes(S.view)) render();
   }
 
   // ---------- label picker ----------
@@ -544,7 +673,8 @@
     if (r.status !== 200) return toast(r.data.error || "Nothing to undo", { error: true });
     toast("Undone");
     await loadOverview();
-    if (S.view === "inbox") await loadInbox(); else render();
+    if (S.view === "inbox") await loadInbox();
+    else { await refreshStory(); render(); }
   }
 
   // ---------- inbox ----------
@@ -793,7 +923,9 @@
 
   window.addEventListener("message", (e) => {
     if (e.origin === location.origin && e.data && e.data.type === "library-shown") {
-      refreshStatus().then((ok) => ok && loadOverview().then(render));
+      refreshStatus().then(async (ok) => {
+        if (ok) { await loadOverview(); await refreshStory(); render(); }
+      });
     }
   });
 

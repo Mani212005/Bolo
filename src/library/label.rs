@@ -276,6 +276,7 @@ pub struct UnitFeat {
     pub noise: f32,
     pub switch: f32,
     pub words: u32,
+    pub weak_project: Option<(usize, f32)>,
 }
 
 pub struct FeatCtx<'a> {
@@ -434,6 +435,7 @@ pub struct UnitLabel {
     pub post: Vec<f32>,
     /// The action that pinned this sentence, if the owner did.
     pub pin: Option<i64>,
+    pub weak: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -510,18 +512,51 @@ pub fn label_prompt(
             init[c.state] = w.carry * (-c.gap_secs.max(0.0) / w.tau).exp() / w.temp;
         }
     }
-    let lat = Lattice {
+    let mut lat = Lattice {
         n,
         s,
         emit,
         init,
         pen,
     };
-    let path = lat.viterbi();
+    let baseline = lat.viterbi();
     let marg = lat.marginals();
+    // Firstmate examples can suggest a project for otherwise Unfiled units. Keep
+    // the baseline confidence so weak evidence remains a suggestion to review.
+    let path = if p.feats.iter().any(|f| f.weak_project.is_some()) {
+        let mut use_weak = false;
+        for (i, &state) in baseline.iter().enumerate() {
+            let emissions = &mut lat.emit[i * s..(i + 1) * s];
+            let target = p.feats[i]
+                .weak_project
+                .filter(|_| state == states.unfiled() && pins[i].is_none())
+                .and_then(|(project, similarity)| {
+                    let y = states
+                        .project_idx
+                        .iter()
+                        .position(|idx| *idx == Some(project))?;
+                    emissions[y] += 0.5 * w.sim * f64::from(similarity) / w.temp;
+                    use_weak = true;
+                    Some(y)
+                });
+            for (y, emission) in emissions.iter_mut().enumerate() {
+                if y != state && Some(y) != target {
+                    *emission = PIN_NEG;
+                }
+            }
+        }
+        if use_weak {
+            lat.viterbi()
+        } else {
+            baseline.clone()
+        }
+    } else {
+        baseline.clone()
+    };
     (0..n)
         .map(|i| UnitLabel {
             state: path[i],
+            weak: path[i] != baseline[i],
             post: (0..s).map(|y| marg[i * s + y] as f32).collect(),
             pin: pins[i].filter(|(y, _)| *y == path[i]).map(|(_, id)| id),
         })
@@ -611,6 +646,9 @@ pub fn segments(
         if owner_action.is_some() {
             why.insert(0, "you labelled this".to_string());
         } else {
+            if labels[i..=j].iter().any(|label| label.weak) {
+                why.push("similar to a prompt linked to a local Firstmate brief".to_string());
+            }
             if carried == Some(state) && i == 0 && !named {
                 why.push("carried over from the previous prompt".to_string());
             }
