@@ -34,6 +34,7 @@ if [ "$OS" = "Linux" ]; then
     command -v cmake >/dev/null 2>&1 || need_pkgs+=(cmake)
     command -v pkg-config >/dev/null 2>&1 || need_pkgs+=(pkg-config)
     pkg-config --exists alsa 2>/dev/null || need_pkgs+=(libasound2-dev)
+    pkg-config --exists openssl 2>/dev/null || need_pkgs+=(libssl-dev)
     ls /usr/lib/llvm-*/lib/libclang*.so* >/dev/null 2>&1 \
         || ls /usr/lib/x86_64-linux-gnu/libclang*.so* >/dev/null 2>&1 \
         || [ -n "${LIBCLANG_PATH:-}" ] || need_pkgs+=(libclang-dev)
@@ -67,6 +68,14 @@ EOF
         if sudo -n true 2>/dev/null || { [ -t 0 ] && sudo -v; }; then
             sudo apt-get update -qq && sudo apt-get install -y "${need_pkgs[@]}"
         else
+            unshimmable=()
+            for pkg in "${need_pkgs[@]}"; do
+                case "$pkg" in
+                    build-essential|cmake|pkg-config|libssl-dev) unshimmable+=("$pkg") ;;
+                esac
+            done
+            [ "${#unshimmable[@]}" -eq 0 ] \
+                || die "Missing ${unshimmable[*]} and no sudo - ask an administrator to run: sudo apt-get install ${unshimmable[*]}"
             local_dev_shim
         fi
     fi
