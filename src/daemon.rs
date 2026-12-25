@@ -117,6 +117,8 @@ pub(crate) struct Shared {
     pub(crate) captures: Vec<crate::vision::Captured>,
     /// A capture is running (on Linux, its screenshot dialog may be open).
     pub(crate) capture_in_flight: bool,
+    /// Signalled when a running capture finishes or is given up.
+    capture_settled: Arc<Condvar>,
     /// The screen grabbed when Control went down, while it stays down: the
     /// captures of that hold are cut from it ([`crate::vision::freeze`]).
     pub(crate) frozen: Option<Arc<Frozen>>,
@@ -132,6 +134,13 @@ impl Shared {
         self.pause_pending = false;
         self.finish_after_pause = false;
         self.pause_settled.notify_all();
+    }
+
+    /// The running capture finished or was given up: a finished dictation
+    /// waiting for it goes on at once.
+    fn settle_capture(&mut self) {
+        self.capture_in_flight = false;
+        self.capture_settled.notify_all();
     }
 
     /// The only way to change the phase: every change is published, so the
@@ -1335,18 +1344,22 @@ async fn paste(
 /// Linux screenshot dialog the user has not confirmed yet.
 const CAPTURE_WAIT: Duration = Duration::from_secs(30);
 
-/// Waits until no capture is running, at most `limit`.
+/// Waits until no capture is running, at most `limit`. Wakes the moment the
+/// capture lands, so the words wait no longer than the capture itself.
 fn wait_for_capture(shared: &Arc<Mutex<Shared>>, limit: Duration) {
-    let started = Instant::now();
-    let mut logged = false;
-    while shared.lock().unwrap().capture_in_flight && started.elapsed() < limit {
-        if !logged {
-            eprintln!("[vision] waiting for the screen capture to finish");
-            logged = true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    let s = shared.lock().unwrap();
+    if !s.capture_in_flight {
+        return;
     }
-    if started.elapsed() >= limit {
+    eprintln!("[vision] waiting for the screen capture to finish");
+    let started = Instant::now();
+    let settled = Arc::clone(&s.capture_settled);
+    let (s, wait) = settled
+        .wait_timeout_while(s, limit, |s| s.capture_in_flight)
+        .unwrap();
+    drop(s);
+    eprintln!("[vision] capture wait_ms={}", started.elapsed().as_millis());
+    if wait.timed_out() {
         cancel_capture(shared);
     }
 }
@@ -1356,7 +1369,7 @@ fn cancel_capture(shared: &Arc<Mutex<Shared>>) {
     if !s.capture_in_flight {
         return;
     }
-    s.capture_in_flight = false;
+    s.settle_capture();
     let finished: Vec<PathBuf> = s
         .captures
         .iter()
@@ -1787,7 +1800,7 @@ fn finalize(
         let images = delivered_images(&s, cfg, transcript_text);
         s.captured_context_images.clear();
         s.captures.clear();
-        s.capture_in_flight = false;
+        s.settle_capture();
         s.vision_detector = None;
         s.frozen = None;
         (dir, images)
@@ -2015,7 +2028,7 @@ fn finish_capture(
         }
         return false;
     }
-    s.capture_in_flight = false;
+    s.settle_capture();
     match result {
         Ok(captured) => {
             eprintln!("[vision] captured context image: {}", img_path.display());
@@ -2932,6 +2945,43 @@ mod tests {
         let state = shared.lock().unwrap();
         assert!(!state.capture_in_flight);
         assert!(state.captured_context_images.is_empty());
+    }
+
+    #[test]
+    fn a_finished_dictation_goes_on_once_its_capture_lands() {
+        let (shared, _hub, _cfg) = daemon_state();
+        shared.lock().unwrap().capture_in_flight = true;
+        let capture = {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                shared.lock().unwrap().settle_capture();
+            })
+        };
+        let started = Instant::now();
+        wait_for_capture(&shared, Duration::from_secs(30));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "waited {:?} for a capture that landed after 50 ms",
+            started.elapsed()
+        );
+        assert!(!shared.lock().unwrap().capture_in_flight);
+        capture.join().unwrap();
+    }
+
+    #[test]
+    fn a_capture_that_never_lands_is_given_up() {
+        let (shared, _hub, _cfg) = daemon_state();
+        let image = std::env::temp_dir().join("bolo-never-lands/context-1.png");
+        {
+            let mut s = shared.lock().unwrap();
+            s.capture_in_flight = true;
+            s.captured_context_images.push(image);
+        }
+        wait_for_capture(&shared, Duration::from_millis(50));
+        let s = shared.lock().unwrap();
+        assert!(!s.capture_in_flight);
+        assert!(s.captured_context_images.is_empty());
     }
 
     #[test]
