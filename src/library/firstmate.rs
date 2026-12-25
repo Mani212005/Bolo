@@ -45,6 +45,7 @@ pub struct Answer {
 }
 
 pub struct Link {
+    pub task: String,
     pub project: usize,
     pub prompt: usize,
     pub unit: usize,
@@ -291,6 +292,7 @@ impl Records {
                         && best.as_ref().is_none_or(|b| similarity > b.similarity)
                     {
                         best = Some(Link {
+                            task: id.clone(),
                             project,
                             prompt: pi,
                             unit: ui,

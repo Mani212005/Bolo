@@ -80,6 +80,18 @@ pub fn content_terms(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// `word` without its plural or possessive ending.
+pub fn singular(word: &str) -> String {
+    let word = word.strip_suffix("'s").unwrap_or(word);
+    match word.strip_suffix("ies") {
+        Some(stem) if stem.len() > 2 => format!("{stem}y"),
+        _ => match word.strip_suffix('s') {
+            Some(stem) if stem.len() > 2 && !stem.ends_with(['s', 'u', 'i']) => stem.to_owned(),
+            _ => word.to_owned(),
+        },
+    }
+}
+
 // ---- units ----
 
 fn list_marker_len(line: &str) -> Option<usize> {

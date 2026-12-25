@@ -23,8 +23,10 @@ mod engine;
 mod eval;
 mod firstmate;
 mod fixture;
+mod insights;
 mod label;
 mod owner;
+mod prd;
 mod registry;
 mod schedule;
 mod search;
@@ -32,6 +34,7 @@ mod server;
 mod store;
 mod story;
 mod text;
+mod topics;
 mod types;
 
 pub use embed::LoopbackUrl;

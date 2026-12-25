@@ -2,7 +2,7 @@
 
 use super::engine::Engine;
 use super::label::PromptData;
-use super::text::content_terms;
+use super::text::{content_terms, singular, tokenize};
 use super::types::{PromptId, Span};
 use regex::{Match, Regex};
 use serde::Serialize;
@@ -90,10 +90,25 @@ pub enum Kind {
     Answer,
 }
 
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Add => "Added",
+            Kind::Change => "Changed",
+            Kind::Keep => "Kept",
+            Kind::Remove => "Removed",
+            Kind::Constraint => "Constraint",
+            Kind::Reverse => "Reversed",
+            Kind::Answer => "Recorded answer",
+        }
+    }
+}
+
 #[derive(Serialize, Clone, Debug)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Reason {
     Stated(Quote),
+    Owner(String),
     Unstated,
 }
 
@@ -110,6 +125,13 @@ pub struct Decision {
     pub followed_by: Option<Quote>,
     pub note: Option<String>,
     pub supersedes: Option<PromptId>,
+}
+
+impl Decision {
+    /// Brings back something an earlier decision removed.
+    pub fn restores(&self) -> bool {
+        matches!(self.kind, Kind::Add | Kind::Keep) && self.supersedes.is_some()
+    }
 }
 
 fn clause(p: &PromptData, evidence: &Quote, start: usize, end: usize) -> Option<Quote> {
@@ -312,6 +334,38 @@ pub fn from_units(p: &PromptData, spans: &[Span]) -> Vec<Decision> {
 }
 
 impl Engine {
+    pub fn decisions(&self, project: &str) -> Vec<Decision> {
+        let mut decisions = self.raw_decisions(Some(project));
+        decisions.retain_mut(|d| {
+            if self.owner.dismissed_decisions.contains(&d.id) {
+                return false;
+            }
+            d.note = self.owner.decision_notes.get(&d.id).cloned();
+            if matches!(d.reason, Reason::Unstated) {
+                if let Some(note) = &d.note {
+                    d.reason = Reason::Owner(note.clone());
+                }
+            }
+            true
+        });
+        decisions.sort_by_key(|d| d.ts);
+        link_reversals(&mut decisions, &self.project_words(project));
+        decisions
+    }
+
+    /// The project's own name in any spelling: it says nothing about a prompt in it.
+    pub fn project_words(&self, project: &str) -> BTreeSet<String> {
+        let registry = self.registry();
+        registry
+            .projects
+            .iter()
+            .filter(|p| p.id == project)
+            .flat_map(|p| std::iter::once(&p.name).chain(&p.extra_aliases))
+            .flat_map(|name| tokenize(name))
+            .map(|t| singular(&t.lower))
+            .collect()
+    }
+
     pub fn has_decision(&self, id: PromptId) -> bool {
         self.raw_decisions(None).iter().any(|d| d.id == id)
     }
@@ -384,6 +438,36 @@ fn subject(text: &str) -> BTreeSet<String> {
             )
         })
         .collect()
+}
+
+fn link_reversals(decisions: &mut [Decision], project_words: &BTreeSet<String>) {
+    let mut previous: Vec<(PromptId, Kind, BTreeSet<String>)> = Vec::new();
+    for decision in decisions {
+        if decision.kind == Kind::Answer {
+            continue;
+        }
+        let subject: BTreeSet<_> = subject(&decision.text)
+            .iter()
+            .map(|word| singular(word))
+            .filter(|word| !project_words.contains(word))
+            .collect();
+        let replaced = match decision.kind {
+            Kind::Change | Kind::Reverse | Kind::Remove => {
+                previous.iter().rev().find(|(_, _, old)| {
+                    let shared = old.intersection(&subject).count();
+                    shared >= 2 && shared * 2 >= old.len().min(subject.len())
+                })
+            }
+            Kind::Add | Kind::Keep | Kind::Constraint => {
+                previous.iter().rev().find(|(_, kind, old)| {
+                    *kind == Kind::Remove && old.intersection(&subject).count() >= 2
+                })
+            }
+            Kind::Answer => None,
+        };
+        decision.supersedes = replaced.map(|(id, _, _)| *id);
+        previous.push((decision.id, decision.kind, subject));
+    }
 }
 
 #[cfg(test)]
