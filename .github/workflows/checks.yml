@@ -49,7 +49,7 @@ jobs:
                   rust=true ;;
                 src/ui/BoloPill.swift|src/ui/BoloApp.swift)
                   ;;
-                src/*)
+                src/*|crates/*)
                   rust=true ;;
               esac
               case "$f" in

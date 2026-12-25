@@ -11,6 +11,7 @@
 
 use super::text;
 use anyhow::{bail, Context};
+pub use kernels::dot;
 
 /// The one local model the library uses. Install it yourself: `ollama pull nomic-embed-text`.
 pub const MODEL_NAME: &str = "nomic-embed-text";
@@ -125,14 +126,6 @@ pub fn normalize(v: &mut [f32]) {
             *x /= norm;
         }
     }
-}
-
-/// Cosine of two unit vectors (their dot product); 0 for empty or mismatched ones.
-pub fn dot(a: &[f32], b: &[f32]) -> f32 {
-    if a.len() != b.len() {
-        return 0.0;
-    }
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 // ---- ollama on this machine ----

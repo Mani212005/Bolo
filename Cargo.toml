@@ -27,6 +27,7 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 strsim = "0.11.1"
 sha2 = "0.10"
 libc = "0.2"
+kernels = { path = "crates/kernels" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.13", features = ["remote_desktop", "screencast", "screenshot"] }  # XDG portal text injection and screenshots
@@ -34,6 +35,10 @@ url = "2"  # parse the portal screenshot file:// URI
 
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "0.16.0", features = ["metal"] }
+
+# Its loops take most of the test time when they are not optimised.
+[profile.dev.package.kernels]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

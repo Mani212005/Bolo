@@ -80,7 +80,7 @@ async fn portal_screenshot(interactive: bool) -> Result<RgbImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{imageops, Rgb};
+    use image::Rgb;
 
     fn frame() -> RgbImage {
         shot::test_frame(1920, 1080)
@@ -89,7 +89,7 @@ mod tests {
     #[test]
     fn selection_found_in_the_frame_gets_an_outlined_context_image() {
         let frame = frame();
-        let crop = imageops::crop_imm(&frame, 600, 300, 500, 300).to_image();
+        let crop = kernels::crop(&frame, 600, 300, 500, 300);
         let shot = shot_from_selection(&crop, Some(&frame), Budget::STANDARD);
         assert_eq!(shot.crop.dimensions(), (506, 306));
         let ctx = shot.context.expect("context image");
@@ -102,7 +102,7 @@ mod tests {
 
     #[test]
     fn selection_without_a_frame_is_sent_alone() {
-        let crop = imageops::crop_imm(&frame(), 0, 0, 400, 200).to_image();
+        let crop = kernels::crop(&frame(), 0, 0, 400, 200);
         let shot = shot_from_selection(&crop, None, Budget::STANDARD);
         assert!(shot.context.is_none());
         assert_eq!(shot.crop.dimensions(), (406, 206));

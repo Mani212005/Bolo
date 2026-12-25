@@ -22,7 +22,6 @@
 //! Everything here is pure and display-free so it is unit tested on fixtures.
 
 use anyhow::{Context, Result};
-use image::imageops::{self, FilterType};
 use image::{Rgb, RgbImage};
 use std::path::Path;
 
@@ -333,7 +332,7 @@ pub fn render(
     let sized = if inner == crop.dimensions() {
         crop.clone()
     } else {
-        imageops::resize(crop, inner.0, inner.1, FilterType::Lanczos3)
+        kernels::resize_lanczos3(crop, inner.0, inner.1)
     };
     let region_fraction = match frame {
         Some(f) if f.width() > 0 && f.height() > 0 => {
@@ -353,7 +352,7 @@ pub fn render(
 /// Crops `region` from `frame` and renders it.
 #[cfg(test)]
 pub fn render_region(frame: &RgbImage, region: PxRect, budget: Budget) -> Shot {
-    let crop = imageops::crop_imm(frame, region.x, region.y, region.w, region.h).to_image();
+    let crop = kernels::crop(frame, region.x, region.y, region.w, region.h);
     render(&crop, Some(frame), Some(region), budget)
 }
 
@@ -379,14 +378,14 @@ pub fn render_pointed(
         "[vision] region {:?} {:.0}x{:.0} pt at ({:.0},{:.0}) scale={scale:.2} -> {}x{} px",
         region.source, region.rect.w, region.rect.h, region.rect.x, region.rect.y, px.w, px.h
     );
-    let rows = imageops::crop_imm(frame, px.x, px.y, px.w, px.h).to_image();
+    let rows = kernels::crop(frame, px.x, px.y, px.w, px.h);
     // Where the crop's top-left pixel sits in the frame, for the part that
     // holds `rect`.
     let (crop, outline, top) = match region.header {
         None => (rows, px, px.y as i64),
         Some(header) => {
             let hp = header.to_pixels(origin, scale, frame.dimensions());
-            let head = imageops::crop_imm(frame, px.x, hp.y, px.w, hp.h).to_image();
+            let head = kernels::crop(frame, px.x, hp.y, px.w, hp.h);
             let outline = PxRect {
                 h: (px.y + px.h).saturating_sub(hp.y),
                 y: hp.y,
@@ -424,13 +423,13 @@ fn stack_elided(header: &RgbImage, rows: &RgbImage) -> RgbImage {
     let w = rows.width();
     let gap = header.height();
     let mut out = RgbImage::from_pixel(w, gap + ELISION_PX + rows.height(), Rgb([255, 255, 255]));
-    imageops::replace(&mut out, header, 0, 0);
+    kernels::replace(&mut out, header, 0, 0);
     for y in gap..gap + ELISION_PX {
         for x in (0..w).filter(|x| (x / ELISION_DASH_PX).is_multiple_of(2)) {
             out.put_pixel(x, y, BORDER_COLOR);
         }
     }
-    imageops::replace(&mut out, rows, 0, (gap + ELISION_PX) as i64);
+    kernels::replace(&mut out, rows, 0, (gap + ELISION_PX) as i64);
     out
 }
 
@@ -514,7 +513,7 @@ pub fn add_border(img: &RgbImage) -> RgbImage {
         img.height() + 2 * BORDER_PX,
         BORDER_COLOR,
     );
-    imageops::replace(&mut out, img, BORDER_PX as i64, BORDER_PX as i64);
+    kernels::replace(&mut out, img, BORDER_PX as i64, BORDER_PX as i64);
     out
 }
 
@@ -532,7 +531,7 @@ pub fn context_thumbnail(frame: &RgbImage, region: Option<PxRect>) -> RgbImage {
     let mut thumb = if (tw, th) == (w, h) {
         frame.clone()
     } else {
-        imageops::thumbnail(frame, tw, th)
+        kernels::thumbnail(frame, tw, th)
     };
     if let Some(r) = region {
         let x0 = (r.x as f64 * s).floor() as i64;
@@ -956,7 +955,7 @@ mod tests {
         let crop = RgbImage::from_pixel(50, 20, Rgb([1, 2, 3]));
         let framed = add_border(&crop);
         assert_eq!(framed.dimensions(), (56, 26));
-        let interior = imageops::crop_imm(&framed, 3, 3, 50, 20).to_image();
+        let interior = kernels::crop(&framed, 3, 3, 50, 20);
         assert_eq!(interior, crop);
         let border_pixels = framed.pixels().filter(|p| **p == BORDER_COLOR).count();
         assert_eq!(border_pixels, 56 * 26 - 50 * 20);
@@ -1076,8 +1075,7 @@ mod tests {
             w: 420,
             h: 260,
         };
-        let mut crop =
-            imageops::crop_imm(&frame, region.x, region.y, region.w, region.h).to_image();
+        let mut crop = kernels::crop(&frame, region.x, region.y, region.w, region.h);
         assert_eq!(locate(&frame, &crop), Some(region));
         // A blinking caret drawn into the crop still matches.
         for y in 100..118 {
@@ -1091,8 +1089,8 @@ mod tests {
     fn locate_rejects_repeated_identical_regions() {
         let needle = fixture_frame(40, 30);
         let mut frame = RgbImage::from_pixel(130, 50, Rgb([11, 19, 27]));
-        imageops::replace(&mut frame, &needle, 10, 10);
-        imageops::replace(&mut frame, &needle, 75, 10);
+        kernels::replace(&mut frame, &needle, 10, 10);
+        kernels::replace(&mut frame, &needle, 75, 10);
         assert_eq!(locate(&frame, &needle), None);
     }
 
@@ -1110,7 +1108,7 @@ mod tests {
             w: 200,
             h: 120,
         };
-        let crop = imageops::crop_imm(&frame, region.x, region.y, region.w, region.h).to_image();
+        let crop = kernels::crop(&frame, region.x, region.y, region.w, region.h);
         assert_eq!(locate(&frame, &crop), Some(region));
     }
 

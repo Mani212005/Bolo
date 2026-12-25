@@ -296,6 +296,7 @@ dependencies = [
  "dotenvy",
  "hound",
  "image",
+ "kernels",
  "libc",
  "notify-rust",
  "regex",
@@ -1294,6 +1295,13 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "kernels"
+version = "0.1.0"
+dependencies = [
+ "image",
 ]
 
 [[package]]
