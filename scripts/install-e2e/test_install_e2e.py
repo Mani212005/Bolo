@@ -33,7 +33,7 @@ cat > /stub/pkg-config <<'EOF'
 #!/bin/sh
 [ "$1" = "--exists" ] && [ -e "/pc/$2" ]
 EOF
-cat > /stub/sudo <<'EOF'
+[ -n "${NO_SUDO:-}" ] || cat > /stub/sudo <<'EOF'
 #!/bin/sh
 while [ "${1#-}" != "$1" ]; do shift; done
 exec "$@"
@@ -52,6 +52,7 @@ EOF
 cat > /stub/cargo <<'EOF'
 #!/bin/sh
 [ "$*" = "build --release" ] || { echo "unexpected cargo $*" >&2; exit 1; }
+echo "stub cargo build ran"
 pkg-config --exists openssl || {
     echo "error: failed to run custom build command for \`openssl-sys\`" >&2
     echo "Could not find openssl via pkg-config" >&2
@@ -95,8 +96,10 @@ class CleanLinuxInstallTests(unittest.TestCase):
             raise RuntimeError(f"BOLO_REQUIRE_DOCKER=1 but {problem}")
         raise unittest.SkipTest(f"skipping the clean-container install tests: {problem}")
 
-    def install(self, desktop, present_pc=()):
+    def install(self, desktop, present_pc=(), sudo=True):
         env = ["env", "-u", "XDG_CURRENT_DESKTOP", "HOME=/home/tester"]
+        if not sudo:
+            env.append("NO_SUDO=1")
         if present_pc:
             env.append("PRESENT_PC=" + " ".join(f"/pc/{name}" for name in present_pc))
         if desktop is not None:
@@ -129,6 +132,19 @@ class CleanLinuxInstallTests(unittest.TestCase):
         self.assert_installed(result)
         self.assertNotIn("Missing Linux system packages", result.stdout)
         self.assertIn("apt-get installed: \n", result.stdout)
+
+    def test_requires_openssl_headers_without_sudo(self):
+        result = self.install(None, sudo=False)
+        output = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn(
+            "Missing libssl-dev and no sudo - ask an administrator to run: "
+            "sudo apt-get install libssl-dev",
+            result.stdout,
+            output,
+        )
+        self.assertNotIn("Building Bolo", result.stdout, output)
+        self.assertNotIn("stub cargo build ran", result.stdout, output)
 
     def test_installs_when_no_desktop_is_set(self):
         result = self.install(None)

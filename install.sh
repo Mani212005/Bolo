@@ -68,6 +68,14 @@ EOF
         if sudo -n true 2>/dev/null || { [ -t 0 ] && sudo -v; }; then
             sudo apt-get update -qq && sudo apt-get install -y "${need_pkgs[@]}"
         else
+            unshimmable=()
+            for pkg in "${need_pkgs[@]}"; do
+                case "$pkg" in
+                    build-essential|cmake|pkg-config|libssl-dev) unshimmable+=("$pkg") ;;
+                esac
+            done
+            [ "${#unshimmable[@]}" -eq 0 ] \
+                || die "Missing ${unshimmable[*]} and no sudo - ask an administrator to run: sudo apt-get install ${unshimmable[*]}"
             local_dev_shim
         fi
     fi
