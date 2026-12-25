@@ -125,6 +125,18 @@ pub fn restore_clipboard(snapshot: &ClipboardSnapshot) -> bool {
     }
 }
 
+/// Whether the clipboard holds plain text and no file or picture.
+pub fn clipboard_is_text() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos_pasteboard::is_text()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 pub fn get_clipboard_change_count() -> Option<i64> {
     #[cfg(target_os = "macos")]
     {
@@ -365,6 +377,35 @@ pub mod macos_pasteboard {
             };
             (text(c"bundleIdentifier"), text(c"localizedName"))
         }
+    }
+
+    /// Whether the general pasteboard holds plain text and no file or picture.
+    pub fn is_text() -> bool {
+        let _pool = AutoreleasePool::new();
+        unsafe { is_text_on(general_pasteboard()) }
+    }
+
+    unsafe fn is_text_on(pb: Id) -> bool {
+        if pb.is_null() {
+            return false;
+        }
+        let msg_send_id: unsafe extern "C" fn(Id, Sel) -> Id =
+            transmute(objc_msgSend as unsafe extern "C" fn());
+        let msg_send_has: unsafe extern "C" fn(Id, Sel, Id) -> bool =
+            transmute(objc_msgSend as unsafe extern "C" fn());
+        let types = msg_send_id(pb, sel_registerName(c"types".as_ptr()));
+        let has = |uti: &str| {
+            let uti = new_nsstring(uti);
+            let has = !types.is_null()
+                && !uti.is_null()
+                && msg_send_has(types, sel_registerName(c"containsObject:".as_ptr()), uti);
+            release_obj(uti);
+            has
+        };
+        has("public.utf8-plain-text")
+            && !["public.file-url", "public.png", "public.tiff"]
+                .iter()
+                .any(|uti| has(uti))
     }
 
     pub fn get_change_count() -> Option<i64> {

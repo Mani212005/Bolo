@@ -9,6 +9,7 @@
 //! pill to show them there are no live words, and dictation does not notice:
 //! all the audio thread does is put a copy of a chunk in a queue.
 
+use crate::cursor::Cursor;
 use crate::daemon::Phase;
 use crate::events::{Event, EventHub};
 use crossbeam_channel::{Receiver, Sender};
@@ -17,7 +18,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const HELPER: &str = "Bolo Live Words.app/Contents/MacOS/bolo-live";
 /// Chunks (32 ms each) the helper may fall behind before new ones are dropped.
@@ -36,6 +37,9 @@ pub struct Live {
     helper: Option<PathBuf>,
     ended: Arc<AtomicU64>,
     child: Arc<Mutex<Option<Child>>>,
+    draft: Arc<Mutex<Draft>>,
+    cursor: Cursor,
+    hub: Option<EventHub>,
 }
 
 impl Live {
@@ -48,6 +52,8 @@ impl Live {
         let live = Self {
             tx: Some(tx),
             helper: Some(helper.clone()),
+            cursor: Cursor::spawn(hub.clone()),
+            hub: Some(hub.clone()),
             ..Self::default()
         };
         let session = Session {
@@ -55,6 +61,8 @@ impl Live {
             helper,
             ended: Arc::clone(&live.ended),
             child: Arc::clone(&live.child),
+            draft: Arc::clone(&live.draft),
+            cursor: live.cursor.clone(),
         };
         std::thread::spawn(move || session.run(&rx));
         live
@@ -90,7 +98,31 @@ impl Live {
             self.ended.fetch_add(1, Ordering::SeqCst);
             kill(&self.child);
         }
+        self.cursor.phase(phase);
         let _ = tx.send(Msg::Phase(phase, self.ended.load(Ordering::SeqCst)));
+    }
+
+    pub fn cursor(&self) -> &Cursor {
+        &self.cursor
+    }
+
+    /// The user pasted `text` into the dictation: it shows among the words.
+    pub fn paste(&self, text: &str) {
+        if let Some(hub) = &self.hub {
+            let mut draft = self.draft.lock().unwrap();
+            if draft.open {
+                draft.paste(text, Instant::now());
+                draft.publish(hub);
+            }
+        }
+    }
+
+    /// The final text is about to be pasted where the words are.
+    pub fn make_way(&self) {
+        self.draft.lock().unwrap().open = false;
+        if let (true, Some(hub)) = (self.cursor.end(), &self.hub) {
+            hub.publish(Event::Words(String::new()));
+        }
     }
 
     /// One chunk from the microphone. Never waits: when the helper is far
@@ -115,6 +147,8 @@ struct Session {
     helper: PathBuf,
     ended: Arc<AtomicU64>,
     child: Arc<Mutex<Option<Child>>>,
+    draft: Arc<Mutex<Draft>>,
+    cursor: Cursor,
 }
 
 impl Session {
@@ -170,9 +204,17 @@ impl Session {
         if self.ended.load(Ordering::SeqCst) != dictation {
             kill(&self.child); // it stopped before the helper was there to be killed
         }
+        *self.draft.lock().unwrap() = Draft {
+            open: true,
+            ..Draft::default()
+        };
+        self.cursor.begin();
         let (hub, ended) = (self.hub.clone(), Arc::clone(&self.ended));
+        let (draft, cursor) = (Arc::clone(&self.draft), self.cursor.clone());
         std::thread::spawn(move || {
-            show(stdout, &hub, || ended.load(Ordering::SeqCst) == dictation);
+            show(stdout, &hub, &draft, &cursor, || {
+                ended.load(Ordering::SeqCst) == dictation
+            });
         });
         Some(stdin)
     }
@@ -187,32 +229,111 @@ impl Session {
 }
 
 /// Publishes the words as the helper reports them.
-fn show(stdout: ChildStdout, hub: &EventHub, current: impl Fn() -> bool) {
+fn show(
+    stdout: ChildStdout,
+    hub: &EventHub,
+    draft: &Mutex<Draft>,
+    cursor: &Cursor,
+    current: impl Fn() -> bool,
+) {
     let started = Instant::now();
-    let (mut said, mut shown) = (Said::default(), String::new());
+    let mut first = true;
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
         let Ok(heard) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;
         };
-        said.hear(
-            heard["text"].as_str().unwrap_or_default(),
-            heard["ended"].as_bool().unwrap_or_default(),
-        );
-        let words = said.words();
-        if words == shown {
-            continue;
-        }
+        let mut draft = draft.lock().unwrap();
         if !current() {
             return;
         }
-        if shown.is_empty() {
+        draft.hear(
+            heard["text"].as_str().unwrap_or_default(),
+            heard["ended"].as_bool().unwrap_or_default(),
+            Instant::now(),
+        );
+        if first && !draft.said.words().is_empty() {
+            first = false;
+            cursor.first_words();
             eprintln!(
                 "[live]    first words {} ms after the helper started",
                 started.elapsed().as_millis()
             );
         }
-        shown = words;
-        hub.publish(Event::Words(shown.clone()));
+        draft.publish(hub);
+    }
+}
+
+/// The words so far, with what the user pasted among them.
+#[derive(Default)]
+struct Draft {
+    /// Between the start of a dictation and its paste.
+    open: bool,
+    said: Said,
+    pasted: Vec<Pasted>,
+    shown: String,
+}
+
+struct Pasted {
+    text: String,
+    when: Instant,
+    /// How many words were said before it, once that is known.
+    after: Option<usize>,
+}
+
+impl Draft {
+    /// Words show up this long after they are said: those that appear sooner
+    /// after a paste were said before it.
+    const LAG: Duration = Duration::from_millis(500);
+    /// Longer pastes are shortened in the preview.
+    const LONG: usize = 80;
+
+    fn hear(&mut self, text: &str, ended: bool, now: Instant) {
+        let before = count(&self.said.words());
+        for pasted in &mut self.pasted {
+            if pasted.after.is_none() && now.duration_since(pasted.when) > Self::LAG {
+                pasted.after = Some(before);
+            }
+        }
+        self.said.hear(text, ended);
+    }
+
+    fn paste(&mut self, text: &str, when: Instant) {
+        let mut text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.chars().count() > Self::LONG {
+            text = text
+                .chars()
+                .take(Self::LONG - 1)
+                .chain(['\u{2026}'])
+                .collect();
+        }
+        self.pasted.push(Pasted {
+            text,
+            when,
+            after: None,
+        });
+    }
+
+    fn words(&self) -> String {
+        let said = self.said.words();
+        let mut said = said.split_whitespace();
+        let (mut words, mut taken) = (Vec::new(), 0);
+        for pasted in &self.pasted {
+            let before = pasted.after.unwrap_or(usize::MAX).saturating_sub(taken);
+            let from = words.len();
+            words.extend(said.by_ref().take(before));
+            taken += words.len() - from;
+            words.push(&pasted.text);
+        }
+        words.extend(said);
+        words.join(" ")
+    }
+
+    fn publish(&mut self, hub: &EventHub) {
+        let words = self.words();
+        if self.open && words != self.shown {
+            self.shown = words;
+            hub.publish(Event::Words(self.shown.clone()));
+        }
     }
 }
 
@@ -359,6 +480,43 @@ mod tests {
             said(&[("so the the the plan", false), ("So the", false)]),
             "So the"
         );
+    }
+
+    #[test]
+    fn a_pasted_link_stays_between_the_words_said_around_it() {
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        let mut draft = Draft::default();
+        draft.hear("have a look", false, t);
+        draft.paste(" https://a.example/x\n", t);
+        assert_eq!(draft.words(), "have a look https://a.example/x");
+        // Said before the paste, but recognised only now.
+        draft.hear("have a look at", false, t + ms(300));
+        assert_eq!(draft.words(), "have a look at https://a.example/x");
+        draft.hear("have a look at and tell", false, t + ms(900));
+        draft.hear("Have a look at and tell me", true, t + ms(1200));
+        assert_eq!(
+            draft.words(),
+            "Have a look at https://a.example/x and tell me"
+        );
+        draft.paste("two", t + ms(3000));
+        draft.hear("what", false, t + ms(4000));
+        assert_eq!(
+            draft.words(),
+            "Have a look at https://a.example/x and tell me two what"
+        );
+    }
+
+    #[test]
+    fn a_link_can_come_before_any_words_and_a_long_paste_is_shortened() {
+        let t = Instant::now();
+        let mut draft = Draft::default();
+        draft.paste("link", t);
+        assert_eq!(draft.words(), "link");
+        draft.hear("is broken", false, t + Duration::from_secs(1));
+        assert_eq!(draft.words(), "link is broken");
+        draft.paste(&"long ".repeat(100), t);
+        assert!(draft.words().chars().count() < 100);
     }
 
     /// A hub with a pill connected, and a stand-in for the helper.
@@ -529,7 +687,6 @@ mod tests {
         let stt = WhisperStt::new(
             &WhisperConfig {
                 model: var("BOLO_LIVE_MODEL"),
-                ..WhisperConfig::default()
             },
             "en",
         )

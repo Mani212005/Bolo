@@ -51,6 +51,8 @@ pub enum Event {
     Config(PillConfig),
     /// Everything said so far in this dictation, as a preview.
     Words(String),
+    /// Where those words are shown.
+    Place(crate::cursor::Place),
 }
 
 impl Event {
@@ -81,6 +83,7 @@ impl Event {
                 "live_words": pill.live_words,
             }),
             Event::Words(text) => json!({ "type": "words", "text": text }),
+            Event::Place(place) => place.to_json(),
         }
     }
 }
@@ -195,6 +198,11 @@ impl EventHub {
         if let Some(live) = self.live.get() {
             live.ask_permission();
         }
+    }
+
+    /// The live words, once they are attached.
+    pub fn live(&self) -> Option<&Live> {
+        self.live.get()
     }
 
     pub fn publish(&self, event: Event) {

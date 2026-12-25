@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+pub mod caret;
 #[cfg(target_os = "linux")]
 pub mod clipboard;
 #[cfg(target_os = "macos")]

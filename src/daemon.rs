@@ -377,13 +377,17 @@ fn audio_failed(
     let _ = pipeline_tx.send(PipelineMsg::Failed { session, kind });
 }
 
-/// Queues `text` for the paused dictation, after the speech it has so far.
+/// Queues `text` for the paused dictation, after the speech it has so far, and
+/// shows it among the live words.
 fn insert_text(
     s: &mut Shared,
     pipeline_tx: &Sender<PipelineMsg>,
     text: String,
 ) -> anyhow::Result<()> {
     s.gave_pieces = s.session;
+    if let Some(live) = s.events.live() {
+        live.paste(&text);
+    }
     pipeline_tx
         .send(PipelineMsg::Insert {
             session: s.session,
@@ -846,7 +850,28 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
         let path = path.clone();
         let shared_hotkey = Arc::clone(&shared);
         let vision_enabled = cfg.vision.enabled;
+        let hub = events.clone();
         if let Err(e) = listener.start(Box::new(move |cmd| {
+            let cursor = hub.live().map(crate::live::Live::cursor);
+            let cmd = match cmd {
+                "key" => {
+                    if let Some(cursor) = cursor {
+                        cursor.moved();
+                    }
+                    return false;
+                }
+                // Cmd+V while the words are at the cursor: the text goes among
+                // them. Anything else on the clipboard is the app's to paste.
+                "paste" => {
+                    if !cursor.is_some_and(|cursor| cursor.takes_paste())
+                        || !crate::inject::restore::clipboard_is_text()
+                    {
+                        return false;
+                    }
+                    "quick-splice"
+                }
+                cmd => cmd,
+            };
             forward_hotkey(
                 || UnixStream::connect(&path),
                 &shared_hotkey,
@@ -1469,7 +1494,7 @@ fn finalize(
             Vec::new()
         };
 
-        let pieces: Vec<crate::vocab::TranscriptPiece> = resolved_pieces
+        let mut pieces: Vec<crate::vocab::TranscriptPiece> = resolved_pieces
             .into_iter()
             .map(|piece| match piece {
                 crate::vocab::TranscriptPiece::Spoken(s) if cfg.vocab.enabled => {
@@ -1482,6 +1507,7 @@ fn finalize(
                 other => other,
             })
             .collect();
+        crate::vocab::join_around_links(&mut pieces);
         let (text, piece_breaks) =
             format_dictation(&pieces, &breaks_before, active_app.as_ref(), cfg).await;
 
@@ -1528,6 +1554,9 @@ fn finalize(
         // Alt+I types it again, even if the paste below fails.
         shared.lock().unwrap().last_text = Some(text.clone());
 
+        if let Some(live) = shared.lock().unwrap().events.live() {
+            live.make_way();
+        }
         let t_inject = Instant::now();
         let injected =
             inject_text(&text, injectors, cfg, &images, active_app.as_ref(), target).await?;
@@ -2194,6 +2223,9 @@ fn handle_client_with(
                 Phase::Recording => {
                     if let Some(text) = read_clipboard() {
                         let n = text.chars().count();
+                        if let Some(live) = s.events.live() {
+                            live.paste(&text);
+                        }
                         if let Some(tx) = s.control_tx.as_ref() {
                             let _ = tx.send(Control::CutSegment(text));
                         }
@@ -2206,6 +2238,8 @@ fn handle_client_with(
                 Phase::Paused => {
                     if let Some(text) = read_clipboard() {
                         let n = text.chars().count();
+                        // Resuming must not insert it a second time.
+                        s.clip_snapshot = Some(text.clone());
                         insert_text(&mut s, pipeline_tx, text)?;
                         drop(s);
                         notify(cfg, &format!("Inserted {n} chars from clipboard"));
@@ -2224,6 +2258,9 @@ fn handle_client_with(
                     copy_selection();
                     if let Some(text) = read_clipboard() {
                         let n = text.chars().count();
+                        if let Some(live) = s.events.live() {
+                            live.paste(&text);
+                        }
                         if let Some(tx) = s.control_tx.as_ref() {
                             let _ = tx.send(Control::CutSegment(text));
                         }
@@ -2235,6 +2272,13 @@ fn handle_client_with(
                 }
                 phase => format!("err not recording (phase: {})", phase.as_str()),
             }
+        }
+        // The pill saw a click or a scroll while it drew words at the cursor.
+        "moved" => {
+            if let Some(live) = shared.lock().unwrap().events.live() {
+                live.cursor().moved();
+            }
+            "ok".to_string()
         }
         "enhance" => {
             let s = shared.lock().unwrap();
@@ -2272,6 +2316,10 @@ fn handle_client_with(
         }
         "quit" => {
             crate::pill::stop();
+            let hub = hub_of(shared);
+            if let Some(live) = hub.live() {
+                live.cursor().quit();
+            }
             let _ = writeln!(conn, "ok bye");
             let _ = std::fs::remove_file(socket_path());
             eprintln!("[daemon] quit requested, exiting");

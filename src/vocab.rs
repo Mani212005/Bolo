@@ -471,6 +471,42 @@ pub enum TranscriptPiece {
     Inserted(String),
 }
 
+/// Takes back the full stop that speech recognition puts before a link the user
+/// pasted in the middle of a sentence: each side of it is transcribed alone, so
+/// "look at this page" and "and tell me" both come back as sentences. Only when
+/// what follows the link opens with a joining word; no word is ever changed.
+pub fn join_around_links(pieces: &mut [TranscriptPiece]) {
+    const JOINING: [&str; 26] = [
+        "and", "or", "but", "so", "to", "for", "with", "without", "which", "that", "because",
+        "then", "if", "when", "while", "before", "after", "until", "as", "from", "of", "by", "in",
+        "on", "at", "about",
+    ];
+    for i in 1..pieces.len().saturating_sub(1) {
+        let (before, rest) = pieces.split_at_mut(i);
+        let (
+            Some(TranscriptPiece::Spoken(before)),
+            [TranscriptPiece::Inserted(link), TranscriptPiece::Spoken(after), ..],
+        ) = (before.last_mut(), rest)
+        else {
+            continue;
+        };
+        let link = link.trim();
+        let is_link = (link.starts_with("https://") || link.starts_with("http://"))
+            && !link.contains(char::is_whitespace);
+        let first = after.split_whitespace().next().unwrap_or_default();
+        let goes_on = JOINING.iter().any(|word| first.eq_ignore_ascii_case(word));
+        let text = before.trim_end();
+        let last = text.split_whitespace().last().unwrap_or_default();
+        // "etc.", "a.m." and "..." keep theirs.
+        let one_stop = last.ends_with('.')
+            && last.matches('.').count() == 1
+            && !["etc.", "vs.", "no.", "approx."].contains(&last.to_lowercase().as_str());
+        if is_link && goes_on && one_stop {
+            before.truncate(text.len() - 1);
+        }
+    }
+}
+
 /// Detects programming language of a code snippet from syntax and keywords.
 pub fn detect_code_language(text: &str) -> Option<&'static str> {
     let lower = text.to_lowercase();
@@ -582,6 +618,56 @@ pub fn detect_code_language(text: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_in_the_middle_of_a_sentence_does_not_end_it() {
+        const LINK: &str = "https://example.com/a";
+        let joined = |before: &str, pasted: &str, after: &str| {
+            let mut pieces = vec![
+                TranscriptPiece::Spoken(before.into()),
+                TranscriptPiece::Inserted(pasted.into()),
+                TranscriptPiece::Spoken(after.into()),
+            ];
+            join_around_links(&mut pieces);
+            assert_eq!(pieces[1], TranscriptPiece::Inserted(pasted.into()));
+            assert_eq!(pieces[2], TranscriptPiece::Spoken(after.into()));
+            let TranscriptPiece::Spoken(before) = pieces.swap_remove(0) else {
+                panic!("the first piece is spoken")
+            };
+            before
+        };
+        assert_eq!(
+            joined("Look at this page.", LINK, "And tell me."),
+            "Look at this page"
+        );
+        // The sentence may have ended, or it is not a full stop, or not a link.
+        for (before, pasted, after) in [
+            ("I am done.", LINK, "Please check it."),
+            ("Is it this page?", LINK, "And tell me."),
+            ("Pens, paper, etc.", LINK, "And tell me."),
+            ("Meet at 5 p.m.", LINK, "And tell me."),
+            ("Wait...", LINK, "And tell me."),
+            ("Look at this.", "some copied words", "And tell me."),
+            (
+                "Look at this.",
+                "https://a.example and more",
+                "And tell me.",
+            ),
+            ("", LINK, "And tell me."),
+        ] {
+            assert_eq!(joined(before, pasted, after), before);
+        }
+        let mut last = vec![
+            TranscriptPiece::Spoken("Look at this page.".into()),
+            TranscriptPiece::Inserted(LINK.into()),
+        ];
+        join_around_links(&mut last);
+        assert_eq!(
+            last[0],
+            TranscriptPiece::Spoken("Look at this page.".into())
+        );
+        join_around_links(&mut []);
+    }
 
     #[test]
     fn test_app_profile_infer() {
