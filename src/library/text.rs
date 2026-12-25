@@ -329,39 +329,38 @@ pub fn phonetic(word: &str) -> String {
             i += 1;
             continue;
         }
-        let push = |s: &str, out: &mut String| out.push_str(s);
         match c {
             'a' | 'e' | 'i' | 'o' | 'u' => {
                 if i == 0 {
-                    push("a", &mut out);
+                    out.push('a');
                 }
             }
             'b' => {
                 if !(prev == 'm' && i + 1 == w.len()) {
-                    push("b", &mut out)
+                    out.push('b')
                 }
             }
             'c' => {
                 if next == 'i' && after == 'a' || (next == 'h') {
-                    push("x", &mut out);
+                    out.push('x');
                     if next == 'h' {
                         i += 1;
                     }
                 } else if matches!(next, 'e' | 'i' | 'y') {
-                    push("s", &mut out);
+                    out.push('s');
                 } else if next == 'k' {
-                    push("k", &mut out);
+                    out.push('k');
                     i += 1;
                 } else {
-                    push("k", &mut out);
+                    out.push('k');
                 }
             }
             'd' => {
                 if next == 'g' && matches!(after, 'e' | 'i' | 'y') {
-                    push("j", &mut out);
+                    out.push('j');
                     i += 1;
                 } else {
-                    push("t", &mut out);
+                    out.push('t');
                 }
             }
             'g' => {
@@ -370,59 +369,59 @@ pub fn phonetic(word: &str) -> String {
                 } else if next == 'n' && i + 2 >= w.len() {
                     // sign
                 } else if matches!(next, 'e' | 'i' | 'y') {
-                    push("j", &mut out);
+                    out.push('j');
                 } else {
-                    push("k", &mut out);
+                    out.push('k');
                 }
             }
             'h' => {
                 if is_vowel(next) && !matches!(prev, 'c' | 's' | 'p' | 't' | 'g') {
-                    push("h", &mut out);
+                    out.push('h');
                 }
             }
             'k' => {
                 if prev != 'c' {
-                    push("k", &mut out)
+                    out.push('k')
                 }
             }
             'p' => {
                 if next == 'h' {
-                    push("f", &mut out);
+                    out.push('f');
                     i += 1;
                 } else {
-                    push("p", &mut out);
+                    out.push('p');
                 }
             }
-            'q' => push("k", &mut out),
+            'q' => out.push('k'),
             's' => {
                 if next == 'h' || (next == 'i' && matches!(after, 'o' | 'a')) {
-                    push("x", &mut out);
+                    out.push('x');
                     if next == 'h' {
                         i += 1;
                     }
                 } else {
-                    push("s", &mut out);
+                    out.push('s');
                 }
             }
             't' => {
                 if next == 'h' {
-                    push("0", &mut out);
+                    out.push('0');
                     i += 1;
                 } else if next == 'i' && matches!(after, 'o' | 'a') {
-                    push("x", &mut out);
+                    out.push('x');
                 } else {
-                    push("t", &mut out);
+                    out.push('t');
                 }
             }
-            'v' => push("f", &mut out),
+            'v' => out.push('f'),
             'w' | 'y' => {
                 if is_vowel(next) {
-                    push(&c.to_string(), &mut out);
+                    out.push(c);
                 }
             }
-            'x' => push("ks", &mut out),
-            'z' => push("s", &mut out),
-            _ => push(&c.to_string(), &mut out),
+            'x' => out.push_str("ks"),
+            'z' => out.push('s'),
+            _ => out.push(c),
         }
         prev = c;
         i += 1;
@@ -560,13 +559,9 @@ pub fn alias_matches(toks: &[Tok], aliases: &[AliasForm]) -> Vec<(f32, Span, usi
 
 // ---- cues ----
 
-fn lower_starts(text: &str) -> String {
-    text.trim_start().to_lowercase()
-}
-
 /// 0..1: how clearly the unit announces a change of subject.
 pub fn switch_cue(text: &str) -> f32 {
-    let l = lower_starts(text);
+    let l = text.trim_start().to_lowercase();
     const STRONG: &[&str] = &[
         "separately",
         "switching to",
