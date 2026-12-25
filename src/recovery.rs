@@ -553,6 +553,14 @@ async fn recover_checkpoint(audio_id: &str, stt: &dyn SttProvider) -> anyhow::Re
         return Ok(Step::Done { saved: false });
     }
     let (wav, duration_s) = pcm_to_wav(&pcm)?;
+    if crate::userdata::history_has_id(audio_id)? {
+        // The dictation is in the history; only its draft could not be
+        // written (a full disk). Its recording may be all that is missing.
+        if !crate::userdata::recording_exists(audio_id) {
+            crate::userdata::save_recording_wav(audio_id, &wav)?;
+        }
+        return Ok(Step::Done { saved: false });
+    }
     crate::userdata::save_recording_wav(audio_id, &wav)?;
     match transcribe(stt, wav).await {
         Ok(Some(text)) if !text.is_empty() => {
@@ -1082,6 +1090,55 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["text"], "Said on a full disk.");
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_checkpoint_of_a_dictation_already_in_history_only_restores_its_recording() {
+        const TEST: &str =
+            "a_checkpoint_of_a_dictation_already_in_history_only_restores_its_recording";
+        if std::env::var(CHILD).as_deref() == Ok("run") {
+            // Saved to the history, but its draft and recording were not
+            // written: the disk was full.
+            crate::userdata::save_history(crate::userdata::HistoryRecord {
+                id: Some("rec_5000"),
+                kind: "dictation",
+                text: "Saved on a full disk.",
+                audio_id: Some("rec_5000"),
+                duration_s: Some(1.0),
+                images: None,
+                context: crate::userdata::HistoryContext::from_app(None),
+            })
+            .unwrap();
+            let mut checkpoint = Checkpoint::new("rec_5000".to_string());
+            checkpoint.append(&tone());
+            checkpoint.hand_over();
+            discard_checkpoint_ownership("rec_5000");
+            let stt = ScriptedStt::new(vec![transcript("Heard again.")]);
+            let report = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(recover_pending(&stt));
+            assert_eq!(report, Recovered::default());
+            assert!(stt.calls.lock().unwrap().is_empty());
+            return;
+        }
+        let home = scratch_home("checkpoint-in-history");
+        let out = child(TEST, &home, "run");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows = history(&home);
+        assert_eq!(rows.len(), 1, "no second row for the same dictation");
+        assert_eq!(rows[0]["text"], "Saved on a full disk.");
+        let wav = home.join(".local/share/bolo/recordings/rec_5000.wav");
+        assert_eq!(wav_samples(&wav), tone());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    /// A finished session would release its draft and files; this one had none.
+    fn discard_checkpoint_ownership(audio_id: &str) {
+        disown(&checkpoint_path(audio_id));
     }
 
     #[test]
