@@ -8,6 +8,7 @@
 //! re-summarizes only the chapter it falls in and summaries already read do not
 //! reshuffle.
 
+use super::decisions::opens_with_correction;
 use super::embed::dot;
 use super::engine::Engine;
 use super::store::{Seal, Store};
@@ -259,8 +260,12 @@ impl Engine {
         for &pi in members {
             for seg in self.labelled.segs[pi].iter().filter(|s| &s.label == label) {
                 for ui in seg.unit_range.0..=seg.unit_range.1 {
-                    if self.corpus.prompts[pi].feats[ui].words >= 4
-                        && self.corpus.prompts[pi].emb[ui].iter().any(|x| *x != 0.0)
+                    let p = &self.corpus.prompts[pi];
+                    let taken_back = p
+                        .spans
+                        .get(ui + 1)
+                        .is_some_and(|next| opens_with_correction(next.slice(&p.row.text)));
+                    if p.feats[ui].words >= 4 && !taken_back && p.emb[ui].iter().any(|x| *x != 0.0)
                     {
                         cands.push((pi, ui));
                     }

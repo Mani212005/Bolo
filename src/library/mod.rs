@@ -12,13 +12,16 @@
 //!   derived in memory on every open (`engine`), so a sync and the dashboard
 //!   cannot disagree about a label.
 
+mod activity;
 mod api;
 pub mod cli;
 pub mod client;
 mod corpus;
+mod decisions;
 mod embed;
 mod engine;
 mod eval;
+mod firstmate;
 mod fixture;
 mod label;
 mod owner;
@@ -78,6 +81,7 @@ pub struct Paths {
     pub dir: PathBuf,
     pub history: PathBuf,
     pub registry: Option<PathBuf>,
+    pub firstmate_home: Option<PathBuf>,
     pub projects_root: Option<PathBuf>,
     pub daemon_socket: PathBuf,
 }
@@ -89,6 +93,7 @@ impl Paths {
             dir: opt(&cfg.dir).unwrap_or_else(|| crate::userdata::data_dir().join("library")),
             history: opt(&cfg.history).unwrap_or_else(crate::userdata::history_path),
             registry: opt(&cfg.registry),
+            firstmate_home: opt(&cfg.firstmate_home),
             projects_root: opt(&cfg.projects_root),
             daemon_socket: crate::userdata::config_dir().join("bolo.sock"),
         }
@@ -326,11 +331,7 @@ impl Library {
     }
 
     pub fn chapter_rule(&self) -> story::ChapterRule {
-        story::ChapterRule {
-            min: self.cfg.chapter_min.max(1),
-            cap: self.cfg.chapter_cap.max(self.cfg.chapter_min).max(1),
-            gap_secs: self.cfg.session_gap_minutes * 60,
-        }
+        chapter_rule(&self.cfg)
     }
 
     /// Embeds sentences with the local model when it is on, there is room on disk and
@@ -544,6 +545,26 @@ impl Library {
                 }
                 actions.push(OwnerAction::MergeProject { from, into });
             }
+            ActionRequest::NoteDecision { decision, text } => {
+                let text = text.trim().to_string();
+                if text.is_empty() || text.chars().count() > 2000 {
+                    bail!("a decision note needs 1-2000 characters");
+                }
+                if !engine.has_decision(decision)
+                    || engine.owner.dismissed_decisions.contains(&decision)
+                {
+                    bail!("no such visible decision");
+                }
+                actions.push(OwnerAction::NoteDecision { decision, text });
+            }
+            ActionRequest::DismissDecision { decision } => {
+                if !engine.has_decision(decision)
+                    || engine.owner.dismissed_decisions.contains(&decision)
+                {
+                    bail!("no such visible decision");
+                }
+                actions.push(OwnerAction::DismissDecision { decision });
+            }
             ActionRequest::Forget { prompt } => {
                 engine.prompt_index(&prompt).context("no such prompt")?;
                 touched.insert(prompt);
@@ -721,6 +742,14 @@ impl Library {
     }
 }
 
+fn chapter_rule(cfg: &LibraryConfig) -> story::ChapterRule {
+    story::ChapterRule {
+        min: cfg.chapter_min.max(1),
+        cap: cfg.chapter_cap.max(cfg.chapter_min).max(1),
+        gap_secs: cfg.session_gap_minutes.saturating_mul(60),
+    }
+}
+
 fn embedder_mode(cfg: &LibraryConfig) -> &'static str {
     if cfg.embedder.eq_ignore_ascii_case("ollama") {
         "ollama"
@@ -734,12 +763,12 @@ fn ollama_for(cfg: &LibraryConfig) -> anyhow::Result<OllamaEmbedder> {
     Ok(OllamaEmbedder::new(LoopbackUrl::parse(&cfg.ollama_url)?))
 }
 
-fn read_registry_text(paths: &Paths) -> String {
+fn read_registry_text(paths: &Paths, records: &firstmate::Records) -> String {
     paths
         .registry
         .as_ref()
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .unwrap_or_default()
+        .unwrap_or_else(|| records.registry.clone())
 }
 
 fn prepare_corpus_for(
@@ -749,14 +778,16 @@ fn prepare_corpus_for(
     rows: &[store::PromptRow],
     owner: &OwnerState,
 ) -> anyhow::Result<(Corpus, String)> {
+    let records = firstmate::load(paths.firstmate_home.as_deref(), &cfg.firstmate_exclude);
     let base = engine::base_projects(
-        &read_registry_text(paths),
+        &read_registry_text(paths, &records),
         &cfg.routers,
         paths.projects_root.as_deref(),
     );
     let reg = registry::Registry::build(base, &owner.registry);
     let hash = HashEmbedder::default();
     let mut corpus = engine::prepare(rows, reg, &|t| hash.vector(t));
+    corpus.apply_firstmate(records, &hash);
     let mut vectors = hash.fingerprint();
     if let (Some(store), "ollama") = (store, embedder_mode(cfg)) {
         if let Ok(o) = ollama_for(cfg) {

@@ -106,6 +106,9 @@ fn route(
                 ok(json!({ "started": started, "running": true }))
             }
         }
+        ("GET", "/direction") => ok(serde_json::to_value(
+            lib.engine().direction(now, lib.chapter_rule().gap_secs),
+        )?),
         ("GET", "/overview") => {
             let e = lib.engine();
             ok(serde_json::to_value(e.overview(now, 30))?)
@@ -200,8 +203,8 @@ fn route(
         }
         (
             _,
-            "/status" | "/sync" | "/overview" | "/inbox" | "/action" | "/search" | "/focus"
-            | "/eval",
+            "/status" | "/sync" | "/overview" | "/direction" | "/inbox" | "/action" | "/search"
+            | "/focus" | "/eval",
         ) => err(405, "method not allowed"),
         _ => err(404, "not found"),
     })
@@ -226,7 +229,7 @@ fn status(lib: &Arc<Library>) -> anyhow::Result<Value> {
         "erased": counts[1] + counts[2],
         "ignored": counts[3],
         "projects": e.registry().projects.iter().filter(|p| p.role == super::registry::Role::Work).count(),
-        "registry_configured": lib.paths.registry.is_some(),
+        "registry_configured": lib.paths.registry.is_some() || lib.paths.firstmate_home.is_some(),
         "owner_pins": e.owner.pin_count(),
         "vectors": e.vectors,
         "embedder": lib.cfg.embedder,
@@ -287,6 +290,180 @@ pub(crate) mod tests {
 
     fn post(lib: &Arc<Library>, url: &str, body: Value) -> ApiResponse {
         handle(lib, "POST", url, body.to_string().as_bytes())
+    }
+
+    #[test]
+    fn firstmate_evidence_is_read_only() {
+        use std::fs;
+
+        let root = scratch("slice2");
+        let home = root.join("firstmate");
+        let data = home.join("data");
+        fs::create_dir_all(data.join("alder-station-task")).unwrap();
+        let registry = "- Alder Station [active] - A volunteer harbor registry\n- Bloc Geo [active] - Terrain\n- Bloc CRM [active] - Contacts\n";
+        fs::write(data.join("projects.md"), registry).unwrap();
+        let weak = "Consolidate the cobalt ceramic inventory ledger entries.";
+        let brief = format!("## Captain's intent\n{weak}\n\n## Firstmate spec\nKeep this outside the brief intent.\n");
+        fs::write(data.join("alder-station-task/brief.md"), &brief).unwrap();
+        let backlog = "# Backlog\n## Priorities\n- [ ] alder-station-task - inventory (captain-hold: clarify dates)\n  Captain decision:\n  Answer: Keep the audit trail verbatim.\n- [ ] bloc-task - ambiguous\n  Captain answer: Do not guess the Bloc project.\n";
+        fs::write(data.join("backlog.md"), backlog).unwrap();
+        let archive = "## Done 2026-11-30\n- [x] alder-station-delivered - complete\n";
+        fs::write(data.join("done-archive.md"), archive).unwrap();
+        fs::create_dir_all(data.join("alder-station-delivered")).unwrap();
+        fs::write(data.join("alder-station-delivered/brief.md"), &brief).unwrap();
+        fs::create_dir_all(data.join("alder-station-external")).unwrap();
+        fs::write(root.join("external.md"), &brief).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("external.md"),
+            data.join("alder-station-external/brief.md"),
+        )
+        .unwrap();
+        let rules = "- Prioritize Alder Station for the review.\n";
+        fs::write(data.join("captain.md"), rules).unwrap();
+        let history = root.join("history.jsonl");
+        let cfg = LibraryConfig {
+            enabled: true,
+            history: history.to_string_lossy().to_string(),
+            dir: root.join("lib").to_string_lossy().to_string(),
+            firstmate_home: home.to_string_lossy().to_string(),
+            chapter_min: 1,
+            chapter_cap: 2,
+            ..LibraryConfig::default()
+        };
+        let decision_text =
+            "For Alder Station, let's export PDF instead of PNG because café printers need it.";
+        let undecided_text = "For Alder Station, let's add tide station filters.";
+        let intent_text = "For Alder Station, our goal is to publish harbor alerts.";
+        let now = now_secs();
+        let rows = [
+            (
+                now - 12_000,
+                "For Alder Station, our goal is to archive weekly tide tables.",
+            ),
+            (now - 11_000, decision_text),
+            (now - 10_000, undecided_text),
+            (now - 6000, intent_text),
+            (now - 60, weak),
+        ];
+        let jsonl: String = rows.iter().enumerate().map(|(i, (ts, text))| {
+            format!("{}\n", json!({"id": format!("rec_{i}"), "ts": ts, "kind": "dictation", "text": text, "duration_s": 12.0}))
+        }).collect();
+        fs::write(&history, &jsonl).unwrap();
+
+        let lib = Arc::new(Library::open(&cfg).unwrap());
+        lib.sync(SyncOptions::default()).unwrap();
+        let engine = lib.engine();
+        let pi = engine.corpus.prompts.len() - 1;
+        assert_eq!(
+            engine.labelled.segs[pi][0].label.project(),
+            Some("alder-station")
+        );
+        assert!(super::super::engine::Engine::needs_review(
+            &engine.labelled.segs[pi][0]
+        ));
+        assert_eq!(
+            engine
+                .corpus
+                .firstmate_links
+                .iter()
+                .filter(|link| link.prompt == pi && link.is_example())
+                .count(),
+            2
+        );
+        assert!(!engine
+            .corpus
+            .firstmate
+            .tasks
+            .contains_key("alder-station-external"));
+        let direction = get(&lib, "/direction");
+        assert_eq!(direction["sessions"].as_array().unwrap().len(), 3);
+        let latest_long = &direction["sessions"][2];
+        assert_eq!(latest_long["prompts"], 3);
+        let time = &latest_long["activity"]["project:alder-station"];
+        assert_eq!(time["speech_seconds"], 36.0);
+        assert!((time["attention_minutes"].as_f64().unwrap() - (2000.0 / 60.0)).abs() < 1e-8);
+        assert_eq!(direction["priorities"][0]["project"], "alder-station");
+
+        assert_eq!(
+            fs::read_to_string(data.join("projects.md")).unwrap(),
+            registry
+        );
+        assert_eq!(
+            fs::read_to_string(data.join("alder-station-task/brief.md")).unwrap(),
+            brief
+        );
+        assert_eq!(fs::read_to_string(data.join("captain.md")).unwrap(), rules);
+        assert_eq!(
+            fs::read_to_string(data.join("backlog.md")).unwrap(),
+            backlog
+        );
+        assert_eq!(
+            fs::read_to_string(data.join("done-archive.md")).unwrap(),
+            archive
+        );
+        assert_eq!(fs::read_to_string(history).unwrap(), jsonl);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Opens a library over an invented Firstmate home and history.
+    fn with_firstmate(
+        name: &str,
+        registry: &str,
+        briefs: &[(&str, &str)],
+        backlog: &str,
+        prompts: &[&str],
+        exclude: &[&str],
+    ) -> (std::path::PathBuf, Arc<Library>) {
+        use std::fs;
+        let root = scratch(name);
+        let data = root.join("firstmate/data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("projects.md"), registry).unwrap();
+        fs::write(data.join("backlog.md"), backlog).unwrap();
+        for (id, intent) in briefs {
+            fs::create_dir_all(data.join(id)).unwrap();
+            let brief = format!("## Captain's intent\n{intent}\n");
+            fs::write(data.join(id).join("brief.md"), brief).unwrap();
+        }
+        let now = now_secs();
+        let jsonl: String = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let ts = now - 60 * (prompts.len() - i) as u64;
+                format!(
+                    "{}\n",
+                    json!({"id": format!("rec_{i}"), "ts": ts, "kind": "dictation", "text": text})
+                )
+            })
+            .collect();
+        fs::write(root.join("history.jsonl"), jsonl).unwrap();
+        let cfg = LibraryConfig {
+            enabled: true,
+            history: root.join("history.jsonl").to_string_lossy().to_string(),
+            dir: root.join("lib").to_string_lossy().to_string(),
+            firstmate_home: root.join("firstmate").to_string_lossy().to_string(),
+            firstmate_exclude: exclude.iter().map(|s| s.to_string()).collect(),
+            ..LibraryConfig::default()
+        };
+        let lib = Arc::new(Library::open(&cfg).unwrap());
+        lib.sync(SyncOptions::default()).unwrap();
+        (root, lib)
+    }
+
+    #[test]
+    fn a_chapter_summary_leaves_out_a_sentence_that_was_taken_back() {
+        let registry = "- Alder Station [active] - A volunteer harbor registry\n";
+        let text = "For Alder Station, make the export a CSV file. No, wait, use Excel for the export because the treasurer has it.";
+        let (root, lib) = with_firstmate("summary", registry, &[], "", &[text], &[]);
+        let story = get(&lib, "/project/alder-station");
+        let summary = story["chapters"][0]["summary"].as_array().unwrap();
+        assert_eq!(summary.len(), 1, "{summary:?}");
+        assert!(summary[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("No, wait, use Excel"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

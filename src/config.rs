@@ -287,8 +287,12 @@ impl ScreenshotResolution {
 pub struct LibraryConfig {
     /// Shows the Library tab and lets the dashboard start the library process.
     pub enabled: bool,
-    /// Firstmate's `projects.md` (read only). Empty: only projects you create yourself.
+    /// Optional project list override. Otherwise uses projects.md from firstmate_home.
     pub registry: String,
+    /// Optional Firstmate home. Reads selected local records when set.
+    pub firstmate_home: String,
+    /// Firstmate task prefixes to ignore, for a name that several projects share.
+    pub firstmate_exclude: Vec<String>,
     /// Directory holding one folder per project, read only for README vocabulary. Empty: none.
     pub projects_root: String,
     /// Registry names that are routers (addressing them is no evidence), compared
@@ -318,6 +322,8 @@ impl Default for LibraryConfig {
         Self {
             enabled: false,
             registry: String::new(),
+            firstmate_home: String::new(),
+            firstmate_exclude: Vec::new(),
             projects_root: String::new(),
             routers: vec!["firstmate".to_string()],
             history: String::new(),

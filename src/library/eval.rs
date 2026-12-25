@@ -410,6 +410,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn weak_firstmate_examples_preserve_the_synthetic_gold_scores() {
+        use crate::library::firstmate::{Records, Task};
+        use std::collections::{BTreeMap, HashSet};
+
+        let (mut corpus, gold) = synthetic(20260101, 600, 150);
+        let owner = OwnerState::default();
+        let weights = Weights::default();
+        let baseline = cross_validate(&corpus, &owner, &gold, &weights);
+        let held_out: HashSet<_> = gold.iter().map(|g| g.id).collect();
+        let labels = generate(20260101, 600).truth;
+        let mut records = Records::default();
+        let mut counts = BTreeMap::<&str, usize>::new();
+        for p in &corpus.prompts {
+            if held_out.contains(&p.row.id) {
+                continue;
+            }
+            for (span, label) in &labels[&p.row.id] {
+                let Some(project) = label.project() else {
+                    continue;
+                };
+                let count = counts.entry(project).or_default();
+                if *count >= 3 {
+                    continue;
+                }
+                let Some(unit) = p
+                    .spans
+                    .iter()
+                    .find(|unit| span.overlap(unit) == unit.len() && unit.len() >= 30)
+                else {
+                    continue;
+                };
+                *count += 1;
+                records.tasks.insert(
+                    format!("{project}-fixture-{count}"),
+                    Task {
+                        ts: Some(p.row.ts + 1),
+                        intent: unit.slice(&p.row.text).to_owned(),
+                        ..Task::default()
+                    },
+                );
+            }
+        }
+        corpus.apply_firstmate(records, &HashEmbedder::default());
+        assert!(
+            corpus
+                .firstmate_links
+                .iter()
+                .filter(|l| l.is_example())
+                .count()
+                >= 12
+        );
+        assert!(gold.iter().any(|g| corpus.prompts[corpus.index[&g.id]]
+            .feats
+            .iter()
+            .any(|f| f.weak_project.is_some())));
+        let weak = cross_validate(&corpus, &owner, &gold, &weights);
+        eprintln!("baseline {baseline:?}\nwith weak labels {weak:?}");
+        assert!(weak.char_accuracy >= baseline.char_accuracy);
+        assert!(weak.auto_precision >= baseline.auto_precision);
+        assert!(weak.auto_coverage >= baseline.auto_coverage);
+        assert!(weak.boundary_f1 >= baseline.boundary_f1);
+        assert!(weak.ece <= baseline.ece);
+    }
+
     /// If a held-out prompt's own label leaked into the examples, a truth that has
     /// nothing to do with the text would still score high. Random truth must score
     /// like chance, because the labeller only sees the *other* folds' (equally

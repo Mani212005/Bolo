@@ -65,6 +65,13 @@ pub enum OwnerAction {
     Forget {
         prompt: PromptId,
     },
+    NoteDecision {
+        decision: PromptId,
+        text: String,
+    },
+    DismissDecision {
+        decision: PromptId,
+    },
     /// Undo anything except `Forget`.
     Retract {
         action: i64,
@@ -79,6 +86,8 @@ impl OwnerAction {
             OwnerAction::AddAlias { .. } => "add_alias",
             OwnerAction::MergeProject { .. } => "merge_project",
             OwnerAction::Forget { .. } => "forget",
+            OwnerAction::NoteDecision { .. } => "note_decision",
+            OwnerAction::DismissDecision { .. } => "dismiss_decision",
             OwnerAction::Retract { .. } => "retract",
         }
     }
@@ -114,6 +123,13 @@ pub enum ActionRequest {
     Forget {
         prompt: PromptId,
     },
+    NoteDecision {
+        decision: PromptId,
+        text: String,
+    },
+    DismissDecision {
+        decision: PromptId,
+    },
     Retract {
         action: i64,
     },
@@ -142,6 +158,8 @@ pub struct OwnerState {
     pub pins: HashMap<PromptId, Vec<Pin>>,
     pub registry: OwnerRegistry,
     pub forgotten: HashSet<PromptId>,
+    pub decision_notes: HashMap<PromptId, String>,
+    pub dismissed_decisions: HashSet<PromptId>,
     pub retracted: HashSet<i64>,
     /// Ids of live (not retracted) actions, in order.
     pub live_actions: Vec<(i64, &'static str)>,
@@ -209,6 +227,12 @@ pub fn fold(rows: &[ActionRow]) -> OwnerState {
             }
             OwnerAction::Forget { prompt } => {
                 st.forgotten.insert(*prompt);
+            }
+            OwnerAction::NoteDecision { decision, text } => {
+                st.decision_notes.insert(*decision, text.clone());
+            }
+            OwnerAction::DismissDecision { decision } => {
+                st.dismissed_decisions.insert(*decision);
             }
             OwnerAction::Retract { .. } => continue,
         }
