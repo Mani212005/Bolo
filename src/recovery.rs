@@ -333,15 +333,22 @@ impl Draft {
         let path = self.path();
         let tmp = dir.join(format!("{}.json.tmp", self.id));
         let body = serde_json::to_vec(self)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(&body)?;
-        file.sync_all()?;
-        fs::rename(&tmp, &path)
+        let saved = (|| {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            file.write_all(&body)?;
+            file.sync_all()?;
+            fs::rename(&tmp, &path)
+        })();
+        if saved.is_err() {
+            // Cut short by a full disk: the space goes back.
+            let _ = fs::remove_file(&tmp);
+        }
+        saved
     }
 
     fn audio_ids(&self) -> impl Iterator<Item = &str> {
