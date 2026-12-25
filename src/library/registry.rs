@@ -199,7 +199,6 @@ impl Registry {
         self.projects.iter().find(|p| p.id == id)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn index_of(&self, id: &str) -> Option<usize> {
         let id = self.resolve(id);
         self.projects.iter().position(|p| p.id == id)

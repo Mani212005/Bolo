@@ -414,7 +414,7 @@ pub fn locate() -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::config::{PillConfig, PillStyle};
-    use crate::events::testing::{connection, next};
+    use crate::events::testing::{connection, next, wait_for};
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::time::Duration;
@@ -550,14 +550,6 @@ mod tests {
         (hub, rx, dir)
     }
 
-    fn until(what: &str, done: impl Fn() -> bool) {
-        let end = Instant::now() + Duration::from_secs(10);
-        while !done() {
-            assert!(Instant::now() < end, "timed out: {what}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     fn words(rx: &Receiver<serde_json::Value>) -> Option<String> {
         while let Ok(event) = rx.recv_timeout(Duration::from_secs(5)) {
             if event["type"] == "words" {
@@ -598,7 +590,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert!(alive(&dir));
         hub.publish(Event::Phase(Phase::Processing));
-        until("the helper is gone", || !alive(&dir));
+        wait_for("the helper is gone", || !alive(&dir));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -620,7 +612,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(!dir.join("starts").exists(), "nothing could show them yet");
         hub.set_pill(pill);
-        until("the helper runs", || {
+        wait_for("the helper runs", || {
             hub.hear(&[0; 512], true);
             dir.join("starts").exists()
         });
@@ -641,7 +633,7 @@ mod tests {
             let (hub, _rx, dir) = lab("hangs", script, true);
             hub.publish(Event::Phase(Phase::Recording));
             hub.hear(&[0; 512], true);
-            until("the helper runs", || dir.join("pid").exists());
+            wait_for("the helper runs", || dir.join("pid").exists());
             let start = Instant::now();
             for _ in 0..BACKLOG * 4 {
                 hub.hear(&[0; 512], true);
@@ -651,7 +643,7 @@ mod tests {
                 start.elapsed() < Duration::from_secs(1),
                 "the audio thread waited"
             );
-            until("the helper is gone", || !alive(&dir));
+            wait_for("the helper is gone", || !alive(&dir));
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -703,7 +695,7 @@ mod tests {
         });
         let (hub_end, rx) = connection();
         hub.subscribe_pill(hub_end);
-        until("the pill is there", || hub.pill_visible());
+        wait_for("the pill is there", || hub.pill_visible());
         hub.attach_live(Live::spawn(
             hub.clone(),
             Some(var("BOLO_LIVE_HELPER").into()),

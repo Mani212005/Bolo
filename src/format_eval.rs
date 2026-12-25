@@ -5,7 +5,7 @@
 //! `bolo eval-format --lists` does the same for spoken lists on
 //! `format_list_cases.json`, and checks the acceptance bar.
 
-use crate::config::Config;
+use crate::config::{Config, FormattingConfig, JevTarget};
 use crate::format::{classify_code, language_of, CodeStyle, Options, Plan, Verdict, ACT_ABOVE};
 use crate::vocab::TranscriptPiece;
 use serde::Deserialize;
@@ -25,25 +25,59 @@ struct Outcome {
     latency_ms: Option<u64>,
 }
 
+fn jev_target(cfg: &Config, use_jev: bool) -> anyhow::Result<Option<JevTarget>> {
+    if !use_jev {
+        return Ok(None);
+    }
+    let t = cfg
+        .formatting
+        .jev
+        .resolve()
+        .ok_or_else(|| anyhow::anyhow!("--jev needs a Jev API key"))?;
+    println!(
+        "Jev: {:?} model={} timeout={}ms",
+        t.provider, t.model, cfg.formatting.jev.timeout_ms
+    );
+    Ok(Some(t))
+}
+
+async fn eval_jev(
+    request: &serde_json::Value,
+    target: &JevTarget,
+    timeout_ms: u64,
+    case_name: &str,
+) -> (Option<serde_json::Value>, u64) {
+    let started = Instant::now();
+    let raw = crate::jev::evaluate(request, &target.api_key, timeout_ms, target.provider).await;
+    let ms = started.elapsed().as_millis() as u64;
+    match raw {
+        Ok(raw) => (Some(raw), ms),
+        Err(e) => {
+            eprintln!("  {case_name}: Jev failed: {e:#}");
+            (None, ms)
+        }
+    }
+}
+
+fn print_latency(mut ms: Vec<u64>) {
+    if ms.is_empty() {
+        return;
+    }
+    ms.sort();
+    println!(
+        "Jev latency: median {}ms, max {}ms over {} calls",
+        ms[ms.len() / 2],
+        ms[ms.len() - 1],
+        ms.len()
+    );
+}
+
 pub async fn run(cfg: &Config, use_jev: bool, lists: bool) -> anyhow::Result<()> {
     if lists {
         return run_lists(cfg, use_jev).await;
     }
     let cases: Vec<Case> = serde_json::from_str(include_str!("format_eval_cases.json"))?;
-    let target = if use_jev {
-        let t = cfg
-            .formatting
-            .jev
-            .resolve()
-            .ok_or_else(|| anyhow::anyhow!("--jev needs a Jev API key"))?;
-        println!(
-            "Jev: {:?} model={} timeout={}ms",
-            t.provider, t.model, cfg.formatting.jev.timeout_ms
-        );
-        Some(t)
-    } else {
-        None
-    };
+    let target = jev_target(cfg, use_jev)?;
 
     let mut outcomes = Vec::new();
     for case in &cases {
@@ -54,22 +88,12 @@ pub async fn run(cfg: &Config, use_jev: bool, lists: bool) -> anyhow::Result<()>
                 let request = plan
                     .jev_request(None, &t.model)
                     .expect("eval plan has a question");
-                let started = Instant::now();
-                let raw = crate::jev::evaluate(
-                    &request,
-                    &t.api_key,
-                    cfg.formatting.jev.timeout_ms,
-                    t.provider,
+                let (raw, ms) =
+                    eval_jev(&request, t, cfg.formatting.jev.timeout_ms, &case.name).await;
+                (
+                    raw.and_then(|raw| plan.eval_answer(&plan.parse_answers(&raw))),
+                    Some(ms),
                 )
-                .await;
-                let ms = started.elapsed().as_millis() as u64;
-                match raw {
-                    Ok(raw) => (plan.eval_answer(&plan.parse_answers(&raw)), Some(ms)),
-                    Err(e) => {
-                        eprintln!("  {}: Jev failed: {e:#}", case.name);
-                        (None, Some(ms))
-                    }
-                }
             }
             None => (None, None),
         };
@@ -126,7 +150,6 @@ pub async fn run(cfg: &Config, use_jev: bool, lists: bool) -> anyhow::Result<()>
         );
     }
 
-    let n = cases.len() as f64;
     let local_only = |c: &Case, o: &Outcome| (o.local == Verdict::Code) == c.code;
     let unsure = outcomes
         .iter()
@@ -134,7 +157,7 @@ pub async fn run(cfg: &Config, use_jev: bool, lists: bool) -> anyhow::Result<()>
         .count();
     println!(
         "\nlocal only (unsure left as-is): {:.0}% correct, {unsure} unsure",
-        pct(&cases, &outcomes, local_only, n)
+        pct(&cases, &outcomes, local_only)
     );
     if target.is_some() {
         let jev_says = |o: &Outcome| o.jev.as_ref().map(|(p, _)| *p >= ACT_ABOVE);
@@ -145,29 +168,19 @@ pub async fn run(cfg: &Config, use_jev: bool, lists: bool) -> anyhow::Result<()>
         let jev_alone = |c: &Case, o: &Outcome| jev_says(o) == Some(c.code);
         println!(
             "local + Jev for unsure (shipped): {:.0}% correct",
-            pct(&cases, &outcomes, combined, n)
+            pct(&cases, &outcomes, combined)
         );
         println!(
             "Jev alone on every case:          {:.0}% correct",
-            pct(&cases, &outcomes, jev_alone, n)
+            pct(&cases, &outcomes, jev_alone)
         );
-        let lat: Vec<u64> = outcomes.iter().filter_map(|o| o.latency_ms).collect();
-        if !lat.is_empty() {
-            let mut sorted = lat.clone();
-            sorted.sort();
-            println!(
-                "Jev latency: median {}ms, max {}ms over {} calls",
-                sorted[sorted.len() / 2],
-                sorted[sorted.len() - 1],
-                sorted.len()
-            );
-        }
+        print_latency(outcomes.iter().filter_map(|o| o.latency_ms).collect());
     }
     Ok(())
 }
 
-fn pct(cases: &[Case], outcomes: &[Outcome], ok: impl Fn(&Case, &Outcome) -> bool, n: f64) -> f64 {
-    100.0 * cases.iter().zip(outcomes).filter(|(c, o)| ok(c, o)).count() as f64 / n
+fn pct(cases: &[Case], outcomes: &[Outcome], ok: impl Fn(&Case, &Outcome) -> bool) -> f64 {
+    100.0 * cases.iter().zip(outcomes).filter(|(c, o)| ok(c, o)).count() as f64 / cases.len() as f64
 }
 
 fn mark(ok: bool) -> &'static str {
@@ -214,19 +227,10 @@ pub fn list_cases() -> Vec<ListCase> {
 /// Bar a change to the list path must meet on the cases before it ships.
 const BAR_LISTS: usize = 14;
 
-/// Formatting options the daemon uses by default.
-fn list_options() -> Options {
-    Options {
-        smart_code: true,
-        paragraphs: true,
-        list_cues: true,
-    }
-}
-
 pub fn list_plan(case: &ListCase) -> Plan {
     Plan::new(
         &[TranscriptPiece::Spoken(case.text.clone())],
-        list_options(),
+        Options::from_config(&FormattingConfig::default()),
     )
 }
 
@@ -261,21 +265,10 @@ pub fn score(case: &ListCase, out: &str) -> ListScore {
 
 async fn run_lists(cfg: &Config, use_jev: bool) -> anyhow::Result<()> {
     let cases = list_cases();
-    let target = if use_jev {
-        let t = cfg
-            .formatting
-            .jev
-            .resolve()
-            .ok_or_else(|| anyhow::anyhow!("--jev needs a Jev API key"))?;
-        println!(
-            "Jev: {:?} model={} timeout={}ms",
-            t.provider, t.model, cfg.formatting.jev.timeout_ms
-        );
-        Some(t)
-    } else {
+    let target = jev_target(cfg, use_jev)?;
+    if target.is_none() {
         println!("Local only (no Jev): candidates stay as spoken.");
-        None
-    };
+    }
 
     let mut rows = Vec::new();
     let mut latencies = Vec::new();
@@ -284,36 +277,25 @@ async fn run_lists(cfg: &Config, use_jev: bool) -> anyhow::Result<()> {
         let mut p_list = "-".to_string();
         let mut latency = "-".to_string();
         let mut raw_answers = None;
-        let answers = match (&target, plan.jev_request(None, "")) {
-            (Some(t), Some(_)) => {
-                let request = plan.jev_request(None, &t.model).unwrap();
-                let started = Instant::now();
-                let raw = crate::jev::evaluate(
-                    &request,
-                    &t.api_key,
-                    cfg.formatting.jev.timeout_ms,
-                    t.provider,
-                )
-                .await;
-                let ms = started.elapsed().as_millis() as u64;
+        let answers = match target
+            .as_ref()
+            .and_then(|t| Some((t, plan.jev_request(None, &t.model)?)))
+        {
+            Some((t, request)) => {
+                let (raw, ms) =
+                    eval_jev(&request, t, cfg.formatting.jev.timeout_ms, &case.name).await;
                 latencies.push(ms);
                 latency = format!("{ms}ms");
-                match raw {
-                    Ok(raw) => {
-                        let answers = plan.parse_answers(&raw);
-                        if let Some(p) = answers.list_probability(0) {
-                            p_list = format!("{p:.2}");
-                        }
-                        raw_answers = Some(raw);
-                        Some(answers)
+                raw.map(|raw| {
+                    let answers = plan.parse_answers(&raw);
+                    if let Some(p) = answers.list_probability(0) {
+                        p_list = format!("{p:.2}");
                     }
-                    Err(e) => {
-                        eprintln!("  {}: Jev failed: {e:#}", case.name);
-                        None
-                    }
-                }
+                    raw_answers = Some(raw);
+                    answers
+                })
             }
-            _ => None,
+            None => None,
         };
         let out = plan.render(answers.as_ref(), CodeStyle::Fenced);
         let sc = score(case, &out);
@@ -373,15 +355,7 @@ async fn run_lists(cfg: &Config, use_jev: bool) -> anyhow::Result<()> {
     println!("\nlists formatted as wanted: {lists_ok}/{lists}");
     println!("non-lists changed:         {changed}/{others}");
     println!("cases that lost words:     {lost}");
-    if !latencies.is_empty() {
-        latencies.sort();
-        println!(
-            "Jev latency: median {}ms, max {}ms over {} calls",
-            latencies[latencies.len() / 2],
-            latencies[latencies.len() - 1],
-            latencies.len()
-        );
-    }
+    print_latency(latencies);
     if target.is_some() {
         let met = lists_ok >= BAR_LISTS && changed == 0 && lost == 0;
         println!(
@@ -491,24 +465,32 @@ mod tests {
         }
     }
 
+    fn role_answers(plan: &Plan, pattern: &[&str], confidence: f64) -> Value {
+        let n = plan.jev_request(None, "m").unwrap()["state"]["pieces"][0]["sentences"]
+            .as_object()
+            .unwrap()
+            .len();
+        let mut answers = serde_json::Map::new();
+        answers.insert("list_0".into(), json!({"type": "noul", "noul": confidence}));
+        for k in 0..n {
+            answers.insert(
+                format!("role_0_S{}", k + 1),
+                json!({
+                    "type": "choice",
+                    "choice": pattern[k % pattern.len()],
+                    "confidence": confidence
+                }),
+            );
+        }
+        Value::Object(answers)
+    }
+
     #[test]
     fn prose_full_of_ordinals_stays_as_spoken_even_if_every_sentence_is_called_an_item() {
         for case in list_cases().iter().filter(|c| c.name.starts_with("N12")) {
             let plan = list_plan(case);
-            let n = plan.jev_request(None, "m").unwrap()["state"]["pieces"][0]["sentences"]
-                .as_object()
-                .unwrap()
-                .len();
-            let mut answers = serde_json::Map::new();
-            answers.insert("list_0".into(), json!({"type": "noul", "noul": 0.99}));
-            for k in 1..=n {
-                answers.insert(
-                    format!("role_0_S{k}"),
-                    json!({"type": "choice", "choice": "item", "confidence": 0.99}),
-                );
-            }
             let out = plan.render(
-                Some(&plan.parse_answers(&Value::Object(answers))),
+                Some(&plan.parse_answers(&role_answers(&plan, &["item"], 0.99))),
                 CodeStyle::Fenced,
             );
             assert!(!score(case, &out).changed, "{out}");
@@ -559,21 +541,9 @@ mod tests {
             if !plan.needs_jev() {
                 continue;
             }
-            let n = plan.jev_request(None, "m").unwrap()["state"]["pieces"][0]["sentences"]
-                .as_object()
-                .unwrap()
-                .len();
             for pattern in patterns {
-                let mut answers = serde_json::Map::new();
-                answers.insert("list_0".into(), json!({"type": "noul", "noul": 0.9}));
-                for k in 0..n {
-                    answers.insert(
-                        format!("role_0_S{}", k + 1),
-                        json!({"type": "choice", "choice": pattern[k % pattern.len()], "confidence": 0.9}),
-                    );
-                }
                 let out = plan.render(
-                    Some(&plan.parse_answers(&Value::Object(answers))),
+                    Some(&plan.parse_answers(&role_answers(&plan, pattern, 0.9))),
                     CodeStyle::Fenced,
                 );
                 assert!(
