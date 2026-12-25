@@ -62,7 +62,6 @@ class Lab:
         tmux("kill-server")
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    # -- tmux helpers -------------------------------------------------------
     def screen(self, target):
         return tmux("capture-pane", "-p", "-J", "-t", target).stdout
 
@@ -99,7 +98,6 @@ class Lab:
         with open(self.dump_out, encoding="utf-8") as f:
             return f.read()
 
-    # -- agents -------------------------------------------------------------
     def start(self, agent):
         agent_bin = shutil.which(agent) or agent
         path_val = os.environ.get("PATH", "")
@@ -130,7 +128,6 @@ class Lab:
         return pieces
 
 
-# Fixtures ------------------------------------------------------------------
 SAMPLE = (
     "Here is what I need. First, the importer must keep accents like café and naïve, "
     "emoji like 🙂, quotes \"double\" and 'single', $HOME, and `backticks`. "
