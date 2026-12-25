@@ -1104,7 +1104,7 @@ fn run_pipeline(
                         });
                         if let Err(e) = saved {
                             eprintln!("[history] save failed: {e}");
-                            notify(&cfg, &format!("Could not save to History ({e})"));
+                            notify(cfg, &format!("Could not save to History ({e})"));
                         }
                         shared.lock().unwrap().last_text = Some(enhanced);
                         notify(cfg, "Enhanced & copied - Alt+I types it at your cursor, Cmd+V (Mac) or Ctrl+V pastes");
