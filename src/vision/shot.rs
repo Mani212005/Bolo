@@ -1222,4 +1222,69 @@ mod tests {
         assert_eq!(shot.crop.dimensions(), (1264 + 6, 760 + 6));
         assert_eq!(*shot.crop.get_pixel(3, 3), *f.get_pixel(880, 602));
     }
+
+    /// A crop over the budget is resized, and the filter must be Lanczos3: a
+    /// screenshot sent for text reading goes blocky with the nearest-pixel
+    /// filter and soft with the blurring ones. The left half is 1-px
+    /// black/white columns (the detail text has), the right half a grey step.
+    /// It is short because every row is the same, and the reference resize
+    /// below runs unoptimised in test builds.
+    #[test]
+    fn render_downscales_with_lanczos3() {
+        const STRIPES_END: u32 = 1500;
+        const STEP_AT: u32 = 2250;
+        let crop = RgbImage::from_fn(3000, 40, |x, _| {
+            let v = if x < STRIPES_END {
+                if x % 2 == 0 {
+                    0
+                } else {
+                    255
+                }
+            } else if x < STEP_AT {
+                64
+            } else {
+                192
+            };
+            Rgb([v, v, v])
+        });
+        let shot = render(&crop, None, None, Budget::STANDARD);
+        let (w, h) = shot.crop.dimensions();
+        assert!(
+            w < 3000 + 2 * BORDER_PX,
+            "the crop must be downscaled, got {w}x{h}"
+        );
+        let (iw, ih) = (w - 2 * BORDER_PX, h - 2 * BORDER_PX);
+        let interior = kernels::crop(&shot.crop, BORDER_PX, BORDER_PX, iw, ih);
+
+        // Exactly Lanczos3 (Nearest, Triangle, CatmullRom and Gaussian all differ).
+        let lanczos = image::imageops::resize(&crop, iw, ih, image::imageops::FilterType::Lanczos3);
+        assert!(interior == lanczos, "render did not resize with Lanczos3");
+
+        // Why it matters, without trusting `image`'s own call above:
+        let scale = iw as f64 / crop.width() as f64;
+        let row = ih / 2;
+        let at = |x: u32| interior.get_pixel(x, row)[0];
+
+        // the 1-px columns average into greys instead of surviving as pure
+        // black or white (the nearest-pixel filter's blocky text),
+        let stripes = (8..((STRIPES_END as f64 * scale) as u32 - 8)).map(at);
+        assert!(
+            stripes.clone().all(|v| v != 0 && v != 255),
+            "1-px columns came out as pure black/white: {:?}",
+            stripes.filter(|&v| v == 0 || v == 255).count()
+        );
+
+        // and the 64 -> 192 step rings past both sides (Lanczos's negative
+        // lobes; Triangle and Gaussian never leave 64..=192).
+        let edge = (STEP_AT as f64 * scale) as u32;
+        let near: Vec<u8> = (edge - 6..edge + 6).map(at).collect();
+        assert!(
+            near.iter().any(|&v| v < 64),
+            "no undershoot at the edge: {near:?}"
+        );
+        assert!(
+            near.iter().any(|&v| v > 192),
+            "no overshoot at the edge: {near:?}"
+        );
+    }
 }
