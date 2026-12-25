@@ -169,8 +169,9 @@ impl Cursor {
     /// The user pressed a key, clicked or scrolled. Runs at every key press.
     pub fn moved(&self) {
         if self.state.at_cursor.load(Ordering::Relaxed) {
-            self.state.joins.store(false, Ordering::SeqCst);
+            // Sent first: the thread sees it, or has stored its answer already.
             self.send(Msg::Moved);
+            self.state.joins.store(false, Ordering::SeqCst);
         }
     }
 
@@ -241,6 +242,10 @@ impl<E: Eyes> Follower<E> {
                 self.state
                     .joins
                     .store(began && place != Place::Pill, Ordering::SeqCst);
+                // A key press while that was stored outdates it too.
+                if !rx.is_empty() {
+                    self.state.joins.store(false, Ordering::SeqCst);
+                }
                 self.show(&mut shown, place);
                 next = rx.recv_timeout(EVERY.max(took * SHARE));
             }
