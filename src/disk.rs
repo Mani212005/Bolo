@@ -64,9 +64,14 @@ pub fn low_space(free: u64) -> Option<String> {
     }
 }
 
-/// [`low_space`] for Bolo's data disk right now.
+/// [`low_space`] for Bolo's data disk right now. Once there is room again,
+/// the rows a full disk kept out of the history go in.
 pub fn low_space_warning() -> Option<String> {
-    low_space(free_bytes(&crate::userdata::data_dir())?)
+    let free = free_bytes(&crate::userdata::data_dir())?;
+    if free >= FULL_BYTES {
+        let _ = crate::userdata::flush_unsaved_history();
+    }
+    low_space(free)
 }
 
 /// What a dictation (`what`: "this dictation") could not save, in plain
@@ -118,14 +123,30 @@ fn unsaved_text(
             " Alt+I types the text."
         });
         message.push_str(if full {
-            " Free up some space and it goes to History with your next dictation."
+            " It goes to History as soon as you free up some space; until then Bolo keeps it only while it runs."
         } else {
-            " It goes to History with your next dictation once Bolo can save again."
+            " It goes to History as soon as Bolo can save again; until then Bolo keeps it only while it runs."
         });
     } else if full {
         message.push_str(" Free up some space to keep your recordings.");
     }
     Some(message)
+}
+
+/// What to tell the user when Bolo quits with `left` dictations still kept
+/// out of the history by `error`: they are gone once it has quit.
+pub fn unsaved_at_quit(left: usize, error: &io::Error) -> String {
+    let (dictations, their) = if left == 1 {
+        ("1 dictation".to_string(), "Its")
+    } else {
+        (format!("{left} dictations"), "Their")
+    };
+    let why = if is_full(error) {
+        "because your disk is full".to_string()
+    } else {
+        format!("({error})")
+    };
+    format!("Bolo could not save {dictations} to History {why}. {their} text is not kept after Bolo quits.")
 }
 
 /// What the last dictation could not save, until a later one saves again.
@@ -227,11 +248,11 @@ mod tests {
         assert_eq!(unsaved_message(what, None, None, true), None);
         assert_eq!(
             unsaved_message(what, None, Some(&full()), true).unwrap(),
-            "Your disk is full, so this dictation is not in History yet. The text was still pasted; Alt+I types it again. Free up some space and it goes to History with your next dictation."
+            "Your disk is full, so this dictation is not in History yet. The text was still pasted; Alt+I types it again. It goes to History as soon as you free up some space; until then Bolo keeps it only while it runs."
         );
         assert_eq!(
             unsaved_message(what, Some(&full()), Some(&full()), true).unwrap(),
-            "Your disk is full, so this dictation was not saved: no recording, and not in History yet. The text was still pasted; Alt+I types it again. Free up some space and it goes to History with your next dictation."
+            "Your disk is full, so this dictation was not saved: no recording, and not in History yet. The text was still pasted; Alt+I types it again. It goes to History as soon as you free up some space; until then Bolo keeps it only while it runs."
         );
         assert_eq!(
             unsaved_message(what, Some(&full()), None, true).unwrap(),
@@ -244,6 +265,28 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("Alt+I types the text."), "{message}");
+        assert!(
+            message.ends_with("It goes to History as soon as Bolo can save again; until then Bolo keeps it only while it runs."),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn quitting_with_dictations_still_out_of_history_says_they_are_lost() {
+        assert_eq!(
+            unsaved_at_quit(1, &full()),
+            "Bolo could not save 1 dictation to History because your disk is full. Its text is not kept after Bolo quits."
+        );
+        assert_eq!(
+            unsaved_at_quit(2, &full()),
+            "Bolo could not save 2 dictations to History because your disk is full. Their text is not kept after Bolo quits."
+        );
+        let denied = io::Error::from_raw_os_error(libc::EACCES);
+        let message = unsaved_at_quit(2, &denied);
+        assert!(
+            message.starts_with("Bolo could not save 2 dictations to History (Permission denied"),
+            "{message}"
+        );
     }
 
     #[test]

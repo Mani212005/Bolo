@@ -553,6 +553,11 @@ async fn recover_checkpoint(audio_id: &str, stt: &dyn SttProvider) -> anyhow::Re
         return Ok(Step::Done { saved: false });
     }
     let (wav, duration_s) = pcm_to_wav(&pcm)?;
+    // Only the segment whose audio id is the row's id (a dictation's last one)
+    // is recognised here: an earlier segment of a dictation with a pause,
+    // whose draft a full disk kept off disk, still comes back as a second
+    // row. Known limitation; recognising it needs the row to list every
+    // segment (follow-up).
     if crate::userdata::history_has_id(audio_id)? {
         // The dictation is in the history; only its draft could not be
         // written (a full disk). Its recording may be all that is missing.
@@ -590,6 +595,14 @@ pub async fn recover_pending(stt: &dyn SttProvider) -> Recovered {
         return Recovered::default();
     }
     let _pass = Pass;
+    let report = recover_files(stt).await;
+    // A pass that wrote no row still puts in the rows a full disk refused,
+    // once there is room again.
+    let _ = crate::userdata::flush_unsaved_history();
+    report
+}
+
+async fn recover_files(stt: &dyn SttProvider) -> Recovered {
     let mut report = Recovered::default();
     let entries = match fs::read_dir(dir()) {
         Ok(entries) => entries,
@@ -1092,10 +1105,13 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
+    /// A dictation of one segment: its checkpoint is the last, id-bearing
+    /// segment, whose audio id is the history row's id.
     #[test]
-    fn a_checkpoint_of_a_dictation_already_in_history_only_restores_its_recording() {
+    fn the_checkpoint_of_a_single_segment_dictation_already_in_history_only_restores_its_recording()
+    {
         const TEST: &str =
-            "a_checkpoint_of_a_dictation_already_in_history_only_restores_its_recording";
+            "the_checkpoint_of_a_single_segment_dictation_already_in_history_only_restores_its_recording";
         if std::env::var(CHILD).as_deref() == Ok("run") {
             // Saved to the history, but its draft and recording were not
             // written: the disk was full.

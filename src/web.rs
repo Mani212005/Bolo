@@ -702,6 +702,7 @@ pub(crate) fn route(
     if method == "POST" && clean_path == "/api/restart" {
         // Reply first; the restart tears this process down.
         let config_path = config_path.to_path_buf();
+        let cfg = cfg.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
             let managed = std::process::Command::new("systemctl")
@@ -711,7 +712,7 @@ pub(crate) fn route(
             if !managed {
                 // Fallback: launch a fresh daemon and exit this one.
                 match crate::spawn_background_daemon(&config_path) {
-                    Ok(()) => crate::daemon::end_process(),
+                    Ok(()) => crate::daemon::quit(&cfg),
                     Err(e) => eprintln!("[daemon] restart failed: {e:#}"),
                 }
             }

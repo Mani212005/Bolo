@@ -700,6 +700,17 @@ pub fn end_process() -> ! {
     unsafe { libc::_exit(0) }
 }
 
+/// Quits Bolo: the rows a full disk kept out of the history go in first if
+/// they can now, and the user is told of any that cannot, as they are lost.
+pub(crate) fn quit(cfg: &Config) -> ! {
+    if let Err(e) = crate::userdata::flush_unsaved_history() {
+        let left = crate::userdata::unsaved_history_rows();
+        eprintln!("[history] quitting with {left} row(s) not saved: {e}");
+        notify_warning(cfg, &crate::disk::unsaved_at_quit(left, &e));
+    }
+    end_process()
+}
+
 pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
     let path = socket_path();
     // Single instance: if an old daemon is alive, send it quit or take over cleanly
@@ -2378,7 +2389,7 @@ fn handle_client_with(
             let _ = writeln!(conn, "ok bye");
             let _ = std::fs::remove_file(socket_path());
             eprintln!("[daemon] quit requested, exiting");
-            end_process();
+            quit(cfg);
         }
         other => format!("err unknown command {other:?}"),
     };

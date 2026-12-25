@@ -439,18 +439,23 @@ struct UnsavedRow {
 const MAX_UNSAVED_ROWS: usize = 1000;
 
 /// Rows each history file could not take, oldest first. The next write to
-/// that history adds them first, in order, so a dictation a full disk refused
-/// goes in once there is space again (while this Bolo runs).
+/// that history adds them first, in order, and [`flush_unsaved_history`] adds
+/// them without a new row, so a dictation a full disk refused goes in once
+/// there is space again (while this Bolo runs, or as it quits).
 static UNSAVED: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<UnsavedRow>>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// How many dictations wait to go into the history.
 pub fn unsaved_history_rows() -> usize {
+    unsaved_history_rows_in(&data_dir())
+}
+
+fn unsaved_history_rows_in(dir: &Path) -> usize {
     UNSAVED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&data_dir())
+        .get(dir)
         .map_or(0, Vec::len)
 }
 
@@ -468,7 +473,7 @@ fn append_history_entry(dir: &Path, entry: &HistoryEntry<'_>) -> io::Result<()> 
     });
     let written = (|| {
         let _lock = lock_history(dir)?;
-        write_waiting_rows(dir, waiting)
+        write_waiting_rows(dir, waiting, true)
     })();
     if waiting.len() > MAX_UNSAVED_ROWS {
         let dropped = waiting.len() - MAX_UNSAVED_ROWS;
@@ -486,9 +491,31 @@ fn append_history_entry(dir: &Path, entry: &HistoryEntry<'_>) -> io::Result<()> 
     written
 }
 
+/// Puts the rows waiting for the history in, with no new row. An error
+/// leaves the rest waiting ([`unsaved_history_rows`] counts them).
+pub fn flush_unsaved_history() -> io::Result<()> {
+    flush_unsaved_history_in(&data_dir())
+}
+
+fn flush_unsaved_history_in(dir: &Path) -> io::Result<()> {
+    let mut unsaved = UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(waiting) = unsaved.get_mut(dir) else {
+        return Ok(());
+    };
+    let written = (|| {
+        let _lock = lock_history(dir)?;
+        write_waiting_rows(dir, waiting, false)
+    })();
+    if waiting.is_empty() {
+        unsaved.remove(dir);
+    }
+    written
+}
+
 /// Appends the waiting rows in order, each removed once it is in. Earlier
-/// rows the history already has (recovery added them) are not added again.
-fn write_waiting_rows(dir: &Path, waiting: &mut Vec<UnsavedRow>) -> io::Result<()> {
+/// rows the history already has (recovery added them) are not added again;
+/// `new_row`: the last one is being written now, so it goes in regardless.
+fn write_waiting_rows(dir: &Path, waiting: &mut Vec<UnsavedRow>, new_row: bool) -> io::Result<()> {
     let path = dir.join("history.jsonl");
     let file = OpenOptions::new()
         .create(true)
@@ -496,7 +523,7 @@ fn write_waiting_rows(dir: &Path, waiting: &mut Vec<UnsavedRow>) -> io::Result<(
         .append(true)
         .mode(0o600)
         .open(&path)?;
-    if waiting.len() > 1 {
+    if waiting.len() > usize::from(new_row) {
         let (rows, _) = read_history_rows(&path)?;
         let have: std::collections::HashSet<_> =
             rows.into_iter().filter_map(|row| row.bolo_id).collect();
@@ -504,7 +531,7 @@ fn write_waiting_rows(dir: &Path, waiting: &mut Vec<UnsavedRow>) -> io::Result<(
         let mut i = 0;
         waiting.retain(|row| {
             i += 1;
-            i - 1 == newest || !have.contains(&row.id)
+            (new_row && i - 1 == newest) || !have.contains(&row.id)
         });
     }
     while let Some(row) = waiting.first() {
@@ -559,7 +586,8 @@ pub fn read_history(max: usize) -> Vec<serde_json::Value> {
 /// The last `max` rows that parse, oldest first. Only those rows are parsed,
 /// from the end of the file, so a long history costs a read, not a full parse.
 fn read_history_in(dir: &Path, max: usize) -> Vec<serde_json::Value> {
-    let text = std::fs::read_to_string(dir.join("history.jsonl")).unwrap_or_default();
+    let bytes = std::fs::read(dir.join("history.jsonl")).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
     let mut rows = Vec::with_capacity(max.min(1024));
     // Numbered from the start of the file: the invented `hist_<ts>_<line>`
     // ids must match the ones deletion computes.
@@ -734,11 +762,12 @@ fn delete_history_item_in(
 ) -> io::Result<bool> {
     let _lock = lock_history(dir)?;
     let path = dir.join("history.jsonl");
-    let content = match fs::read_to_string(&path) {
-        Ok(content) => content,
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
+    let content = String::from_utf8_lossy(&bytes);
     let mut lines: Vec<&str> = content.lines().collect();
     let Some(target) = lines
         .iter()
@@ -1272,6 +1301,74 @@ mod history_row_tests {
         fs::write(dir.join("history.jsonl"), format!("{row}\n")).unwrap();
         append_history_entry(&dir, &entry("rec_2", "Next one.")).unwrap();
         assert_eq!(texts(&dir), ["Spoken on a full disk.", "Next one."]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rows_a_full_disk_refused_go_in_on_quit_once_space_is_back() {
+        const TEST: &str =
+            "userdata::history_row_tests::rows_a_full_disk_refused_go_in_on_quit_once_space_is_back";
+        if full_disk::ran_in_child(TEST) {
+            return;
+        }
+        let dir = scratch_dir("flush-on-quit");
+        let path = dir.join("history.jsonl");
+        append_history_entry(&dir, &entry("rec_1", "Saved before the disk filled.")).unwrap();
+        let before = fs::metadata(&path).unwrap().len();
+
+        full_disk::limit_file_size(Some(before));
+        assert!(append_history_entry(&dir, &entry("rec_2", "Spoken on a full disk.")).is_err());
+        assert!(append_history_entry(&dir, &entry("rec_3", "Spoken on it again.")).is_err());
+        // Bolo quits while the disk is still full: both are counted as lost.
+        assert!(flush_unsaved_history_in(&dir).is_err());
+        assert_eq!(unsaved_history_rows_in(&dir), 2);
+        full_disk::limit_file_size(None);
+        assert_eq!(fs::metadata(&path).unwrap().len(), before);
+
+        // Space is back and recovery saved rec_3 meanwhile: quitting puts in
+        // the rest, once each, with no new row.
+        let row = serde_json::to_string(&entry("rec_3", "Spoken on it again.")).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(format!("{row}\n").as_bytes())
+            .unwrap();
+        flush_unsaved_history_in(&dir).unwrap();
+        assert_eq!(unsaved_history_rows_in(&dir), 0);
+        assert_eq!(
+            texts(&dir),
+            [
+                "Saved before the disk filled.",
+                "Spoken on it again.",
+                "Spoken on a full disk.",
+            ]
+        );
+        flush_unsaved_history_in(&dir).unwrap();
+        assert_eq!(texts(&dir).len(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// History as an older build left it: a row whose write stopped inside a
+    /// character of Hindi text, with the next row glued on.
+    fn history_cut_inside_a_character() -> Vec<u8> {
+        let first = serde_json::to_vec(&entry("rec_1", "पहला वाक्य")).unwrap();
+        let cut = serde_json::to_vec(&entry("rec_2", "दूसरा वाक्य")).unwrap();
+        let at = cut.windows(3).position(|c| c == "द".as_bytes()).unwrap() + 1;
+        let glued = serde_json::to_vec(&entry("rec_3", "तीसरा वाक्य")).unwrap();
+        [&first[..], b"\n", &cut[..at], &glued[..], b"\n"].concat()
+    }
+
+    #[test]
+    fn a_row_cut_inside_a_character_never_hides_the_history() {
+        let dir = scratch_dir("cut-character");
+        fs::write(dir.join("history.jsonl"), history_cut_inside_a_character()).unwrap();
+        append_history_entry(&dir, &entry("rec_4", "चौथा वाक्य")).unwrap();
+        assert_eq!(texts(&dir), ["पहला वाक्य", "तीसरा वाक्य", "चौथा वाक्य"]);
+        assert!(delete_history_item_in(&dir, "rec_3", None, Some("तीसरा वाक्य")).unwrap());
+        assert_eq!(texts(&dir), ["पहला वाक्य", "चौथा वाक्य"]);
+        assert!(delete_history_item_in(&dir, "rec_4", None, None).unwrap());
+        assert_eq!(texts(&dir), ["पहला वाक्य"]);
         fs::remove_dir_all(dir).unwrap();
     }
 
