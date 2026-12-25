@@ -7,6 +7,7 @@
 //! CLIs), raw code in editors where fences would land in the source file.
 
 use crate::config::FormattingConfig;
+use crate::spoken_list::Style;
 use crate::vocab::{ActiveApp, DeveloperAppProfile, TranscriptPiece};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -167,9 +168,7 @@ const CODE_LINE_STARTS: &[&str] = &[
     "brew ",
     "yarn ",
     "pnpm ",
-    "export ",
     "$ ",
-    "FROM ",
     "RUN ",
     "COPY ",
     "WORKDIR ",
@@ -226,13 +225,10 @@ fn line_kind(line: &str) -> LineKind {
     if CONTROL_STARTS.iter().any(|s| t.starts_with(s)) && (code_ending || t.contains('(')) {
         return LineKind::Code;
     }
-    if matches!(
-        t,
-        "{" | "}" | "};" | "]" | "];" | ")" | ");" | "end" | "fi" | "done"
-    ) {
+    if matches!(t, "}" | "]" | ")" | "end" | "fi" | "done") {
         return LineKind::Code;
     }
-    if t.ends_with(';') || t.ends_with('{') || t.ends_with("});") {
+    if t.ends_with(';') || t.ends_with('{') {
         return LineKind::Code;
     }
     if ASSIGNMENT.is_match(t) || CALL_STATEMENT.is_match(t) {
@@ -383,13 +379,6 @@ pub fn language_of(code: &str) -> String {
 
 // ---------------------------------------------------------------- spoken prose
 
-/// A list the speaker asked for by name; formatted without asking Jev.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ListKind {
-    Bullets,
-    Tasks,
-}
-
 static BULLET_CUE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(bullet(?:ed)?\s+(?:points?|list)|as\s+bullets|in\s+bullets)\b").unwrap()
 });
@@ -424,13 +413,14 @@ const TRANSITIONS: &[&str] = &[
     "meanwhile",
 ];
 
-/// Finds an explicit list request and where the items start.
-fn explicit_list(text: &str) -> Option<(ListKind, usize)> {
-    let (kind, cue) = if let Some(m) = TASK_CUE.find(text) {
-        (ListKind::Tasks, m)
+/// Finds a list the speaker asked for by name (formatted without asking Jev)
+/// and where the items start.
+fn explicit_list(text: &str) -> Option<(Style, usize)> {
+    let (style, cue) = if let Some(m) = TASK_CUE.find(text) {
+        (Style::Tasks, m)
     } else {
         let m = BULLET_CUE.find(text)?;
-        (ListKind::Bullets, m)
+        (Style::Bullets, m)
     };
     // Items start after the cue's sentence or colon: "Make a todo list: a, b."
     let after = &text[cue.end()..];
@@ -438,7 +428,7 @@ fn explicit_list(text: &str) -> Option<(ListKind, usize)> {
         .find([':', '.', '?', '!'])
         .map(|i| cue.end() + i + 1)
         .unwrap_or(cue.end());
-    Some((kind, offset))
+    Some((style, offset))
 }
 
 pub(crate) fn split_sentences(text: &str) -> Vec<String> {
@@ -1042,22 +1032,10 @@ impl Plan {
         list_question: Option<usize>,
         answers: Option<&Answers>,
     ) -> String {
-        use crate::spoken_list::Style;
-        let prose = |t: &str| {
-            if self.options.paragraphs {
-                paragraphize(t)
-            } else {
-                t.to_string()
-            }
-        };
         if self.options.list_cues {
-            if let Some((kind, start)) = explicit_list(text) {
+            if let Some((style, start)) = explicit_list(text) {
                 if let Some(layout) = explicit_layout(text, start) {
-                    let style = match kind {
-                        ListKind::Tasks => Style::Tasks,
-                        ListKind::Bullets => Style::Bullets,
-                    };
-                    return layout.render(style, prose);
+                    return layout.render(style, |t| self.prose(t));
                 }
             }
             if let Some(q) = list_question {
@@ -1073,13 +1051,20 @@ impl Plan {
                 };
             }
         }
-        prose(text)
+        self.prose(text)
+    }
+
+    fn prose(&self, text: &str) -> String {
+        if self.options.paragraphs {
+            paragraphize(text)
+        } else {
+            text.to_string()
+        }
     }
 
     /// The list Jev confirmed for question slot `q`, rendered; None leaves
     /// the dictation as spoken.
     fn spoken_list(&self, q: usize, answers: Option<&Answers>) -> Option<String> {
-        use crate::spoken_list::Style;
         let Question::IsList { sentences, .. } = self.questions.get(q)? else {
             return None;
         };
@@ -1097,13 +1082,7 @@ impl Plan {
         } else {
             Style::Bullets
         };
-        Some(layout.render(style, |t| {
-            if self.options.paragraphs {
-                paragraphize(t)
-            } else {
-                t.to_string()
-            }
-        }))
+        Some(layout.render(style, |t| self.prose(t)))
     }
 
     /// One-line summary for the daemon log.

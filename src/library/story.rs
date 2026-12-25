@@ -178,9 +178,6 @@ impl Engine {
         let bounds = bound_chapters(&times, &own_seals, rule, now);
         let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); bounds.len()];
         for (ts, pi) in &thread {
-            if bounds.is_empty() {
-                break;
-            }
             buckets[chapter_of(&bounds, *ts)].push(*pi);
         }
         let mut chapters = Vec::new();
