@@ -113,6 +113,22 @@ fn route(
             let e = lib.engine();
             ok(serde_json::to_value(e.overview(now, 30))?)
         }
+        ("GET", p) if p.starts_with("/analysis/") || p.starts_with("/prd/") => {
+            let (view, id) = p[1..].split_once('/').expect("route prefix includes slash");
+            let e = lib.engine();
+            let seals = lib.with_store(|s| s.seals())?;
+            match e.project_story(&percent_decode(id), &seals, lib.chapter_rule(), now) {
+                Some(story) => {
+                    let analysis = e.analyze_project(&story, now);
+                    if view == "prd" {
+                        ok(json!({ "markdown": super::prd::render(&story, &analysis) }))
+                    } else {
+                        ok(serde_json::to_value(analysis)?)
+                    }
+                }
+                None => err(404, "no such project"),
+            }
+        }
         ("GET", p) if p.starts_with("/project/") => {
             let id = percent_decode(&p["/project/".len()..]);
             let e = lib.engine();
@@ -293,7 +309,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn firstmate_evidence_is_read_only() {
+    fn firstmate_evidence_is_read_only_and_story_actions_survive_reopening() {
         use std::fs;
 
         let root = scratch("slice2");
@@ -384,6 +400,102 @@ pub(crate) mod tests {
         assert!((time["attention_minutes"].as_f64().unwrap() - (2000.0 / 60.0)).abs() < 1e-8);
         assert_eq!(direction["priorities"][0]["project"], "alder-station");
 
+        let story = get(&lib, "/analysis/alder-station");
+        assert_eq!(story["current"]["purpose"]["text"], intent_text);
+        assert!(story["original"]["purpose"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("archive weekly tide tables"));
+        assert!(story["drift"].as_array().unwrap().len() >= 2);
+        assert!(story["insights"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["title"] == "Linked task was held"));
+        let decisions = story["decisions"].as_array().unwrap();
+        let answer = decisions.iter().find(|d| d["kind"] == "answer").unwrap();
+        assert_eq!(answer["text"], "Keep the audit trail verbatim.");
+        assert_eq!(answer["reason"]["kind"], "unstated");
+        let d = decisions
+            .iter()
+            .find(|d| d["text"] == decision_text)
+            .unwrap();
+        let reason = &d["reason"]["value"];
+        assert_eq!(d["reason"]["kind"], "stated");
+        let start = reason["start"].as_u64().unwrap() as usize;
+        let end = reason["end"].as_u64().unwrap() as usize;
+        assert_eq!(&decision_text[start..end], reason["text"]);
+        assert_eq!(reason["text"], "café printers need it.");
+        let target = decisions
+            .iter()
+            .find(|d| d["text"] == undecided_text)
+            .unwrap()["id"]
+            .clone();
+        assert_eq!(
+            post(
+                &lib,
+                "/action",
+                json!({"type":"note_decision","decision":target,"text":"Volunteer request."})
+            )
+            .status,
+            200
+        );
+        let dismiss = post(
+            &lib,
+            "/action",
+            json!({"type":"dismiss_decision","decision":target}),
+        );
+        assert_eq!(dismiss.status, 200);
+        drop(lib);
+
+        let lib = Arc::new(Library::open(&cfg).unwrap());
+        let story = get(&lib, "/analysis/alder-station");
+        assert!(story["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["id"] != target));
+        assert_eq!(
+            post(
+                &lib,
+                "/action",
+                json!({"type":"retract","action":dismiss.body["ids"][0]})
+            )
+            .status,
+            200
+        );
+        let story = get(&lib, "/analysis/alder-station");
+        let noted = story["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == target)
+            .unwrap();
+        assert_eq!(
+            noted["reason"],
+            json!({"kind":"owner","value":"Volunteer request."})
+        );
+        let actions_before = lib.with_store(|s| Ok(s.actions()?.len())).unwrap();
+        let export = get(&lib, "/prd/alder-station");
+        let md = export["markdown"].as_str().unwrap();
+        for expected in [
+            "# Alder Station - PRD",
+            "## Sources",
+            "café printers need it.",
+            "Volunteer request.",
+        ] {
+            assert!(md.contains(expected), "{expected}");
+        }
+        assert!(!md.contains("Keep the audit trail verbatim."));
+        assert_eq!(
+            super::super::prd::export(&cfg, "Alder Station").unwrap(),
+            md
+        );
+        assert_eq!(
+            lib.with_store(|s| Ok(s.actions()?.len())).unwrap(),
+            actions_before
+        );
+        assert!(!root.join("PRD.md").exists());
         assert_eq!(
             fs::read_to_string(data.join("projects.md")).unwrap(),
             registry
@@ -452,6 +564,106 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_task_prefix_is_ignored_only_when_the_settings_exclude_it() {
+        let registry = "- Bloc [active] - Climbing gym bookings\n- Bloc Geo [active] - Terrain\n";
+        let backlog = "- [ ] bloc-hours - hours\n  Captain answer: Open at seven.\n- [ ] bloc-geo-tiles - tiles\n  Captain answer: Tiles stay public.\n";
+        for (name, exclude, bloc_answers) in [("all", &[][..], 1), ("excluded", &["Bloc"][..], 0)] {
+            let (root, lib) =
+                with_firstmate(name, registry, &[], backlog, &["For Bloc, hi."], exclude);
+            let answers = |project: &str| {
+                get(&lib, &format!("/analysis/{project}"))["decisions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|d| d["kind"] == "answer")
+                    .count()
+            };
+            assert_eq!(answers("bloc"), bloc_answers, "{name}");
+            assert_eq!(answers("bloc-geo"), 1, "{name}: a longer name still counts");
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn insights_never_quote_a_prompt_of_another_project() {
+        let registry = "- Alder Station [active] - A volunteer harbor registry\n- Bramble [active] - Garden planner\n";
+        let words = "Consolidate the cobalt ceramic inventory ledger entries";
+        let (root, lib) = with_firstmate(
+            "foreign",
+            registry,
+            &[("alder-station-ledger", words)],
+            "- [ ] alder-station-ledger - ledger (captain-hold: dates)\n",
+            &[
+                "For Alder Station, publish the harbor alerts.",
+                &format!("{words} before Friday."),
+            ],
+            &[],
+        );
+        let held = |project: &str| {
+            let a = get(&lib, &format!("/analysis/{project}"));
+            a["insights"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["title"] == "Linked task was held")
+                .count()
+        };
+        assert_eq!(held("alder-station"), 1, "the brief is linked at first");
+        let engine = lib.engine();
+        let p = &engine.corpus.prompts[1];
+        let span = p.spans[0];
+        let moved = post(
+            &lib,
+            "/action",
+            json!({"type":"assign","prompt":p.row.id,"start":span.start,"end":span.end,"label":"project:bramble","origin":"browse"}),
+        );
+        assert_eq!(moved.status, 200, "{:?}", moved.body);
+        assert_eq!(held("alder-station"), 0, "that prompt is about Bramble now");
+        assert_eq!(held("bramble"), 0, "and the task never was");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_story_names_what_keeps_coming_back() {
+        let registry = "- Alder Station [active] - A volunteer harbor registry\n";
+        let (root, lib) = with_firstmate(
+            "topics",
+            registry,
+            &[("alder-station-map", "Paint the harbor map in dark green")],
+            "- [x] alder-station-map - map (done 2099-01-01)\n",
+            &[
+                "Alder Station needs reminder emails before every tide.",
+                "For Alder Station, let's drop the club code.",
+                "The reminder emails from Alder Station went out twice, please fix it.",
+                "In Alder Station the harbor map is hard to see.",
+                "In Alder Station, let's paint the harbor map dark green.",
+                "Alder Station reminder email again, still sent twice.",
+            ],
+            &[],
+        );
+        let a = get(&lib, "/analysis/alder-station");
+        let topics = a["topics"].as_array().unwrap();
+        let seen: Vec<_> = topics
+            .iter()
+            .map(|t| (t["name"].as_str().unwrap(), t["segments"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(
+            seen,
+            [("Reminder emails", 3), ("Harbor map", 2)],
+            "the club code came up once, so it is no topic"
+        );
+        assert_eq!(topics[0]["status"], "Active");
+        assert_eq!(topics[1]["status"], "Delivered");
+        let decisions = a["decisions"].as_array().unwrap();
+        assert_eq!(decisions.len(), 2);
+        assert!(
+            decisions.iter().all(|d| d["supersedes"].is_null()),
+            "sharing the project's name does not make one replace the other"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_chapter_summary_leaves_out_a_sentence_that_was_taken_back() {
         let registry = "- Alder Station [active] - A volunteer harbor registry\n";
         let text = "For Alder Station, make the export a CSV file. No, wait, use Excel for the export because the treasurer has it.";
@@ -463,6 +675,43 @@ pub(crate) mod tests {
             .as_str()
             .unwrap()
             .starts_with("No, wait, use Excel"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_prd_holds_every_note_the_owner_wrote() {
+        let registry = "- Alder Station [active] - A volunteer harbor registry\n";
+        let (root, lib) = with_firstmate(
+            "notes",
+            registry,
+            &[],
+            "- [ ] alder-station-hours - hours\n  Captain answer: Open at seven.\n",
+            &[
+                "For Alder Station, let's export PDF because the printers need it.",
+                "For Alder Station, let's add tide filters.",
+            ],
+            &[],
+        );
+        let decisions = get(&lib, "/analysis/alder-station")["decisions"].clone();
+        let decisions = decisions.as_array().unwrap();
+        assert_eq!(
+            decisions.len(),
+            3,
+            "a stated reason, no reason, a recorded answer"
+        );
+        for (i, d) in decisions.iter().enumerate() {
+            let note = json!({"type":"note_decision","decision":d["id"],"text":format!("Owner note {i}.")});
+            assert_eq!(post(&lib, "/action", note).status, 200);
+        }
+        let prd = get(&lib, "/prd/alder-station");
+        let md = prd["markdown"].as_str().unwrap();
+        for i in 0..3 {
+            assert!(
+                md.contains(&format!("Owner note {i}.")),
+                "note {i} is missing:\n{md}"
+            );
+        }
+        assert!(!md.contains("Open at seven."), "recorded answers stay out");
         std::fs::remove_dir_all(root).unwrap();
     }
 

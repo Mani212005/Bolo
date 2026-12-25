@@ -15,7 +15,10 @@
     names: {},
     hues: {},
     project: null,
+    projectTab: "Timeline",
     direction: null,
+    analysis: null,
+    prd: null,
     inboxMode: "low",
     days: 30,
     queue: [], qi: 0, total: 0,
@@ -316,6 +319,22 @@
     if (S.view === "direction") renderDirection();
   }
 
+  async function loadAnalysis() {
+    const p = S.project;
+    const r = await api("GET", "analysis/" + encodeURIComponent(p.project));
+    if (S.project !== p) return;
+    S.analysis = r.status === 200 ? r.data : { error: "Could not load the project story." };
+    if (S.view === "project" && !["Timeline", "PRD"].includes(S.projectTab)) renderProject();
+  }
+
+  async function loadPrd() {
+    const p = S.project;
+    const r = await api("GET", "prd/" + encodeURIComponent(p.project));
+    if (S.project !== p) return;
+    S.prd = r.status === 200 ? r.data : { error: "Could not load the PRD." };
+    if (S.view === "project" && S.projectTab === "PRD") renderProject();
+  }
+
   async function refreshStory() {
     if (S.view === "direction") return loadDirection();
     if (S.view !== "project") return;
@@ -323,12 +342,19 @@
     const r = await api("GET", "project/" + encodeURIComponent(p.project));
     if (r.status !== 200 || S.project !== p || S.view !== "project") return;
     S.project = r.data;
+    S.analysis = null;
+    S.prd = null;
+    if (S.projectTab === "PRD") await loadPrd();
+    else if (S.projectTab !== "Timeline") await loadAnalysis();
   }
 
   async function openProject(id) {
     const r = await api("GET", "project/" + encodeURIComponent(id));
     if (r.status !== 200) return toast("Could not open that project", { error: true });
     S.project = r.data;
+    S.projectTab = "Timeline";
+    S.analysis = null;
+    S.prd = null;
     S.view = "project";
     render();
   }
@@ -341,7 +367,16 @@
       h("div", { class: "row" }, swatch("project:" + p.project), h("h1", {}, p.name)),
       p.description ? h("p", { class: "sub" }, p.description) : null,
       h("p", { class: "muted", style: "margin-top:6px" }, `${p.prompts.toLocaleString()} prompts in ${p.chapters.length} chapters`),
-      chapters.length ? chapters.map((c) => chapterCard(c, p)) : empty("No prompts in this project.")));
+      h("nav", { class: "modes story-nav", "aria-label": "Project views" },
+        ["Timeline", "Topics", "Intent & drift", "Decisions", "Insights", "PRD"].map((tab) =>
+          h("button", { class: "mode" + (S.projectTab === tab ? " active" : ""), "aria-pressed": String(S.projectTab === tab),
+            onclick: () => {
+              S.projectTab = tab;
+              if (tab === "PRD") loadPrd();
+              else if (tab !== "Timeline" && !S.analysis) loadAnalysis();
+              renderProject();
+            } }, tab))),
+      projectBody(p, chapters)));
   }
 
   function chapterCard(c, p) {
@@ -364,6 +399,29 @@
             e.also.length ? h("div", { class: "also" }, "also touched: " + e.also.map((l) => labelName(l)).join(", ")) : null)))) : null);
   }
 
+  function projectBody(p, chapters) {
+    if (S.projectTab === "Timeline") {
+      return chapters.length ? chapters.map((chapter) => chapterCard(chapter, p)) : empty("No prompts in this project.");
+    }
+    const a = S.analysis;
+    if (S.projectTab === "PRD") return renderPrd(p);
+    if (!a) return loading();
+    if (a.error) return retryCard(a.error, loadAnalysis);
+    if (S.projectTab === "Topics") {
+      return a.topics.length ? h("div", { class: "story-grid" }, a.topics.map((topic) =>
+        h("article", { class: "card story-card" },
+          h("div", { class: "row" }, h("h3", {}, topic.name), h("span", { class: "tag" }, topic.status)),
+          h("p", { class: "sub" }, `${topic.segments} prompts · ${chapterWhen(topic.first_ts, topic.last_ts)}`),
+          topic.evidence.map(sourceQuote)))) : empty("No topics yet.");
+    }
+    if (S.projectTab === "Intent & drift") return renderIntent(a);
+    if (S.projectTab === "Decisions") {
+      return a.decisions.length ? h("div", { class: "story-stack" }, [...a.decisions].reverse().map((d) =>
+        decisionCard(d, a.decisions))) : empty("No decisions found.");
+    }
+    return a.insights.length ? h("div", { class: "story-grid" }, a.insights.map(insightCard)) : empty("No insights for this project yet.");
+  }
+
   function empty(text) { return h("p", { class: "sub story-gap" }, text); }
   function loading() { return h("div", { class: "story-gap", role: "status" }, h("div", { class: "spin" }), h("span", { class: "sr-only" }, "Loading")); }
   function retryCard(message, retry) {
@@ -382,6 +440,132 @@
     return h("article", { class: "card story-card" },
       h("h3", {}, i.title), h("p", { class: "sub" }, i.detail), h("p", { class: "story-suggestion" }, i.suggestion),
       i.evidence.length ? h("details", {}, h("summary", {}, "Evidence"), i.evidence.map(sourceQuote)) : null);
+  }
+
+  function renderIntent(a) {
+    const snapshot = (title, data) => h("article", { class: "card story-card" },
+      h("h3", {}, title),
+      [["Purpose", data.purpose], ["Users", data.users], ["User value", data.value]].map(([label, quote]) =>
+        h("div", { class: "intent-field" }, h("b", {}, label), quote ? sourceQuote(quote) : h("p", { class: "sub" }, "Not stated"))),
+      [["In scope", data.in_scope], ["Out of scope", data.out_of_scope]].map(([label, quotes]) =>
+        quotes.length ? h("details", {}, h("summary", {}, `${label} · ${quotes.length}`), quotes.map(sourceQuote)) : null));
+    return h("div", { class: "story-stack" },
+      h("div", { class: "story-grid" }, snapshot("Original intent", a.original), snapshot("Current intent", a.current)),
+      a.drift.length ? driftChart(a.drift) : empty("No chapter text to compare."),
+      a.changes.length ? h("section", {}, h("h2", {}, "Changes"), a.changes.map((change) =>
+        h("article", { class: "card story-card story-gap" },
+          h("h3", {}, `${change.field} · ${change.kind}`),
+          h("p", { class: "sub" }, `Chapter ${change.chapter}`),
+          sourceQuote(change.evidence),
+          change.decision ? h("button", { class: "source-link", onclick: () => showDecision(change.decision) }, "View decision") : null))) : null);
+  }
+
+  function driftChart(points) {
+    const canvas = h("canvas", { class: "drift-chart", width: 1280, height: 230,
+      role: "img", "aria-label": "Chapter drift from the first two chapters. Exact values are in the chapter distances table." });
+    const ctx = canvas.getContext("2d");
+    const max = Math.max(1, ...points.map((p) => p.distance));
+    const x = (i) => points.length === 1 ? 640 : 16 + i * 1248 / (points.length - 1);
+    const y = (d) => 210 - d * 192 / max;
+    ctx.strokeStyle = "#62697b";
+    ctx.lineWidth = 1;
+    for (const f of [0, 0.5, 1]) {
+      ctx.beginPath(); ctx.moveTo(16, y(max * f)); ctx.lineTo(1264, y(max * f)); ctx.stroke();
+    }
+    ctx.beginPath();
+    points.forEach((p, i) => i ? ctx.lineTo(x(i), y(p.distance)) : ctx.moveTo(x(i), y(p.distance)));
+    ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 4; ctx.stroke();
+    points.forEach((p, i) => {
+      ctx.beginPath(); ctx.arc(x(i), y(p.distance), p.jump ? 8 : 5, 0, Math.PI * 2);
+      ctx.fillStyle = p.jump ? "#f59e0b" : "#38bdf8"; ctx.fill();
+    });
+    return h("section", { class: "card story-card" },
+      h("h3", {}, "Drift by chapter"),
+      h("p", { class: "sub" }, "Distance from the first two chapters. Amber marks an increase of 0.20 or more."),
+      canvas,
+      h("details", {}, h("summary", {}, "Chapter distances"),
+        table(["Chapter", "Date", "Distance", "Jump"], points.map((p) =>
+          [p.chapter, dayFmt.format(D(p.end_ts)), p.distance.toFixed(2), p.jump ? "Yes" : ""]))));
+  }
+
+  function showDecision(id) {
+    S.projectTab = "Decisions";
+    renderProject();
+    $(`decision-${id}`)?.scrollIntoView({ block: "center" });
+  }
+
+  function decisionCard(d, decisions) {
+    const prior = decisions.find((entry) => entry.id === d.supersedes);
+    const label = d.kind === "answer" ? "Firstmate · Recorded Captain’s Call answer" :
+      ({add: "Added", change: "Changed", keep: "Kept", remove: "Removed", constraint: "Constraint", reverse: "Reversed"})[d.kind];
+    return h("article", { class: "card story-card", id: `decision-${d.id}` },
+      h("div", { class: "row" }, h("span", { class: "tag" }, label),
+        d.ts == null ? null : h("span", { class: "sub" }, fullFmt.format(D(d.ts)))),
+      d.evidence ? sourceQuote(d.evidence) : h("blockquote", { class: "source-quote" }, d.text),
+      d.over ? h("div", { class: "intent-field" }, h("b", {}, "Instead of"), sourceQuote(d.over)) : null,
+      d.reason.kind === "stated" ? h("div", { class: "intent-field" }, h("b", {}, "Stated reason"), sourceQuote(d.reason.value)) :
+        d.reason.kind === "owner" ? h("div", { class: "intent-field" }, h("b", {}, "Reason added by you"), h("p", { class: "source-quote" }, d.reason.value)) :
+          h("div", { class: "story-stack" }, h("p", { class: "unstated" }, "No reason stated."),
+            d.followed_by ? h("div", { class: "intent-field" }, h("b", {}, "The next sentence"), sourceQuote(d.followed_by)) : null),
+      d.note && d.reason.kind === "stated" ? h("div", { class: "intent-field" }, h("b", {}, "Your note"), h("p", { class: "source-quote" }, d.note)) : null,
+      prior ? h("button", { class: "source-link", onclick: () => showDecision(prior.id) }, "View superseded decision") : null,
+      h("div", { class: "row" },
+        h("button", { class: "btn", onclick: () => noteDecision(d) }, d.note ? "Edit note" : "Note"),
+        h("button", { class: "btn", onclick: async (event) => {
+          event.currentTarget.disabled = true;
+          if (await act({ type: "dismiss_decision", decision: d.id, origin: "browse" }, { said: "Decision dismissed" })) await loadAnalysis();
+          else renderProject();
+        } }, "Dismiss")));
+  }
+
+  function noteDecision(d) {
+    const input = h("textarea", { id: "decision-note", rows: 4, required: true, maxlength: 2000 });
+    input.value = d.note || "";
+    const save = h("button", { class: "btn primary", type: "submit" }, "Save note");
+    const form = h("form", { class: "body story-card", onsubmit: async (event) => {
+      event.preventDefault();
+      if (!input.value.trim()) return input.focus();
+      save.disabled = true;
+      if (await act({ type: "note_decision", decision: d.id, text: input.value, origin: "browse" })) {
+        closeModal();
+        await loadAnalysis();
+      } else save.disabled = false;
+    } },
+      h("label", { for: input.id }, "Your note"),
+      input, h("div", { class: "row" }, save, h("button", { class: "btn", type: "button", onclick: closeModal }, "Cancel")));
+    openModal("Decision note", h("div", {}, h("header", {}, h("b", {}, "Decision note")), form));
+    input.focus();
+  }
+
+  function renderPrd(p) {
+    if (!S.prd) return loading();
+    if (S.prd.error) return retryCard(S.prd.error, loadPrd);
+    const markdown = S.prd.markdown;
+    async function copy() {
+      try {
+        await navigator.clipboard.writeText(markdown);
+        toast("PRD Markdown copied");
+      } catch (_) {
+        const input = h("textarea", { readonly: true, "aria-label": "PRD Markdown", rows: 10 });
+        input.value = markdown;
+        openModal("Copy PRD Markdown", h("div", {},
+          h("header", {}, h("b", {}, "Copy PRD Markdown"), h("button", { class: "btn", onclick: closeModal }, "Close")),
+          h("div", { class: "body" }, input)));
+        input.select();
+        if (document.execCommand("copy")) { closeModal(); toast("PRD Markdown copied"); }
+      }
+    }
+    function download() {
+      const url = URL.createObjectURL(new Blob([markdown], { type: "text/markdown;charset=utf-8" }));
+      const link = h("a", { href: url, download: `${p.project}-prd.md` });
+      document.body.append(link); link.click(); link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 30_000);
+    }
+    return h("section", { class: "card story-card story-gap" },
+      h("div", { class: "row" }, h("h3", {}, "PRD skeleton"),
+        h("button", { class: "btn primary", onclick: copy }, "Copy Markdown"),
+        h("button", { class: "btn", onclick: download }, "Download .md")),
+      h("pre", { class: "prd-preview", tabindex: "0", "aria-label": "PRD Markdown preview" }, markdown));
   }
 
   function table(headers, rows) {

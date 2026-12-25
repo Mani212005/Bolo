@@ -18,6 +18,7 @@ const USAGE: &str = "usage: bolo library <command>
                            mode (--synthetic: against a generated corpus instead)
   status                   what the library holds and where it stands
   export-actions           print your library actions, one JSON object per line
+  prd <project>            print the project’s cited Markdown PRD
   demo <dir>               write an invented history and project list into <dir> and print
                            the [library] settings that use them (to try the tab safely)
   serve                    run the library process (the dashboard starts it for you)";
@@ -50,6 +51,16 @@ pub fn run(args: &[String], config_path: &Path) -> anyhow::Result<()> {
         }
         Some("status") => status(&Config::load(config_path)?),
         Some("export-actions") => export_actions(&Config::load(config_path)?),
+        Some("prd") => {
+            let project = rest
+                .first()
+                .filter(|p| !p.starts_with('-'))
+                .ok_or_else(|| anyhow::anyhow!("usage: bolo library prd <project>"))?;
+            let cfg = Config::load(config_path)?;
+            require_enabled(&cfg)?;
+            print!("{}", super::prd::export(&cfg.library, project)?);
+            Ok(())
+        }
         Some("-h" | "--help" | "help") | None => {
             println!("{USAGE}");
             Ok(())

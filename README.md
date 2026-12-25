@@ -127,7 +127,7 @@ bolo transcribe <file>   # Transcribe a local audio WAV file
 bolo events              # Print the live event stream (phase, mic level, outcome) as JSON lines
 bolo eval-format         # Score code detection on labeled cases (--jev compares Jev, --lists scores spoken lists)
 bolo split-preview       # Read text on stdin, print terminal paste pieces as JSON
-bolo library help        # Prompt library commands, including import sync and scheduling
+bolo library help        # Prompt library commands, including import sync, scheduling and PRD export
 ```
 
 ---
@@ -195,9 +195,17 @@ What it gives you, in the dashboard's **Library** tab:
 - **Direction** shows sessions, weekly attention and speech by project, and prompting
   trends such as median prompt length and follow-up corrections. Attention is an estimate
   from gaps between prompts in a session, capped at 30 minutes per gap.
-- **Projects**: one card per project with its activity over the last 12 weeks. Open one to
-  see its history in chapters of 7 to 10 prompts, each with a short summary made of your
-  own most central sentences (extractive: it never writes new text).
+- **Projects** shows 12 weeks of activity per project. Open a project for the chapter
+  timeline, topics, original and current intent, and drift by chapter. The curve measures
+  text distance from the first two chapters and flags increases of 0.20 or more.
+- **Decisions** lists cue-phrase matches with links to the original prompts. A stated
+  reason is a verbatim quote. Use **Note** to add your own reason or annotation, or
+  **Dismiss** to hide a match. Both actions can be undone.
+- **Insights** surface evidence for repeated requests, quiet topics, missing reasons,
+  attention shifts, and other prompting patterns.
+- **PRD** previews a cited Markdown skeleton for a project. Use **Copy Markdown** or
+  **Download .md** to export it, or run `bolo library prd <project>` to print it.
+  The library never writes the PRD into a project repository.
 - **Inbox**: where the library is unsure. *Check* shows one sentence at a time; answer from
   the keyboard (`Enter` accept, `1`-`8` pick a project, `G` General, `N` Noise, `L` other,
   `S` skip, `P` whole prompt, `Z` undo). *New projects* groups unsorted prompts that talk
@@ -237,7 +245,9 @@ embedder = "hash"                       # or "ollama" (see below)
 
 With `firstmate_home` set, Bolo reads `data/projects.md`, task `brief.md` files,
 `data/done-archive.md`, `data/backlog.md`, and `data/captain.md` locally. It uses these
-for weak labels and priority comparisons. Firstmate files stay read-only. Set `registry` on its own to use only a project list. With
+for weak labels, outcome signals, priority comparisons, and recorded Captain's Call
+answers. Firstmate files stay read-only, and raw briefs, rules, and recorded answers
+stay out of PRD exports. Set `registry` on its own to use only a project list. With
 neither setting, only projects you create in the tab exist. To try it first with invented
 data: `bolo library demo /tmp/bolo-demo` writes a made-up history and prints a `[library]` block
 (it refuses to overwrite an existing `history.jsonl` or `projects.md`). Add the block to a
@@ -252,8 +262,8 @@ Bolo's `history.jsonl` and never changes it.
 New history rows can record the frontmost app name and bundle identifier or Linux app class.
 Dictation rows can also include `piece_breaks`, the UTF-8 byte offsets in the saved text where
 later speech pieces start. Window titles are excluded. The library's current classifiers
-ignore these fields. Original intent versus now, decisions with reasons, insights and PRD export
-belong to slice 2.
+ignore these fields. The story, insight rules, and PRD skeleton use local deterministic text
+analysis.
 
 The background daemon logs dictation length and timing to `~/.config/bolo/bolo-daemon.log`
 and rotates at 1 MiB, keeping one previous file as `bolo-daemon.log.1`.

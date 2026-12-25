@@ -92,6 +92,7 @@
   .entry .tx mark { background: none; color: var(--text); }
   .entry .also { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
 
+  .story-nav { margin-top: 16px; }
   .story-gap { margin-top: 12px; }
   .story-stack { display: grid; gap: 10px; }
   .story-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 10px; align-items: start; }
@@ -103,9 +104,12 @@
   .source-link:hover { text-decoration: underline; }
   .source-quote .source-link { margin-top: 5px; }
   .story-suggestion { color: var(--text); line-height: 1.5; }
+  .intent-field { display: grid; gap: 4px; }
   .story-card summary, .session summary { cursor: pointer; color: var(--text-secondary); margin: 4px 0; }
   .session summary .sub { margin-left: 10px; }
   .story-card details[open] > .source-quote + .source-quote { margin-top: 8px; }
+  .unstated { color: var(--warning); }
+  .drift-chart { display: block; max-width: 100%; width: 100%; height: 115px; }
   .table-scroll { overflow-x: auto; }
   .table-scroll .row { flex-wrap: nowrap; white-space: nowrap; }
   .week-picker { margin: 12px 0 4px; }
