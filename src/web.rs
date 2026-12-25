@@ -1670,6 +1670,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    #[test]
+    fn a_setting_that_would_stop_the_next_start_is_refused() {
+        let path = scratch_config("refused");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        for change in [
+            r#"{"provider":""}"#,
+            r#"{"provider":"fasterwhisper"}"#,
+            r#"{"model":""}"#,
+            r#"{"method":"telepathy"}"#,
+            r#"{"jev_timeout_ms":-1}"#,
+        ] {
+            // One good setting beside the bad one: neither is saved.
+            let change = change.replace('}', r#","notifications":false}"#);
+            let saved = post_config(&change, &path, &shared);
+            Config::load(&path).unwrap_or_else(|e| panic!("no start after {change}: {e}"));
+            assert!(saved.is_err(), "saved {change}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn bolo_starts_with_every_engine_the_page_offers() {
+        let path = scratch_config("engines");
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let (_, list) = APP_HTML.split_once(r#"id="settingProvider""#).unwrap();
+        let (list, _) = list.split_once("</select>").unwrap();
+        let engines: Vec<&str> = list
+            .split(r#"value=""#)
+            .skip(1)
+            .map(|option| option.split('"').next().unwrap())
+            .collect();
+        assert_eq!(engines.len(), 3, "{engines:?}");
+        for engine in engines {
+            post_config(&json!({ "provider": engine }).to_string(), &path, &shared).unwrap();
+            Config::load(&path).unwrap_or_else(|e| panic!("no start with {engine:?}: {e}"));
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     /// Like `raw_request`, with the body (de-chunked: tiny_http chunks big bodies, and a
     /// chunk boundary can fall inside a multi-byte character).
     fn raw_full(port: u16, request: &str) -> (String, String) {
