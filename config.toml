@@ -17,6 +17,10 @@ provider = "faster-whisper"
 #   large-v3-turbo (any form): 26s+ — do not use on CPU.
 # Vocabulary biasing: ~/.config/bolo/vocabulary.txt (one term per line).
 model = "small.en"
+# The model stays loaded between dictations; after this many minutes without
+# one it is let go to free its memory (~600 MB for small.en) and loaded again
+# while you speak the next one. 0 keeps it loaded.
+unload_after_idle_minutes = 10
 
 [groq]
 model = "whisper-large-v3-turbo"   # or "distil-whisper-large-v3-en" (English-only, faster)

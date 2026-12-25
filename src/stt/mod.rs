@@ -5,6 +5,7 @@ pub mod whisper;
 
 use crate::config::{Config, SttBackend};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[async_trait::async_trait]
 pub trait SttProvider: Send + Sync {
@@ -29,15 +30,22 @@ pub trait SttProvider: Send + Sync {
         heard
     }
 
-    /// Optional background warmup called after the daemon is listening (e.g.
-    /// pre-allocating Metal/KV inference state off the first-dictation path).
-    fn warmup(&self) {}
-
     /// The engine that hears a recording while it is spoken and gets the first
     /// try, if this is that backend.
     fn parakeet(&self) -> Option<&parakeet::Parakeet> {
         None
     }
+
+    /// Gets the model ready for the next transcription: loads it if it was
+    /// let go, and allocates its decode state. Called on its own thread when
+    /// a dictation starts, so the work happens while the user speaks; a no-op
+    /// when the model is warm.
+    fn warmup(&self) {}
+
+    /// Lets the model go to free its memory if it went unused for `idle`.
+    /// The next `warmup` or transcription loads it again. Backends without a
+    /// local model keep nothing to let go.
+    fn unload_if_idle(&self, _idle: Duration) {}
 }
 
 pub struct Transcript {

@@ -290,6 +290,31 @@ fn add_segment(
     });
 }
 
+/// How often the idle unloader looks, at most.
+const IDLE_UNLOAD_CHECK: Duration = Duration::from_secs(30);
+
+/// Lets the speech model go once it has gone unused for `after` while no
+/// dictation runs, so an idle Bolo holds little memory. The next dictation
+/// loads it again as it starts ([`crate::stt::SttProvider::warmup`]).
+fn spawn_idle_unload(
+    stt: Arc<dyn crate::stt::SttProvider>,
+    shared: Arc<Mutex<Shared>>,
+    after: Duration,
+) {
+    let check = (after / 4).clamp(Duration::from_millis(100), IDLE_UNLOAD_CHECK);
+    let spawned = std::thread::Builder::new()
+        .name("bolo-stt-idle".into())
+        .spawn(move || loop {
+            std::thread::sleep(check);
+            if shared.lock().unwrap().phase == Phase::Idle {
+                stt.unload_if_idle(after);
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("[stt] idle unload cannot start: {e}");
+    }
+}
+
 /// Recovers leftover drafts and checkpoints in the background.
 fn spawn_recovery(stt: &Arc<dyn crate::stt::SttProvider>) {
     let stt = Arc::clone(stt);
@@ -793,6 +818,9 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
         events: events.clone(),
         ..Shared::default()
     }));
+    if let Some(after) = cfg.stt.whisper.unload_after() {
+        spawn_idle_unload(Arc::clone(&stt), Arc::clone(&shared), after);
+    }
     let (start_tx, start_rx) = crossbeam_channel::unbounded::<()>();
     let (pipeline_tx, pipeline_rx) = crossbeam_channel::unbounded::<PipelineMsg>();
 
@@ -808,16 +836,14 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
             // Created lazily on first recording (keeps idle RSS lean before
             // first use) and reused across all subsequent recordings/splices.
             let mut endpointer_resources: Option<vad::EndpointerResources> = None;
-            let mut stt_warmed = false;
             for () in start_rx.iter() {
-                if !stt_warmed {
-                    stt_warmed = true;
-                    let stt_warm = Arc::clone(&stt);
-                    std::thread::Builder::new()
-                        .name("bolo-stt-warmup".into())
-                        .spawn(move || stt_warm.warmup())
-                        .ok();
-                }
+                // The model gets ready while the user speaks: loaded again if
+                // it was let go after sitting idle, a no-op when it is warm.
+                let stt_warm = Arc::clone(&stt);
+                std::thread::Builder::new()
+                    .name("bolo-stt-warmup".into())
+                    .spawn(move || stt_warm.warmup())
+                    .ok();
                 // The cue is the first thing that happens, in step with the pill:
                 // it must not wait for the microphone to open (50-100 ms), and
                 // starting it first keeps most of it out of the recording.
@@ -2945,6 +2971,51 @@ mod tests {
         let state = shared.lock().unwrap();
         assert!(!state.capture_in_flight);
         assert!(state.captured_context_images.is_empty());
+    }
+
+    /// Counts the idle unloader's calls.
+    #[derive(Default)]
+    struct IdleProbe {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::stt::SttProvider for IdleProbe {
+        async fn transcribe(&self, _wav: &[u8]) -> anyhow::Result<crate::stt::Transcript> {
+            anyhow::bail!("not used")
+        }
+        fn unload_if_idle(&self, idle: Duration) {
+            assert_eq!(idle, Duration::from_millis(200));
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn the_model_is_let_go_only_while_no_dictation_runs() {
+        let (shared, _hub, _cfg) = daemon_state();
+        shared.lock().unwrap().set_phase(Phase::Recording);
+        let probe = Arc::new(IdleProbe::default());
+        spawn_idle_unload(
+            Arc::clone(&probe) as Arc<dyn crate::stt::SttProvider>,
+            Arc::clone(&shared),
+            Duration::from_millis(200),
+        );
+        let calls = || probe.calls.load(std::sync::atomic::Ordering::SeqCst);
+        // A dictation longer than the idle time keeps its model.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(calls(), 0, "unloaded while recording");
+        shared.lock().unwrap().set_phase(Phase::Processing);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(calls(), 0, "unloaded while transcribing");
+        shared.lock().unwrap().set_phase(Phase::Idle);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while calls() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "never offered to unload when idle"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

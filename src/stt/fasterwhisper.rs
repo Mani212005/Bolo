@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 /// Local CTranslate2/INT8 backend via a persistent `faster-whisper` Python
 /// sidecar (see fw_server.py). Audio never leaves the machine; the sidecar
-/// loads the model once and answers JSON-line requests.
+/// loads the model once and answers JSON-line requests. After sitting idle it
+/// is stopped to free its memory, and started again by the next dictation.
 pub struct FasterWhisperStt {
     inner: Arc<Inner>,
 }
@@ -21,6 +22,8 @@ type Launcher = Box<dyn Fn() -> anyhow::Result<Command> + Send + Sync>;
 
 struct Inner {
     sidecar: Mutex<Option<Sidecar>>,
+    /// When the sidecar last started or answered, or a dictation began.
+    last_used: Mutex<Instant>,
     model: String,
     launcher: Launcher,
     deadlines: Deadlines,
@@ -261,6 +264,7 @@ impl FasterWhisperStt {
         Ok(Self {
             inner: Arc::new(Inner {
                 sidecar: Mutex::new(Some(sidecar)),
+                last_used: Mutex::new(Instant::now()),
                 model: model.to_string(),
                 launcher,
                 deadlines,
@@ -270,11 +274,53 @@ impl FasterWhisperStt {
 }
 
 impl Inner {
-    fn request(&self, wav: &str, audio_s: f64) -> anyhow::Result<(String, u128)> {
-        let mut guard = self.sidecar.lock().unwrap_or_else(|e| e.into_inner());
+    fn touch(&self) {
+        *self.last_used.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+    }
+
+    /// Starts the sidecar if it is not running; it loads the model on its own.
+    fn ensure_started(&self, guard: &mut Option<Sidecar>) -> anyhow::Result<()> {
         if guard.is_none() {
             *guard = Some(Sidecar::spawn(&self.launcher)?);
         }
+        Ok(())
+    }
+
+    fn warm(&self) {
+        let mut guard = self.sidecar.lock().unwrap_or_else(|e| e.into_inner());
+        self.touch();
+        if let Err(e) = self.ensure_started(&mut guard) {
+            eprintln!("[fw] sidecar start failed: {e:#}");
+        }
+    }
+
+    /// Stops the sidecar if it went unused for `idle`, waiting for a running
+    /// request first. Says whether it stopped one.
+    fn stop_if_idle(&self, idle: Duration) -> bool {
+        let mut guard = self.sidecar.lock().unwrap_or_else(|e| e.into_inner());
+        let unused = self
+            .last_used
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed();
+        if unused < idle {
+            return false;
+        }
+        let Some(mut sidecar) = guard.take() else {
+            return false;
+        };
+        sidecar.stop();
+        eprintln!(
+            "[fw] sidecar stopped after {}s unused; the next dictation starts it again",
+            unused.as_secs()
+        );
+        true
+    }
+
+    fn request(&self, wav: &str, audio_s: f64) -> anyhow::Result<(String, u128)> {
+        let mut guard = self.sidecar.lock().unwrap_or_else(|e| e.into_inner());
+        self.touch();
+        self.ensure_started(&mut guard)?;
         let sc = guard.as_mut().expect("sidecar just ensured");
         let req = serde_json::json!({
             "wav": wav,
@@ -311,6 +357,7 @@ impl Inner {
                 return Err(error);
             }
         };
+        self.touch();
         let json: serde_json::Value =
             serde_json::from_str(&reply).context("sidecar returned non-JSON")?;
         if let Some(err) = json.get("error").and_then(|e| e.as_str()) {
@@ -369,6 +416,14 @@ impl SttProvider for FasterWhisperStt {
             skipped_audio: false,
             may_lack_words: false,
         })
+    }
+
+    fn warmup(&self) {
+        self.inner.warm();
+    }
+
+    fn unload_if_idle(&self, idle: Duration) {
+        self.inner.stop_if_idle(idle);
     }
 }
 
@@ -563,6 +618,49 @@ mod tests {
             err.to_string().contains("died"),
             "unexpected error: {err:#}"
         );
+        let (text, _) = stt.inner.request("/nonexistent.wav", 1.0).unwrap();
+        assert_eq!(text, "hello again");
+        assert_eq!(fake.starts(), 2);
+    }
+
+    #[test]
+    fn an_idle_sidecar_is_stopped_and_the_next_dictation_starts_it_again() {
+        let (fake, launcher) = FakeSidecar::new(
+            "idle",
+            &format!("echo ready >&2\nwhile read line; do {REPLY}; done"),
+        );
+        let stt = FasterWhisperStt::with_launcher("fake", launcher, quick(5_000, 10_000)).unwrap();
+        wait_for_start(&fake, 1);
+        let first = fake.pid(1);
+
+        assert!(!stt.inner.stop_if_idle(Duration::from_secs(3600)));
+        assert!(alive(&first), "a recently used sidecar keeps running");
+
+        assert!(stt.inner.stop_if_idle(Duration::ZERO));
+        assert!(!alive(&first), "the idle sidecar is stopped");
+        assert!(
+            !stt.inner.stop_if_idle(Duration::ZERO),
+            "nothing left to stop"
+        );
+
+        // The press of the next dictation starts it, before any request.
+        stt.warmup();
+        wait_for_start(&fake, 2);
+        let (text, _) = stt.inner.request("/nonexistent.wav", 1.0).unwrap();
+        assert_eq!(text, "hello again");
+        assert_eq!(fake.starts(), 2);
+    }
+
+    #[test]
+    fn a_request_after_an_idle_stop_starts_the_sidecar_itself() {
+        let (fake, launcher) = FakeSidecar::new(
+            "idle-request",
+            &format!("sleep 0.3\necho ready >&2\nwhile read line; do {REPLY}; done"),
+        );
+        let stt = FasterWhisperStt::with_launcher("fake", launcher, quick(5_000, 10_000)).unwrap();
+        wait_for_start(&fake, 1);
+        assert!(stt.inner.stop_if_idle(Duration::ZERO));
+        // A dashboard upload or recovery, with no dictation to warm it up.
         let (text, _) = stt.inner.request("/nonexistent.wav", 1.0).unwrap();
         assert_eq!(text, "hello again");
         assert_eq!(fake.starts(), 2);

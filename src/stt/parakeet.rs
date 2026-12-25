@@ -64,6 +64,10 @@ impl SttProvider for ParakeetStt {
         self.whisper.warmup();
     }
 
+    fn unload_if_idle(&self, idle: Duration) {
+        self.whisper.unload_if_idle(idle);
+    }
+
     fn parakeet(&self) -> Option<&Parakeet> {
         Some(&self.parakeet)
     }
