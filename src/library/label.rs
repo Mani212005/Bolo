@@ -538,9 +538,6 @@ pub struct Segment {
     pub runner_up: Option<(Label, f32)>,
     /// The action that pinned the whole segment, if the owner did.
     pub owner_action: Option<i64>,
-    /// A project name or its vocabulary appears in this segment.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub named: bool,
     pub why: Vec<String>,
     pub unit_range: (usize, usize),
     pub words: u32,
@@ -631,7 +628,6 @@ pub fn segments(
             confidence,
             runner_up,
             owner_action,
-            named,
             why,
             unit_range: (i, j),
             words,
@@ -920,7 +916,6 @@ mod tests {
         assert_eq!(segs[0].span.start, 0);
         assert!(segs[1].span.start > segs[0].span.end - 1);
         assert_eq!(segs[1].span.end as usize, p.row.text.len());
-        assert!(segs[0].named && segs[1].named);
         assert!(
             segs[0]
                 .why

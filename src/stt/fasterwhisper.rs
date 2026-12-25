@@ -168,14 +168,9 @@ enum SidecarFault {
     Stalled(Duration),
 }
 
-fn data_dir() -> PathBuf {
-    // HOME-based on purpose; see whisper::models_dir.
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share/bolo")
-}
-
 /// One-time venv setup: python3 -m venv + pip install faster-whisper.
 fn ensure_venv() -> anyhow::Result<PathBuf> {
-    let venv = data_dir().join("fw-venv");
+    let venv = crate::userdata::data_dir().join("fw-venv");
     let python = venv.join("bin/python");
     if !python.exists() {
         eprintln!("[fw] creating venv + installing faster-whisper (one-time, a few minutes)…");
@@ -198,7 +193,7 @@ fn ensure_venv() -> anyhow::Result<PathBuf> {
 fn venv_launcher(model: String, threads: usize) -> Launcher {
     Box::new(move || {
         let python = ensure_venv()?;
-        let script = data_dir().join("fw_server.py");
+        let script = crate::userdata::data_dir().join("fw_server.py");
         std::fs::write(&script, include_str!("fw_server.py"))
             .with_context(|| format!("cannot write {}", script.display()))?;
         eprintln!("[fw] starting sidecar model={model} threads={threads}");
@@ -209,7 +204,7 @@ fn venv_launcher(model: String, threads: usize) -> Launcher {
             .arg(threads.to_string())
             // Keep faster-whisper's own model downloads out of snap-polluted
             // default cache locations.
-            .env("HF_HOME", data_dir().join("hf-cache"));
+            .env("HF_HOME", crate::userdata::data_dir().join("hf-cache"));
         Ok(command)
     })
 }

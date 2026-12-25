@@ -379,8 +379,6 @@ pub struct Synthetic {
     pub rows: Vec<PromptRow>,
     /// The true label of every stretch of every prompt.
     pub truth: HashMap<PromptId, Vec<(Span, Label)>>,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub multi: usize,
 }
 
 fn slug(p: &Proj) -> String {
@@ -447,7 +445,6 @@ pub fn generate(seed: u64, n: usize) -> Synthetic {
         .push_str("- Dispatcher [infra] - routes dictated tasks to agents (added 2026-07-01)\n");
     let mut rows = Vec::new();
     let mut truth = HashMap::new();
-    let mut multi = 0;
     let mut ts: u64 = 1_785_000_000;
     let mut session_focus = r.below(PROJECTS.len());
     let mut last_label: Option<(Label, u64)> = None;
@@ -482,7 +479,6 @@ pub fn generate(seed: u64, n: usize) -> Synthetic {
                 }
             }
         } else if kind < 70 {
-            multi += 1;
             let a = focus_project(&mut r, session_focus);
             let mut b = r.below(PROJECTS.len());
             while b == a {
@@ -579,7 +575,6 @@ pub fn generate(seed: u64, n: usize) -> Synthetic {
         routers: vec!["dispatcher".to_string()],
         rows,
         truth,
-        multi,
     }
 }
 
@@ -607,7 +602,6 @@ mod tests {
                 );
             }
         }
-        assert!(a.multi > 10);
         assert!(a.projects_md.contains("Dispatcher"));
     }
 

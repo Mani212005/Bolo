@@ -27,8 +27,6 @@ pub struct Project {
     pub name: String,
     pub mode: String,
     pub description: String,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub added: Option<String>,
     pub role: Role,
     pub origin: Origin,
     pub extra_aliases: Vec<String>,
@@ -66,10 +64,8 @@ pub fn parse_projects_md(text: &str, routers: &[String]) -> Vec<Project> {
         if id.is_empty() || out.iter().any(|p| p.id == id) {
             continue;
         }
-        let mut added = None;
         if let Some(i) = description.rfind("(added ") {
             if description.ends_with(')') {
-                added = Some(description[i + 7..description.len() - 1].trim().to_string());
                 description = description[..i].trim().to_string();
             }
         }
@@ -83,7 +79,6 @@ pub fn parse_projects_md(text: &str, routers: &[String]) -> Vec<Project> {
             name: name.to_string(),
             mode,
             description,
-            added,
             role,
             origin: Origin::Registry,
             extra_aliases: Vec::new(),
@@ -156,7 +151,6 @@ impl Registry {
                 name: name.clone(),
                 mode: String::new(),
                 description: description.clone(),
-                added: None,
                 role: Role::Work,
                 origin: Origin::Owner,
                 extra_aliases: Vec::new(),
@@ -293,34 +287,6 @@ impl Registry {
             .collect();
         Vocab { per_project }
     }
-
-    /// Changes whenever anything that affects matching changes.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn fingerprint(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let mut h = Sha256::new();
-        for p in &self.projects {
-            h.update(p.id.as_bytes());
-            h.update([p.role as u8, 0]);
-            h.update(p.name.as_bytes());
-            h.update([0]);
-            h.update(p.description.as_bytes());
-            h.update([0]);
-            for a in &p.extra_aliases {
-                h.update(a.as_bytes());
-                h.update([1]);
-            }
-            for t in &p.repo_terms {
-                h.update(t.as_bytes());
-                h.update([2]);
-            }
-        }
-        h.finalize()
-            .iter()
-            .take(8)
-            .map(|b| format!("{b:02x}"))
-            .collect()
-    }
 }
 
 pub struct Vocab {
@@ -380,7 +346,6 @@ Some prose that is not a project.
             ]
         );
         assert_eq!(ps[0].mode, "active");
-        assert_eq!(ps[0].added.as_deref(), Some("2026-07-01"));
         assert_eq!(
             ps[0].description,
             "analytics dashboard for tide and harbor data"
@@ -472,18 +437,6 @@ Some prose that is not a project.
         assert_eq!(s_tide, 0.0);
         let none: HashSet<&str> = HashSet::new();
         assert_eq!(v.score(geo, &none).0, 0.0);
-    }
-
-    #[test]
-    fn fingerprint_changes_with_aliases() {
-        let a = registry().fingerprint();
-        let owner = OwnerRegistry {
-            aliases: vec![("harbor".into(), "port".into())],
-            ..Default::default()
-        };
-        let b = Registry::build(parse_projects_md(MD, &["firstmate".into()]), &owner).fingerprint();
-        assert_ne!(a, b);
-        assert_eq!(a, registry().fingerprint());
     }
 
     #[test]
