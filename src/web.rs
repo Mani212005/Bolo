@@ -707,7 +707,7 @@ pub(crate) fn route(
             if !managed {
                 // Fallback: launch a fresh daemon and exit this one.
                 match crate::spawn_background_daemon(&config_path) {
-                    Ok(()) => std::process::exit(0),
+                    Ok(()) => crate::daemon::end_process(),
                     Err(e) => eprintln!("[daemon] restart failed: {e:#}"),
                 }
             }
