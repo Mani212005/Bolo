@@ -451,7 +451,9 @@ fn sound_seconds(samples: &[f32]) -> f64 {
     /// Of 0.3 s, as between the words of a sentence.
     const GAP: usize = 15;
     let loud: Vec<f32> = samples
-        .chunks_exact(FRAME)
+        .as_chunks::<FRAME>()
+        .0
+        .iter()
         .map(|frame| (frame.iter().map(|s| s * s).sum::<f32>() / FRAME as f32).sqrt())
         .collect();
     let mut sorted = loud.clone();
