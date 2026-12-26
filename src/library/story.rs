@@ -497,7 +497,6 @@ mod tests {
         for &ts in &t {
             counts[chapter_of(&b, ts)] += 1;
         }
-        assert_eq!(counts.iter().sum::<usize>(), t.len());
         assert!(counts.iter().all(|c| *c >= 1), "{counts:?}");
         assert!(counts.iter().all(|c| *c <= 10), "{counts:?}");
     }
