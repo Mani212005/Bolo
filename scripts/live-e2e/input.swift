@@ -12,7 +12,7 @@
 //   input stray                      post a key press that is not marked as the check's own
 //   input frame <pid> [x y w h]       print or set the frame of its focused window
 //   input fullscreen <pid> 0|1       leave or enter full screen
-//   input support <pid> 0|1          an Electron app's accessibility support
+//   input support <pid> 0|1 <attribute>   whether an app describes its pages
 //   input windows <pid>              print "x y w h level" of each of its windows on screen
 //   input snap <out.png> <pid>...    picture of the windows of these apps and no others
 import Cocoa
@@ -96,7 +96,7 @@ case "front":
     }
 case "support":
     AXUIElementSetAttributeValue(
-        AXUIElementCreateApplication(Int32(a[2])!), "AXManualAccessibility" as CFString, (a[3] == "1") as CFBoolean)
+        AXUIElementCreateApplication(Int32(a[2])!), a[4] as CFString, (a[3] == "1") as CFBoolean)
 case "frame", "fullscreen":
     var found: CFTypeRef?
     AXUIElementCopyAttributeValue(

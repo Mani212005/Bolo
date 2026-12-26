@@ -661,8 +661,11 @@ def cases(lab):
     def late(bolo, app):
         """The page says where the cursor is only after the first words."""
         checks = {}
-        if lab.args.launch:
-            do("support", lab.pid, 0)  # Bolo turns it back on at once, and the app needs 2 s again
+        # Switched here, not left to how long the app takes to begin: that is 2 s
+        # after Bolo asks, and a busy Mac needs as long to reach this line.
+        switch = "AXManualAccessibility" if lab.args.launch else "AXEnhancedUserInterface"
+        do("support", lab.pid, 0, switch)
+        time.sleep(1)
         bolo.start(FINAL)
         time.sleep(0.15)
         if lab.args.launch and bolo.place()["at"] == "cursor":
@@ -670,8 +673,7 @@ def cases(lab):
             return leave(), checks
         bolo.say("so")
         checks["the words start in the pill"] = not bolo.until("cursor", 0.5)
-        if lab.args.launch:
-            do("support", lab.pid, 1)
+        do("support", lab.pid, 1, switch)
         time.sleep(3)
         bolo.say(SAID)
         time.sleep(0.6)
@@ -701,7 +703,7 @@ def cases(lab):
         "moving and resizing the window": (resized, {}),
         "full screen": (full_screen, {}),
         "a password field": (password, {}),
-        "a cursor found too late": (late, {"cold": True}),
+        "a cursor found too late": (late, {}),
     }
 
 
@@ -799,8 +801,7 @@ def main():
                 lab.to_front()
                 bolo = Bolo(args, lab, app, options.get("keys", False))
                 lab.page.clear()
-                if not options.get("cold"):
-                    time.sleep(3.5)  # the page begins to describe itself
+                time.sleep(3.5)  # the page begins to describe itself
                 lab.to_front()
                 outcome, checks = run(bolo, app)
             except (RuntimeError, OSError) as e:
