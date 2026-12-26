@@ -170,6 +170,12 @@ jobs:
       - name: Look for warnings in the macOS code
         if: needs.changes.outputs.rust == 'true'
         run: cargo clippy --locked --all-targets -- -D warnings
+      # Pastes for real into a scratch window. No microphone, no speech engine.
+      - name: Dictate into a scratch window
+        if: needs.changes.outputs.rust == 'true'
+        run: |
+          cargo build --locked
+          python3 scripts/focus-e2e/focus_e2e.py --quiet 1
       - name: Check the macOS recording pill
         if: needs.changes.outputs.pill == 'true'
         shell: bash

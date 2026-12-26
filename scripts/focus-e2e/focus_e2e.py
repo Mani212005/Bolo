@@ -13,8 +13,9 @@ scratch window A and moves the keyboard while the speech engine is still working
   * macOS has not granted Accessibility (`no_permission.c`): the daemon says so instead of
     reporting success, and the text waits on the clipboard.
 
-The speech engine is a stand-in that answers with synthetic text after a pause. The daemon
-records about a second from the real microphone into the private HOME, which is deleted.
+No microphone is used: the daemon hears a made-up hum (`test_sound.c`), and the check refuses
+to start a recording without it. The speech engine is a stand-in that answers with synthetic
+text after a pause.
 
 The scratch apps take the keyboard for a few seconds per case, so each case waits until nobody
 has used the Mac for a while and is repeated if someone does. The clipboard is saved first and
@@ -112,6 +113,11 @@ class Daemon:
             env["DYLD_INSERT_LIBRARIES"] = insert_library
 
         extra = self.prepare(bin_dir, venv, env)
+        sound = os.path.join(bin_dir, "test_sound.dylib")
+        subprocess.run(["clang", "-dynamiclib", "-framework", "AudioToolbox", "-framework", "CoreAudio",
+                        "-framework", "CoreFoundation", os.path.join(HERE, "test_sound.c"), "-o", sound],
+                       check=True)
+        env["DYLD_INSERT_LIBRARIES"] = ":".join(filter(None, (env.get("DYLD_INSERT_LIBRARIES"), sound)))
 
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
@@ -144,6 +150,9 @@ class Daemon:
         self.events = []
         self.heard = 0
         self.wait(lambda: self.connects(), 30, "the daemon to start")
+        if "[test-sound]" not in self.log():
+            self.proc.kill()
+            sys.exit("The daemon would use the real microphone; nothing was tested")
         self.stream = self.connect("subscribe")
         threading.Thread(target=self.read_events, daemon=True).start()
 
@@ -199,10 +208,10 @@ class Daemon:
         self.events.clear()
         captures = self.log().count("capture_ms=")
         self.command("toggle")
-        self.wait(lambda: self.log().count("capture_ms=") > captures, 10, "the microphone")
+        self.wait(lambda: self.log().count("capture_ms=") > captures, 10, "the recording to start")
         # Without any sound in it, the recording ends as "no speech".
         heard = self.heard
-        self.wait(lambda: self.heard > heard + 20, 10, "sound from the microphone")
+        self.wait(lambda: self.heard > heard + 20, 10, "the test sound")
         self.command("toggle")
         self.wait(lambda: self.saw(phase="processing"), 10, "the recording to stop")
         time.sleep(0.2)
