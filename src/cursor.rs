@@ -108,9 +108,16 @@ pub struct Cursor {
 struct State {
     /// The words are, or were a moment ago, at the cursor.
     at_cursor: AtomicBool,
-    /// Low bit permits a paste. Higher bits identify the last invalidation.
+    /// `JOINS` and `OVER`. The bits above them count the invalidations.
     paste: AtomicU64,
 }
+
+/// What the user pastes now belongs among the words.
+const JOINS: u64 = 1;
+/// The recording is over: until the next one no look may set `JOINS`, though
+/// the words stay at the cursor and the looks go on.
+const OVER: u64 = 2;
+const INVALIDATION: u64 = 4;
 
 impl State {
     fn snapshot(&self) -> u64 {
@@ -120,15 +127,34 @@ impl State {
     fn invalidate(&self) {
         self.paste
             .update(Ordering::SeqCst, Ordering::SeqCst, |old| {
-                (old & !1).wrapping_add(2)
+                (old & !JOINS).wrapping_add(INVALIDATION)
             });
+    }
+
+    /// The words are no longer at the cursor. True when they were. Says nothing
+    /// about the recording: the follower can be late, and the next one running.
+    fn clear(&self) -> bool {
+        self.invalidate();
+        self.at_cursor.swap(false, Ordering::SeqCst)
+    }
+
+    fn recording(&self, on: bool) {
+        if on {
+            self.paste.fetch_and(!OVER, Ordering::SeqCst);
+        } else {
+            self.paste
+                .update(Ordering::SeqCst, Ordering::SeqCst, |old| {
+                    (old & !JOINS).wrapping_add(INVALIDATION) | OVER
+                });
+        }
     }
 
     fn publish(&self, before: u64, joins: bool) {
         // An invalidated answer must never become visible, even briefly.
+        let joins = joins && before & OVER == 0;
         let _ = self.paste.compare_exchange(
             before,
-            (before & !1) | u64::from(joins),
+            (before & !JOINS) | if joins { JOINS } else { 0 },
             Ordering::SeqCst,
             Ordering::SeqCst,
         );
@@ -181,9 +207,8 @@ impl Cursor {
     }
 
     pub fn phase(&self, phase: Phase) {
-        if !matches!(phase, Phase::Recording | Phase::Paused) {
-            self.state.invalidate();
-        }
+        self.state
+            .recording(matches!(phase, Phase::Recording | Phase::Paused));
         if phase == Phase::Idle {
             self.send(Msg::End);
         }
@@ -201,14 +226,18 @@ impl Cursor {
     /// Whether what the user pastes now belongs among the words: they are at
     /// the cursor, in the field the dictation began in.
     pub fn takes_paste(&self) -> bool {
-        self.state.snapshot() & 1 != 0
+        self.state.snapshot() & JOINS != 0
     }
 
     /// The final text is about to be pasted. True when the words were at the
     /// cursor and have to make way.
     pub fn end(&self) -> bool {
+        // Before the follower hears of it: it clears the state as well, and
+        // the answer would be that there were no words.
+        self.state.recording(false);
+        let there = self.state.clear();
         self.send(Msg::End);
-        self.state.at_cursor.swap(false, Ordering::SeqCst)
+        there
     }
 }
 
@@ -225,8 +254,7 @@ impl<E: Eyes> Follower<E> {
                 Ok(Msg::Begin) => {
                     self.eyes.begin();
                     self.follow(rx);
-                    self.state.invalidate();
-                    self.state.at_cursor.store(false, Ordering::SeqCst);
+                    self.state.clear();
                 }
                 Ok(Msg::Quit(done)) => self.leave(&done),
                 Ok(_) => {}
@@ -284,7 +312,9 @@ impl<E: Eyes> Follower<E> {
                     }
                     Ok(Msg::Quit(done)) => return self.leave(&done),
                     Ok(Msg::End) | Err(RecvTimeoutError::Disconnected) => {
-                        return self.show(&mut shown, Place::Pill)
+                        // Not after `show`: who sees the words go may ask.
+                        self.state.clear();
+                        return self.show(&mut shown, Place::Pill);
                     }
                 }
             }
@@ -314,12 +344,12 @@ mod tests {
     /// An app whose answer the test sets. `Moving` stands in for a spot, which
     /// only macOS has.
     #[derive(Clone)]
-    struct App(Arc<Mutex<(Answer, Duration)>>);
+    struct App(Arc<Mutex<Answer>>);
     type Answer = Result<(Place, bool), String>;
 
     impl App {
         fn says(&self, answer: Answer) {
-            self.0.lock().unwrap().0 = answer;
+            *self.0.lock().unwrap() = answer;
         }
     }
 
@@ -327,13 +357,11 @@ mod tests {
         fn watch(&mut self, _: bool) {}
         fn begin(&mut self) {}
         fn look(&mut self) -> Answer {
-            let (answer, takes) = self.0.lock().unwrap().clone();
-            std::thread::sleep(takes);
-            answer
+            self.0.lock().unwrap().clone()
         }
     }
 
-    fn lab(answer: Answer, takes: Duration) -> (Cursor, App, Receiver<Value>) {
+    fn lab(answer: Answer) -> (Cursor, App, Receiver<Value>) {
         let hub = EventHub::spawn(PillConfig {
             style: PillStyle::Small,
             show_when_idle: true,
@@ -342,7 +370,7 @@ mod tests {
         let (end, rx) = connection();
         hub.subscribe_pill(end);
         next(&rx);
-        let app = App(Arc::new(Mutex::new((answer, takes))));
+        let app = App(Arc::new(Mutex::new(answer)));
         (Cursor::with(hub, app.clone()), app, rx)
     }
 
@@ -356,13 +384,17 @@ mod tests {
 
     #[test]
     fn a_cursor_known_before_the_first_words_gets_them() {
-        let (cursor, _, rx) = lab(here(true), Duration::ZERO);
+        let (cursor, _, rx) = lab(here(true));
         assert!(!cursor.takes_paste());
         cursor.begin();
         assert_eq!(at(&rx), "moving");
         cursor.first_words();
         assert!(cursor.takes_paste());
         assert!(cursor.end(), "the words have to make way for the paste");
+        assert!(
+            !cursor.takes_paste(),
+            "at once, not when the words are gone"
+        );
         assert_eq!(at(&rx), "pill");
         assert!(!cursor.takes_paste());
         assert!(!cursor.end());
@@ -370,7 +402,7 @@ mod tests {
 
     #[test]
     fn words_that_began_in_the_pill_stay_there() {
-        let (cursor, app, rx) = lab(Err("Field".into()), Duration::ZERO);
+        let (cursor, app, rx) = lab(Err("Field".into()));
         cursor.begin();
         cursor.first_words();
         std::thread::sleep(Duration::from_millis(100));
@@ -385,18 +417,19 @@ mod tests {
 
     #[test]
     fn an_answer_that_comes_after_the_first_words_is_too_late() {
-        let (cursor, _, rx) = lab(here(true), Duration::from_millis(200));
+        let (cursor, app, rx) = lab(here(true));
+        let busy = app.0.lock().unwrap();
         cursor.begin();
-        std::thread::sleep(Duration::from_millis(50));
         cursor.first_words();
-        std::thread::sleep(Duration::from_millis(900));
+        drop(busy);
+        std::thread::sleep(EVERY * 2);
         assert!(rx.try_recv().is_err());
         assert!(!cursor.takes_paste());
     }
 
     #[test]
     fn a_paste_joins_the_words_only_in_the_field_the_user_spoke_into() {
-        let (cursor, app, rx) = lab(here(true), Duration::ZERO);
+        let (cursor, app, rx) = lab(here(true));
         cursor.begin();
         at(&rx);
         cursor.first_words();
@@ -416,6 +449,52 @@ mod tests {
         assert!(cursor.takes_paste());
         cursor.phase(Phase::Processing);
         assert!(!cursor.takes_paste(), "the recording is over");
+    }
+
+    #[test]
+    fn a_paste_goes_to_the_app_until_the_next_recording() {
+        let (cursor, _, rx) = lab(here(true));
+        cursor.phase(Phase::Recording);
+        cursor.begin();
+        assert_eq!(at(&rx), "moving");
+        cursor.first_words();
+        assert!(cursor.takes_paste());
+        // The words stay at the cursor meanwhile, so the looks go on.
+        cursor.phase(Phase::Processing);
+        std::thread::sleep(EVERY * 3);
+        assert!(!cursor.takes_paste(), "a later look brought it back");
+        // Nor does a dictation that ended before its live words were ready.
+        cursor.begin();
+        std::thread::sleep(EVERY * 3);
+        assert!(!cursor.takes_paste(), "a late start brought it back");
+        assert!(cursor.end(), "the words have to make way for the paste");
+        cursor.phase(Phase::Idle);
+        assert_eq!(at(&rx), "pill");
+
+        cursor.phase(Phase::Recording);
+        cursor.begin();
+        assert_eq!(at(&rx), "moving");
+        std::thread::sleep(EVERY * 3);
+        assert!(cursor.takes_paste());
+        cursor.phase(Phase::Paused);
+        assert!(cursor.takes_paste(), "a pause is not the end");
+    }
+
+    #[test]
+    fn the_words_always_make_way() {
+        let (cursor, _, rx) = lab(here(true));
+        for round in 0..500 {
+            cursor.phase(Phase::Recording);
+            cursor.begin();
+            assert_eq!(at(&rx), "moving");
+            cursor.first_words();
+            cursor.phase(Phase::Processing);
+            assert!(cursor.end(), "round {round}: the words would stay");
+            assert!(!cursor.takes_paste());
+            assert_eq!(at(&rx), "pill");
+            assert!(!cursor.end(), "round {round}: they are gone");
+            cursor.phase(Phase::Idle);
+        }
     }
 
     #[test]
