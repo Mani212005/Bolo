@@ -224,6 +224,9 @@ class Bolo(Daemon):
         words = [e["text"] for e in self.events if e["type"] == "words"]
         return words[-1] if words else ""
 
+    def note(self, **facts):
+        self.events.append({"type": "test", "time_us": time.time_ns() // 1000, **facts})
+
     def until(self, where, timeout=3):
         try:
             self.wait(lambda: self.place()["at"] == where, timeout, where)
@@ -407,10 +410,13 @@ def cases(lab):
         bolo.start(FINAL)
         speak(bolo, checks)
         subprocess.run(["pbcopy"], input=LINK, text=True, check=True)
-        do("key-paste")
-        time.sleep(0.9)
-        checks["the page has the key and the link"] = page.text() == f"Hi team, x{LINK}"
-        checks["the link is not among the words"] = LINK not in bolo.shown()
+        bolo.note(input=do("key-paste"))
+        want = f"Hi team, x{LINK}"
+        arrives(lambda: LINK in bolo.shown() or page.text() == want)
+        text, words = page.text(), bolo.shown()
+        bolo.note(page=text, words=words)
+        checks["the page has the key and the link"] = text == want
+        checks["the link is not among the words"] = LINK not in words
         checks["the clipboard is as before the paste"] = app("clip")["clip"] == LINK
         return leave(), checks
 
@@ -581,14 +587,32 @@ def cases(lab):
         page.type("end ")
         bolo.start(FINAL)
         speak(bolo, checks, "so I", name="scrolling-field")
-        box = page.box()
-        do("scroll", (box[0] + box[2]) / 2, (box[1] + box[3]) / 2, 40)
-        time.sleep(0.05)
-        checks["the words are gone at once"] = not lab.overlays(bolo)
-        time.sleep(1.4)
-        checks["out of view they are in the pill"] = bolo.place()["at"] == "pill" and not lab.overlays(bolo)
-        do("scroll", (box[0] + box[2]) / 2, (box[1] + box[3]) / 2, -40)
-        checks["they come back with the cursor"] = bolo.until("cursor") and near(bolo.place(), page.caret())
+
+        def scroll(lines):
+            left, top, right, bottom = page.box()
+            bolo.note(input=do("scroll", (left + right) / 2, (top + bottom) / 2, lines))
+
+        def overlay_gone():
+            frames = lab.overlays(bolo)
+            bolo.note(overlays=frames)
+            return not frames
+
+        def placed_while_scrolled():
+            place, caret, box = bolo.place(), page.caret(), page.box()
+            bolo.note(place=place, caret=caret, field=box)
+            return place["at"] == "pill" and not box[1] <= caret[1] <= box[3] and overlay_gone()
+
+        def follows_caret():
+            place, caret = bolo.place(), page.caret()
+            bolo.note(place=place, caret=caret)
+            return near(place, caret) and len(lab.overlays(bolo)) == 1
+
+        scroll(40)
+        # The pointer monitor and WindowServer report the hidden overlay asynchronously.
+        checks["the words are gone at once"] = arrives(overlay_gone, timeout=0.5)
+        checks["out of view they are in the pill"] = arrives(placed_while_scrolled, timeout=3)
+        scroll(-40)
+        checks["they come back with the cursor"] = arrives(follows_caret, timeout=3)
         return leave(), checks
 
     def another_app(bolo, app):
