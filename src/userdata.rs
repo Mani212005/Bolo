@@ -91,7 +91,7 @@ fn save_recording_wav_in(dir: &Path, id: &str, wav_bytes: &[u8]) -> std::io::Res
 /// directory, all or nothing: they go to a temporary file beside it, renamed
 /// over `path` only once they are all on disk. A failed write (a full disk)
 /// leaves `path` as it was and removes the temporary file.
-pub fn replace_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn replace_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     replace_private_file_via(path, |mut file| file.write_all(bytes))
 }
 
@@ -131,74 +131,10 @@ fn replace_private_file_via(
     written
 }
 
-/// Test help: a process whose files cannot grow past a size, so its writes
-/// stop part way exactly as they do on a full disk (`EFBIG`, not `ENOSPC`).
-#[cfg(test)]
-pub(crate) mod full_disk {
-    const CHILD: &str = "BOLO_TEST_FULL_DISK_CHILD";
-
-    /// In the test process: runs `test` (its full path) again in a child
-    /// process, asserts it passed there, and returns true. In that child:
-    /// returns false, and the caller runs the test body.
-    pub fn ran_in_child(test: &str) -> bool {
-        if std::env::var_os(CHILD).is_some() {
-            return false;
-        }
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--nocapture", "--test-threads=1"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let log = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(out.status.success(), "{test} failed in its child:\n{log}");
-        assert!(log.contains("1 passed"), "{test} did not run:\n{log}");
-        true
-    }
-
-    /// No file may grow past `bytes` from now on; `None` lifts the limit.
-    pub fn limit_file_size(bytes: Option<u64>) {
-        // SAFETY: plain libc calls on valid, owned rlimit values.
-        unsafe {
-            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-            let mut limit = std::mem::zeroed::<libc::rlimit>();
-            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
-            limit.rlim_cur = bytes.map_or(limit.rlim_max, |b| b.min(limit.rlim_max));
-            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn a_full_disk_never_leaves_a_cut_off_recording_under_its_name() {
-        const TEST: &str =
-            "userdata::tests::a_full_disk_never_leaves_a_cut_off_recording_under_its_name";
-        if full_disk::ran_in_child(TEST) {
-            return;
-        }
-        let dir = std::env::temp_dir()
-            .join(format!("bolo-full-disk-rec-{}", std::process::id()))
-            .join("recordings");
-        let _ = std::fs::remove_dir_all(&dir);
-        full_disk::limit_file_size(Some(1000));
-        let saved = save_recording_wav_in(&dir, "rec_1", &[7u8; 4000]);
-        full_disk::limit_file_size(None);
-        assert!(saved.is_err(), "the write must fail on the full disk");
-        assert!(
-            !dir.join("rec_1.wav").exists(),
-            "a cut-off recording was left under its final name"
-        );
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
-    }
 
     #[test]
     fn private_session_directory_has_private_mode() {
@@ -281,11 +217,6 @@ mod tests {
         assert_eq!(mode(&path), 0o600);
         std::fs::remove_dir_all(root).unwrap();
     }
-}
-
-/// Whether the recording `id` is saved.
-pub fn recording_exists(id: &str) -> bool {
-    recordings_dir().join(format!("{id}.wav")).is_file()
 }
 
 pub fn read_recording_wav(id: &str) -> Option<Vec<u8>> {
@@ -429,116 +360,17 @@ pub fn history_has_id(id: &str) -> io::Result<bool> {
     }
 }
 
-/// A row a failed write (a full disk) kept out of the history, as its line.
-struct UnsavedRow {
-    id: String,
-    line: Vec<u8>,
-}
-
-/// At most this many rows wait for each history file; past it the oldest go.
-const MAX_UNSAVED_ROWS: usize = 1000;
-
-/// Rows each history file could not take, oldest first. The next write to
-/// that history adds them first, in order, and [`flush_unsaved_history`] adds
-/// them without a new row, so a dictation a full disk refused goes in once
-/// there is space again (while this Bolo runs, or as it quits).
-static UNSAVED: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<UnsavedRow>>>,
-> = std::sync::LazyLock::new(Default::default);
-
-/// How many dictations wait to go into the history.
-pub fn unsaved_history_rows() -> usize {
-    unsaved_history_rows_in(&data_dir())
-}
-
-fn unsaved_history_rows_in(dir: &Path) -> usize {
-    UNSAVED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(dir)
-        .map_or(0, Vec::len)
-}
-
 fn append_history_entry(dir: &Path, entry: &HistoryEntry<'_>) -> io::Result<()> {
     let mut line = serde_json::to_vec(entry)?;
     line.push(b'\n');
-    let mut unsaved = UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
-    let waiting = unsaved.entry(dir.to_path_buf()).or_default();
-    // This row stands for any earlier attempt at it (recovery adds a
-    // dictation again under the same id).
-    waiting.retain(|row| row.id != entry.id);
-    waiting.push(UnsavedRow {
-        id: entry.id.to_string(),
-        line,
-    });
-    let written = (|| {
-        let _lock = lock_history(dir)?;
-        write_waiting_rows(dir, waiting, true)
-    })();
-    if waiting.len() > MAX_UNSAVED_ROWS {
-        let dropped = waiting.len() - MAX_UNSAVED_ROWS;
-        eprintln!("[history] {dropped} unsaved row(s) dropped: too many waiting");
-        waiting.drain(..dropped);
-    }
-    if waiting.is_empty() {
-        unsaved.remove(dir);
-    } else if let Err(e) = &written {
-        eprintln!(
-            "[history] save failed, {} row(s) waiting for the next write: {e}",
-            waiting.len()
-        );
-    }
-    written
-}
-
-/// Puts the rows waiting for the history in, with no new row. An error
-/// leaves the rest waiting ([`unsaved_history_rows`] counts them).
-pub fn flush_unsaved_history() -> io::Result<()> {
-    flush_unsaved_history_in(&data_dir())
-}
-
-fn flush_unsaved_history_in(dir: &Path) -> io::Result<()> {
-    let mut unsaved = UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(waiting) = unsaved.get_mut(dir) else {
-        return Ok(());
-    };
-    let written = (|| {
-        let _lock = lock_history(dir)?;
-        write_waiting_rows(dir, waiting, false)
-    })();
-    if waiting.is_empty() {
-        unsaved.remove(dir);
-    }
-    written
-}
-
-/// Appends the waiting rows in order, each removed once it is in. Earlier
-/// rows the history already has (recovery added them) are not added again;
-/// `new_row`: the last one is being written now, so it goes in regardless.
-fn write_waiting_rows(dir: &Path, waiting: &mut Vec<UnsavedRow>, new_row: bool) -> io::Result<()> {
-    let path = dir.join("history.jsonl");
+    let _lock = lock_history(dir)?;
     let file = OpenOptions::new()
         .create(true)
         .read(true)
         .append(true)
         .mode(0o600)
-        .open(&path)?;
-    if waiting.len() > usize::from(new_row) {
-        let (rows, _) = read_history_rows(&path)?;
-        let have: std::collections::HashSet<_> =
-            rows.into_iter().filter_map(|row| row.bolo_id).collect();
-        let newest = waiting.len() - 1;
-        let mut i = 0;
-        waiting.retain(|row| {
-            i += 1;
-            (new_row && i - 1 == newest) || !have.contains(&row.id)
-        });
-    }
-    while let Some(row) = waiting.first() {
-        append_whole_line(&file, &row.line, &file)?;
-        waiting.remove(0);
-    }
-    Ok(())
+        .open(dir.join("history.jsonl"))?;
+    append_whole_line(&file, &line, &file)
 }
 
 /// Appends `line` (newline included) to the history as a line of its own,
@@ -843,15 +675,12 @@ pub fn clear_history() -> io::Result<()> {
     clear_history_in(&data_dir())
 }
 
-/// Drops every history row, those still waiting to go in too. Recordings are
-/// never deleted, so the recordings folder is left alone.
+/// Drops every history row. Recordings are never deleted, so the recordings
+/// folder is left alone.
 fn clear_history_in(dir: &Path) -> io::Result<()> {
-    let mut unsaved = UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
     let _lock = lock_history(dir)?;
     remove_if_present(&dir.join("history.jsonl"))?;
-    remove_if_present(&dir.join("history.jsonl.tmp"))?;
-    unsaved.remove(dir);
-    Ok(())
+    remove_if_present(&dir.join("history.jsonl.tmp"))
 }
 
 // ---- scratchpad ----
@@ -1137,43 +966,6 @@ mod history_row_tests {
             .collect()
     }
 
-    #[test]
-    #[cfg_attr(
-        target_os = "macos",
-        ignore = "macOS does not apply RLIMIT_FSIZE to O_APPEND writes, so the full disk cannot be faked"
-    )]
-    fn a_row_cut_short_by_a_full_disk_never_hides_the_next_one() {
-        const TEST: &str =
-            "userdata::history_row_tests::a_row_cut_short_by_a_full_disk_never_hides_the_next_one";
-        if full_disk::ran_in_child(TEST) {
-            return;
-        }
-        let dir = scratch_dir("full-disk");
-        append_history_entry(&dir, &entry("rec_1", "Saved before the disk filled.")).unwrap();
-        let before = fs::metadata(dir.join("history.jsonl")).unwrap().len();
-
-        // Room for half of the next row only.
-        full_disk::limit_file_size(Some(before + 60));
-        let cut = append_history_entry(&dir, &entry("rec_2", "Spoken on a full disk."));
-        full_disk::limit_file_size(None);
-        assert!(cut.is_err(), "the write must fail on the full disk");
-
-        // Space is back: the next dictation is saved and readable, and the
-        // cut row goes in whole with it.
-        append_history_entry(&dir, &entry("rec_3", "Spoken once space was back.")).unwrap();
-        assert_eq!(
-            texts(&dir),
-            [
-                "Saved before the disk filled.",
-                "Spoken on a full disk.",
-                "Spoken once space was back."
-            ]
-        );
-        let (rows, skipped) = read_history_rows(&dir.join("history.jsonl")).unwrap();
-        assert_eq!((rows.len(), skipped), (3, 0), "no half row is left behind");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
     /// A disk with `room` bytes left: writes what fits, then fails.
     struct FillsUp<'a> {
         file: &'a File,
@@ -1254,142 +1046,8 @@ mod history_row_tests {
             (ids, skipped),
             (vec!["rec_1".into(), "rec_3".into(), "rec_4".into()], 0)
         );
-        assert!(history_has_id_in(&dir, "rec_3"));
         assert!(delete_history_item_in(&dir, "rec_3", Some(3), Some("glued")).unwrap());
         assert_eq!(texts(&dir), ["one", "four"]);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    #[cfg_attr(
-        target_os = "macos",
-        ignore = "macOS does not apply RLIMIT_FSIZE to O_APPEND writes, so the full disk cannot be faked"
-    )]
-    fn a_row_a_full_disk_refused_goes_in_with_the_next_one() {
-        const TEST: &str =
-            "userdata::history_row_tests::a_row_a_full_disk_refused_goes_in_with_the_next_one";
-        if full_disk::ran_in_child(TEST) {
-            return;
-        }
-        let dir = scratch_dir("refused-row");
-        append_history_entry(&dir, &entry("rec_1", "Saved before the disk filled.")).unwrap();
-        let before = fs::metadata(dir.join("history.jsonl")).unwrap().len();
-
-        full_disk::limit_file_size(Some(before));
-        assert!(append_history_entry(&dir, &entry("rec_2", "Spoken on a full disk.")).is_err());
-        assert!(append_history_entry(&dir, &entry("rec_3", "Spoken on it again.")).is_err());
-        full_disk::limit_file_size(None);
-        assert_eq!(texts(&dir), ["Saved before the disk filled."]);
-
-        // Space is back: the next write brings the refused rows along, and a
-        // row written again (recovery saves rec_2) goes in once.
-        append_history_entry(&dir, &entry("rec_2", "Spoken on a full disk.")).unwrap();
-        append_history_entry(&dir, &entry("rec_4", "Spoken once space was back.")).unwrap();
-        assert_eq!(
-            texts(&dir),
-            [
-                "Saved before the disk filled.",
-                "Spoken on it again.",
-                "Spoken on a full disk.",
-                "Spoken once space was back.",
-            ]
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn a_refused_row_recovery_saved_meanwhile_is_not_added_twice() {
-        const TEST: &str = "userdata::history_row_tests::a_refused_row_recovery_saved_meanwhile_is_not_added_twice";
-        if full_disk::ran_in_child(TEST) {
-            return;
-        }
-        let dir = scratch_dir("refused-then-recovered");
-        full_disk::limit_file_size(Some(0));
-        assert!(append_history_entry(&dir, &entry("rec_1", "Spoken on a full disk.")).is_err());
-        full_disk::limit_file_size(None);
-        // Another writer (an older Bolo, a hand edit) put it in meanwhile.
-        let row = serde_json::to_string(&entry("rec_1", "Spoken on a full disk.")).unwrap();
-        fs::write(dir.join("history.jsonl"), format!("{row}\n")).unwrap();
-        append_history_entry(&dir, &entry("rec_2", "Next one.")).unwrap();
-        assert_eq!(texts(&dir), ["Spoken on a full disk.", "Next one."]);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    #[cfg_attr(
-        target_os = "macos",
-        ignore = "macOS does not apply RLIMIT_FSIZE to O_APPEND writes, so the full disk cannot be faked"
-    )]
-    fn rows_a_full_disk_refused_go_in_on_quit_once_space_is_back() {
-        const TEST: &str =
-            "userdata::history_row_tests::rows_a_full_disk_refused_go_in_on_quit_once_space_is_back";
-        if full_disk::ran_in_child(TEST) {
-            return;
-        }
-        let dir = scratch_dir("flush-on-quit");
-        let path = dir.join("history.jsonl");
-        append_history_entry(&dir, &entry("rec_1", "Saved before the disk filled.")).unwrap();
-        let before = fs::metadata(&path).unwrap().len();
-
-        full_disk::limit_file_size(Some(before));
-        assert!(append_history_entry(&dir, &entry("rec_2", "Spoken on a full disk.")).is_err());
-        assert!(append_history_entry(&dir, &entry("rec_3", "Spoken on it again.")).is_err());
-        // Bolo quits while the disk is still full: both are counted as lost.
-        assert!(flush_unsaved_history_in(&dir).is_err());
-        assert_eq!(unsaved_history_rows_in(&dir), 2);
-        full_disk::limit_file_size(None);
-        assert_eq!(fs::metadata(&path).unwrap().len(), before);
-
-        // Space is back and recovery saved rec_3 meanwhile: quitting puts in
-        // the rest, once each, with no new row.
-        let row = serde_json::to_string(&entry("rec_3", "Spoken on it again.")).unwrap();
-        OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap()
-            .write_all(format!("{row}\n").as_bytes())
-            .unwrap();
-        flush_unsaved_history_in(&dir).unwrap();
-        assert_eq!(unsaved_history_rows_in(&dir), 0);
-        assert_eq!(
-            texts(&dir),
-            [
-                "Saved before the disk filled.",
-                "Spoken on it again.",
-                "Spoken on a full disk.",
-            ]
-        );
-        flush_unsaved_history_in(&dir).unwrap();
-        assert_eq!(texts(&dir).len(), 3);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    #[cfg_attr(
-        target_os = "macos",
-        ignore = "macOS does not apply RLIMIT_FSIZE to O_APPEND writes, so the full disk cannot be faked"
-    )]
-    fn rows_waiting_on_a_full_disk_do_not_come_back_after_clearing_history() {
-        const TEST: &str = "userdata::history_row_tests::rows_waiting_on_a_full_disk_do_not_come_back_after_clearing_history";
-        if full_disk::ran_in_child(TEST) {
-            return;
-        }
-        let dir = scratch_dir("clear-waiting");
-        let recording = save_recording_wav_in(&dir.join("recordings"), "rec_2", b"RIFF").unwrap();
-        append_history_entry(&dir, &entry("rec_1", "Saved before the disk filled.")).unwrap();
-        let before = fs::metadata(dir.join("history.jsonl")).unwrap().len();
-
-        full_disk::limit_file_size(Some(before));
-        assert!(append_history_entry(&dir, &entry("rec_2", "Spoken on a full disk.")).is_err());
-        clear_history_in(&dir).unwrap();
-        full_disk::limit_file_size(None);
-
-        assert_eq!(unsaved_history_rows_in(&dir), 0);
-        flush_unsaved_history_in(&dir).unwrap();
-        assert!(texts(&dir).is_empty());
-        append_history_entry(&dir, &entry("rec_3", "Spoken after clearing.")).unwrap();
-        assert_eq!(texts(&dir), ["Spoken after clearing."]);
-        assert_eq!(fs::read(&recording).unwrap(), b"RIFF");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1414,11 +1072,6 @@ mod history_row_tests {
         assert!(delete_history_item_in(&dir, "rec_4", None, None).unwrap());
         assert_eq!(texts(&dir), ["पहला वाक्य"]);
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    fn history_has_id_in(dir: &Path, id: &str) -> bool {
-        let (rows, _) = read_history_rows(&dir.join("history.jsonl")).unwrap();
-        rows.iter().any(|row| row.bolo_id.as_deref() == Some(id))
     }
 
     const CRASH_WORKER_DIR: &str = "BOLO_TEST_HISTORY_CRASH_DIR";

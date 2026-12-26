@@ -487,12 +487,19 @@ fn notify(cfg: &Config, body: &str) {
         .show();
 }
 
-/// Says so as a take starts when Bolo's data disk is nearly full: what is
-/// said may not be saved, though it is still pasted. Capture has started.
-pub(crate) fn warn_if_disk_low(cfg: &Config) {
-    if let Some(warning) = crate::disk::low_space_warning() {
-        eprintln!("[disk] {warning}");
-        notify_warning(cfg, &warning);
+fn is_disk_full(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOSPC) | Some(libc::EDQUOT))
+}
+
+/// What to say when a full disk kept part of a dictation from being saved.
+/// `history_tried`: the dictation had text to save.
+fn disk_full_message(in_history: bool, history_tried: bool) -> &'static str {
+    if in_history {
+        "Your disk was full, so the recording of this dictation was not saved. Your words are in History."
+    } else if history_tried {
+        "Your disk was full, so this dictation was not saved to History. Alt+I types its text again."
+    } else {
+        "Your disk was full, so the recording of this dictation was not saved."
     }
 }
 
@@ -536,9 +543,8 @@ fn hub_of(shared: &Arc<Mutex<Shared>>) -> EventHub {
 /// Result notification with an Enhance action button. GNOME shows the button
 /// on the banner; clicking it feeds "enhance" back through our own socket so
 /// all state transitions stay on the socket thread. Falls back to a plain
-/// notification body if the server ignores actions. `then`, a warning, is
-/// shown right after it, so it is the banner on top.
-fn notify_result(cfg: &Config, body: &str, then: Option<String>) {
+/// notification body if the server ignores actions.
+fn notify_result(cfg: &Config, body: &str) {
     if !cfg.daemon.notifications {
         return;
     }
@@ -549,42 +555,20 @@ fn notify_result(cfg: &Config, body: &str, then: Option<String>) {
         .timeout(notify_rust::Timeout::Milliseconds(15000))
         .finalize();
     // wait_for_action blocks until click/close/timeout - needs its own thread.
-    std::thread::spawn(move || {
-        let shown = notification.show();
-        if let Some(warning) = then {
-            let _ = warning_notification(&warning).show();
-        }
-        match shown {
-            Ok(handle) => handle.wait_for_action(|action| {
-                if action == "enhance" {
-                    if let Ok(mut c) = UnixStream::connect(socket_path()) {
-                        let _ = writeln!(c, "enhance");
-                        // Read the reply so the daemon's write doesn't hit a
-                        // closed pipe (was logging "client error: Broken pipe").
-                        let mut reply = String::new();
-                        let _ = BufReader::new(c).read_line(&mut reply);
-                    }
+    std::thread::spawn(move || match notification.show() {
+        Ok(handle) => handle.wait_for_action(|action| {
+            if action == "enhance" {
+                if let Ok(mut c) = UnixStream::connect(socket_path()) {
+                    let _ = writeln!(c, "enhance");
+                    // Read the reply so the daemon's write doesn't hit a
+                    // closed pipe (was logging "client error: Broken pipe").
+                    let mut reply = String::new();
+                    let _ = BufReader::new(c).read_line(&mut reply);
                 }
-            }),
-            Err(e) => eprintln!("[notify] failed: {e}"),
-        }
+            }
+        }),
+        Err(e) => eprintln!("[notify] failed: {e}"),
     });
-}
-
-/// A banner about something that went wrong and stays so (a full disk):
-/// shown longer than the passing ones.
-fn warning_notification(body: &str) -> notify_rust::Notification {
-    notify_rust::Notification::new()
-        .summary("Bolo")
-        .body(body)
-        .timeout(notify_rust::Timeout::Milliseconds(10_000))
-        .finalize()
-}
-
-fn notify_warning(cfg: &Config, body: &str) {
-    if cfg.daemon.notifications {
-        let _ = warning_notification(body).show();
-    }
 }
 
 fn read_clipboard() -> Option<String> {
@@ -698,24 +682,6 @@ pub fn split_voice_clipboard_triggers_with(
 /// a crash at every quit.
 pub fn end_process() -> ! {
     unsafe { libc::_exit(0) }
-}
-
-/// Before Bolo quits or restarts: the rows a full disk kept out of the
-/// history go in if they can now, and the user is told of any that cannot,
-/// as they are lost. Returns what the user was told.
-pub(crate) fn save_waiting_history(cfg: &Config) -> Option<String> {
-    let e = crate::userdata::flush_unsaved_history().err()?;
-    let left = crate::userdata::unsaved_history_rows();
-    eprintln!("[history] quitting with {left} row(s) not saved: {e}");
-    let message = crate::disk::unsaved_at_quit(left, &e);
-    notify_warning(cfg, &message);
-    Some(message)
-}
-
-/// Quits Bolo, saving the rows still waiting for the history first.
-fn quit(cfg: &Config) -> ! {
-    save_waiting_history(cfg);
-    end_process()
 }
 
 pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
@@ -1449,19 +1415,16 @@ fn finalize(
     }
     let mut draft = session.draft.take();
     // Set once the dictation is in the history.
-    let mut saved: Option<std::io::Result<()>> = None;
-    // Each with the audio id of the recording that was not saved.
-    let mut recording_failures: Vec<(String, std::io::Error)> = Vec::new();
+    let mut saved: Option<Result<(), String>> = None;
+    let mut recording_failures: Vec<String> = Vec::new();
+    // A save failed because the disk is full.
+    let mut disk_full = false;
     // Taken first so they are awaited even when a transcription fails.
     let save_handles: Vec<_> = session
         .pieces
         .iter_mut()
         .filter_map(|piece| match piece {
-            Piece::Spoken {
-                save_handle,
-                audio_id,
-                ..
-            } => save_handle.take().map(|handle| (audio_id.clone(), handle)),
+            Piece::Spoken { save_handle, .. } => save_handle.take(),
             Piece::Inserted(_) => None,
         })
         .collect();
@@ -1526,14 +1489,14 @@ fn finalize(
         .await;
         // Every recording WAV write is checked before history references it,
         // and before a failed session is left for recovery to read.
-        for (audio_id, save_handle) in save_handles {
+        for save_handle in save_handles {
             match save_handle.await {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => recording_failures.push((audio_id, e)),
-                Err(e) => recording_failures.push((
-                    audio_id,
-                    std::io::Error::other(format!("save task failed: {e}")),
-                )),
+                Ok(Err(e)) => {
+                    disk_full |= is_disk_full(&e);
+                    recording_failures.push(e.to_string());
+                }
+                Err(e) => recording_failures.push(format!("save task failed: {e}")),
             }
         }
         let (resolved_pieces, breaks_before, last_audio_id, total_duration_s, not_caught) =
@@ -1614,8 +1577,9 @@ fn finalize(
         });
         if let Err(e) = &history {
             eprintln!("[history] save failed: {e}");
+            disk_full |= is_disk_full(e);
         }
-        saved = Some(history);
+        saved = Some(history.map_err(|e| e.to_string()));
         // Alt+I types it again, even if the paste below fails.
         shared.lock().unwrap().last_text = Some(text.clone());
 
@@ -1645,21 +1609,23 @@ fn finalize(
         Ok(Ending::Delivered(Transcribed { injected, text }))
     });
     let closing = finalize_outcome(&outcome, capped);
+    if !recording_failures.is_empty() && !disk_full {
+        notify(
+            cfg,
+            &format!(
+                "Could not save the recording: {}",
+                recording_failures.join("; ")
+            ),
+        );
+    }
     let in_history = matches!(saved, Some(Ok(())));
-    // What could not be saved is said once, plainly, after the result; the
-    // text was pasted regardless.
-    let delivered = matches!(outcome, Ok(Ending::Delivered(_)));
-    let recording_failed = recording_failures.into_iter().next();
-    let history_failed = saved.and_then(Result::err);
-    let mut unsaved = crate::disk::unsaved_message(
-        "this dictation",
-        recording_failed.as_ref().map(|(_, e)| e),
-        history_failed.as_ref(),
-        delivered,
-    );
-    let history_tried = in_history || history_failed.is_some();
-    if n_pieces > 0 {
-        crate::disk::set_last_unsaved(recording_failed, history_failed, delivered);
+    if let (Some(Err(e)), false) = (&saved, disk_full) {
+        notify(
+            cfg,
+            &format!(
+                "Could not save to History ({e}). The dictation is kept and goes to History when Bolo next starts or after the next failed dictation"
+            ),
+        );
     }
     match &outcome {
         Ok(Ending::Silence) => {
@@ -1676,7 +1642,7 @@ fn finalize(
                 "macos" => "Pasted",
                 _ => "On clipboard - paste with Ctrl+V",
             };
-            notify_result(cfg, &format!("{head}\n{text}"), unsaved.take());
+            notify_result(cfg, &format!("{head}\n{text}"));
         }
         Err(e) if in_history => {
             eprintln!("[daemon] paste failed after saving: {e:#}");
@@ -1684,11 +1650,6 @@ fn finalize(
                 cfg,
                 &format!("Paste failed: {e}. The text is in History; Alt+I types it"),
             );
-        }
-        Err(e) if history_tried => {
-            // The message below says where the text is.
-            eprintln!("[daemon] paste failed after a failed save: {e:#}");
-            notify(cfg, &format!("Paste failed: {e}."));
         }
         Err(e) => {
             eprintln!("[daemon] session failed: {e:#}");
@@ -1700,8 +1661,9 @@ fn finalize(
             );
         }
     }
-    if let Some(message) = unsaved {
-        notify_warning(cfg, &message);
+    if disk_full {
+        // Said after the result, so it is the banner on top.
+        notify(cfg, disk_full_message(in_history, saved.is_some()));
     }
     // The draft goes once its words are in the history, or when there were
     // none to keep; otherwise recovery picks it up.
@@ -2133,7 +2095,6 @@ fn handle_client_with(
         "toggle" => match toggle(shared, start_tx, pipeline_tx, cfg)? {
             Toggle::Started => {
                 notify_listening(cfg, &hub_of(shared));
-                warn_if_disk_low(cfg);
                 "ok recording".to_string()
             }
             Toggle::Stopping => "ok stopping".to_string(),
@@ -2253,7 +2214,6 @@ fn handle_client_with(
                     drop(s);
                     start_tx.send(()).context("audio thread gone")?;
                     notify_listening(cfg, &hub);
-                    warn_if_disk_low(cfg);
                     "ok recording".to_string()
                 }
                 phase => format!("err not recording (phase: {})", phase.as_str()),
@@ -2396,7 +2356,7 @@ fn handle_client_with(
             let _ = writeln!(conn, "ok bye");
             let _ = std::fs::remove_file(socket_path());
             eprintln!("[daemon] quit requested, exiting");
-            quit(cfg);
+            end_process();
         }
         other => format!("err unknown command {other:?}"),
     };
@@ -2441,45 +2401,18 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn quitting_saves_the_rows_a_full_disk_refused_or_says_they_are_lost() {
-        const TEST: &str =
-            "daemon::tests::quitting_saves_the_rows_a_full_disk_refused_or_says_they_are_lost";
-        if crate::userdata::full_disk::ran_in_child(TEST) {
-            return;
+    fn a_full_disk_is_said_plainly_once_the_dictation_is_done() {
+        assert!(is_disk_full(&std::io::Error::from_raw_os_error(
+            libc::ENOSPC
+        )));
+        assert!(!is_disk_full(&std::io::Error::from_raw_os_error(
+            libc::EACCES
+        )));
+        for (in_history, tried) in [(true, true), (false, true), (false, false)] {
+            let message = disk_full_message(in_history, tried);
+            assert!(message.starts_with("Your disk was full, so "), "{message}");
+            assert_eq!(message.contains("History"), tried, "{message}");
         }
-        let home = std::env::temp_dir().join(format!("bolo-quit-waiting-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::env::set_var("HOME", &home);
-        std::fs::create_dir_all(crate::userdata::data_dir()).unwrap();
-        let mut cfg = Config::load(std::path::Path::new("config.toml")).unwrap();
-        cfg.daemon.notifications = false;
-        let row = || crate::userdata::HistoryRecord {
-            id: Some("rec_1"),
-            kind: "dictation",
-            text: "Spoken on a full disk.",
-            audio_id: Some("rec_1"),
-            duration_s: Some(1.0),
-            images: None,
-            context: crate::userdata::HistoryContext::from_app(None),
-        };
-
-        crate::userdata::full_disk::limit_file_size(Some(0));
-        assert!(crate::userdata::save_history(row()).is_err());
-        let told = save_waiting_history(&cfg).unwrap();
-        crate::userdata::full_disk::limit_file_size(None);
-        assert!(
-            told.starts_with("Bolo could not save 1 dictation to History")
-                && told.ends_with("Its text is not kept after Bolo quits."),
-            "{told}"
-        );
-
-        assert_eq!(save_waiting_history(&cfg), None);
-        let texts: Vec<_> = crate::userdata::read_history(10)
-            .iter()
-            .map(|row| row["text"].as_str().unwrap().to_string())
-            .collect();
-        assert_eq!(texts, ["Spoken on a full disk."]);
-        std::fs::remove_dir_all(home).unwrap();
     }
 
     /// Daemon state with a live event hub, as `run` builds it.

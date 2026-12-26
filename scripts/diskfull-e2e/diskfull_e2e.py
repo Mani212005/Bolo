@@ -4,8 +4,8 @@
 Runs the real daemon with its data dir (~/.local/share/bolo) on a tiny tmpfs, fills
 the disk with filler files, dictates, frees space and dictates again, then checks what
 a user must be able to count on: the text still reaches the paste, the history is
-never corrupted, no recording is left cut off under its final name, words the disk
-refused go to History once there is space, and the user is told.
+never corrupted, no recording is left cut off under its final name, the speech
+checkpoint catches up once there is space, and the user is told.
 
 Everything is synthetic and private. The tmpfs is mounted inside an unprivileged user
 and mount namespace (no root, no docker; nothing outside a scratch HOME is written).
@@ -18,10 +18,8 @@ touched.
     cargo build
     python3 scripts/diskfull-e2e/diskfull_e2e.py --bolo target/debug/bolo [SCENARIO...]
 
-Scenarios (all by default): default, history, checkpoint, loop. `notice` keeps a
-dashboard with the save notice up for a look (--hold seconds; touch the printed
-file to free space and dictate again). Needs pulseaudio, paplay, dbus-run-session,
-python3-dbus and python3-gi, and unprivileged user namespaces.
+Scenarios (both by default): history, checkpoint. Needs pulseaudio, paplay,
+dbus-run-session, python3-dbus and python3-gi, and unprivileged user namespaces.
 """
 import argparse
 import json
@@ -36,7 +34,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
 import wave
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -299,8 +296,8 @@ class Rig:
         return self.wait_phase("idle", 30)
 
     # --- the disk -------------------------------------------------------------
-    def fill(self, leave=0):
-        """Writes filler until the disk refuses, then frees `leave` bytes."""
+    def fill(self):
+        """Writes filler until the disk refuses."""
         self.fillers += 1
         path = os.path.join(self.data, f"filler-{self.fillers}.bin")
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -311,8 +308,6 @@ class Rig:
             pass
         finally:
             os.close(fd)
-        if leave:
-            os.truncate(path, max(0, os.path.getsize(path) - leave))
 
     def free(self):
         for name in os.listdir(self.data):
@@ -339,14 +334,6 @@ class Rig:
 
     def texts(self):
         return [row.get("text") for _, row in self.history_lines()[1] if row]
-
-    def poll(self):
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/poll?history_rev=",
-                                        timeout=5) as r:
-                return json.loads(r.read())
-        except Exception as e:  # noqa: BLE001
-            return {"error": str(e)}
 
     def recordings(self):
         """[(name, size, data bytes the header declares or None)]"""
@@ -393,7 +380,6 @@ class Rig:
             print(f"  recordings/{name}: {size} bytes, {state}")
         for name, size in self.checkpoints():
             print(f"  recovery/{name}: {size} bytes ({size / 32000:.2f}s of speech)")
-        print(f"  dashboard notices: {self.poll().get('save_notices', '(daemon not running)')}")
 
 
 class Checks:
@@ -421,19 +407,10 @@ class Checks:
             left = os.listdir(tmp) if os.path.isdir(tmp) else []
             self.expect(not left, f"temp files left behind: {left}")
 
-    def once_in_order(self, rig, said):
-        texts = rig.texts()
-        for text in said:
-            self.expect(texts.count(text) == 1, f"{text!r} is in the history {texts.count(text)} times")
-        order = [t for t in texts if t in said]
-        self.expect(order == [t for t in said if t in order], f"history out of order: {order}")
-
     def told(self, rig):
         notes = rig.notifications()
-        self.expect(any(n.startswith("Your disk is full") for n in notes),
+        self.expect(any(n.startswith("Your disk was full") for n in notes),
                     "the user was never told the disk was full")
-        self.expect(any(n.startswith(("Your disk is almost full", "Your disk is full.")) for n in notes),
-                    "the user was never warned as a take started")
 
     def report(self):
         print(f"\n{self.name}: {'PASS' if not self.problems else 'FAIL'}")
@@ -467,39 +444,10 @@ def keep_tmp_off_disk(rig):
     os.symlink(roomy, os.path.join(rig.data, "tmp"))
 
 
-def scenario_default(rig):
-    """The default setup: dictate on a full disk, free space, dictate again."""
-    c = Checks("default: dictating on a full disk")
-    rig.start()
-    rig.dictate("Spoken before the disk filled.")
-    rig.fill()
-    print(f"\nfilled the disk: {rig.df()}")
-    rig.dictate("Spoken on a full disk.")
-    rig.show("after dictating on the full disk")
-    c.intact(rig)
-    c.expect("Spoken on a full disk." in rig.pasted(), "the words spoken on the full disk were not pasted")
-    rig.free()
-    rig.dictate("Spoken once space was back.")
-    rig.show("after freeing space and dictating again")
-    said = ["Spoken before the disk filled.", "Spoken on a full disk.", "Spoken once space was back."]
-    c.once_in_order(rig, said)
-    rig.quit()
-    rig.say("Recovered speech from a checkpoint.")
-    rig.start()
-    rig.wait_count(r"\[recovery\] dictations=", 1, 10)
-    time.sleep(1)
-    rig.show("after restarting Bolo (recovery pass)")
-    c.intact(rig, final=True)
-    c.once_in_order(rig, said)
-    c.expect("Recovered speech from a checkpoint." not in rig.texts(),
-             "recovery added a second row for a saved dictation")
-    c.told(rig)
-    return c.report()
-
-
 def scenario_history(rig):
-    """(a) The history row meets the full disk part way through a page."""
-    c = Checks("history: a row cut short by a full disk")
+    """(a), (b) The history row meets the full disk part way through a page,
+    and the recording does not fit."""
+    c = Checks("history: a row and a recording cut short by a full disk")
     keep_tmp_off_disk(rig)
     seed_history(rig, 120)
     rig.start()
@@ -513,9 +461,8 @@ def scenario_history(rig):
     rig.dictate("Spoken once space was back.")
     rig.show("after freeing space and dictating again")
     c.intact(rig, final=True)
-    c.once_in_order(rig, ["Spoken on a full disk.", "Spoken once space was back."])
-    dashboard = [str(r.get("text")) for r in rig.poll().get("history", [])]
-    c.expect("Spoken once space was back." in dashboard, "the dashboard does not show the next dictation")
+    c.expect(rig.texts().count("Spoken once space was back.") == 1,
+             "the dictation after space came back is not in the history once")
     c.told(rig)
     return c.report()
 
@@ -550,65 +497,7 @@ def scenario_checkpoint(rig):
     return c.report()
 
 
-def scenario_loop(rig, takes=10, leave=0):
-    """The verification loop: dictate on and on as the disk fills, free space,
-    dictate again, restart."""
-    c = Checks(f"loop: {takes} dictations into a full disk")
-    seed_history(rig, 400)
-    rig.start()
-    said = []
-    for i in range(1, takes + 1):
-        text = f"Loop dictation number {i}."
-        rig.dictate(text, seconds=2.5)
-        said.append(text)
-        c.intact(rig)
-        c.expect(text in rig.pasted(), f"{text!r} was not pasted")
-        if i == 1:
-            rig.fill(leave=leave)
-            print(f"\nfilled the disk: {rig.df()}")
-    rig.show(f"after {takes} dictations")
-    rig.free()
-    rig.dictate("Loop dictation once space was back.")
-    said.append("Loop dictation once space was back.")
-    rig.show("after freeing space and dictating again")
-    notices = rig.poll().get("save_notices", [])
-    c.expect(not [n for n in notices if "when you last dictated" in n],
-             f"the dashboard still says the last dictation was not saved: {notices}")
-    rig.quit()
-    rig.say("Recovered speech from a checkpoint.")
-    rig.start()
-    rig.wait_count(r"\[recovery\] dictations=", 1, 15)
-    time.sleep(1)
-    rig.show("after restarting Bolo (recovery pass)")
-    c.intact(rig, final=True)
-    c.once_in_order(rig, said)
-    c.expect("Recovered speech from a checkpoint." not in rig.texts(),
-             "recovery added a second row for a saved dictation")
-    c.told(rig)
-    return c.report()
-
-
-def scenario_notice(rig, hold):
-    """Keeps a dashboard up with the save notice showing, for a look."""
-    seed_history(rig, 120)
-    rig.start()
-    rig.fill()
-    rig.dictate("Spoken on a full disk.")
-    trigger = os.path.join(rig.home, "free-now")
-    print(f"\nDASHBOARD http://127.0.0.1:{rig.port}/ for {hold:.0f}s; touch {trigger} to free space",
-          flush=True)
-    end = time.time() + hold
-    while time.time() < end:
-        if os.path.exists(trigger):
-            os.remove(trigger)
-            rig.free()
-            rig.dictate("Spoken once space was back.")
-            print("freed space and dictated again", flush=True)
-        time.sleep(0.5)
-    return True
-
-
-SCENARIOS = ["default", "history", "checkpoint", "loop"]
+SCENARIOS = ["history", "checkpoint"]
 
 
 def inside(args):
@@ -617,12 +506,7 @@ def inside(args):
     rig.start_desktop()
     try:
         name = args.scenarios[0]
-        if name == "notice":
-            return scenario_notice(rig, args.hold)
-        if name == "loop":
-            return scenario_loop(rig, args.takes)
-        return {"default": scenario_default, "history": scenario_history,
-                "checkpoint": scenario_checkpoint}[name](rig)
+        return {"history": scenario_history, "checkpoint": scenario_checkpoint}[name](rig)
     finally:
         rig.quit()
         if args.log:
@@ -636,8 +520,7 @@ def run_one(args, name):
     data = os.path.join(home, ".local", "share", "bolo")
     os.makedirs(data)
     inner = [sys.executable, os.path.abspath(__file__), "--inside", "--home", home,
-             "--bolo", os.path.abspath(args.bolo), "--hold", str(args.hold),
-             "--takes", str(args.takes)] + (["--log"] if args.log else []) + [name]
+             "--bolo", os.path.abspath(args.bolo)] + (["--log"] if args.log else []) + [name]
     script = (f"mount -t tmpfs -o size={args.size},mode=0700 tmpfs '{data}' && "
               "exec unshare --user --map-user=$OUTER_UID --map-group=$OUTER_GID "
               "dbus-run-session -- \"$@\"")
@@ -652,16 +535,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--bolo", required=True, help="the bolo binary to test")
     ap.add_argument("--size", default="1m", help="size of the tiny disk (default 1m)")
-    ap.add_argument("--takes", type=int, default=10, help="dictations in the loop")
-    ap.add_argument("--hold", type=float, default=300, help="seconds `notice` keeps the dashboard up")
     ap.add_argument("--scratch", default="/tmp", help="where scratch HOMEs go (short: the socket path is limited)")
     ap.add_argument("--log", action="store_true", help="print the daemon log after each scenario")
     ap.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--home", help=argparse.SUPPRESS)
     ap.add_argument("scenarios", nargs="*", metavar="SCENARIO",
-                    help=f"any of {', '.join(SCENARIOS + ['notice'])} (default: all but notice)")
+                    help=f"any of {', '.join(SCENARIOS)} (default: all)")
     args = ap.parse_args()
-    unknown = [s for s in args.scenarios if s not in SCENARIOS + ["notice"]]
+    unknown = [s for s in args.scenarios if s not in SCENARIOS]
     if unknown:
         ap.error(f"unknown scenario: {', '.join(unknown)}")
     if args.inside:

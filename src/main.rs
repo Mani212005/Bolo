@@ -4,7 +4,6 @@ mod config_edit;
 mod cursor;
 mod daemon;
 mod daemon_log;
-mod disk;
 mod enhance;
 mod events;
 mod format;

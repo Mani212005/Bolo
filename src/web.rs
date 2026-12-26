@@ -555,11 +555,7 @@ pub(crate) fn route(
     }
     if method == "POST" && clean_path == "/api/toggle" {
         let status = match crate::daemon::toggle(shared, start_tx, pipeline_tx, cfg)? {
-            Toggle::Started => {
-                crate::daemon::warn_if_disk_low(cfg);
-                "recording"
-            }
-            Toggle::Debounced => "recording",
+            Toggle::Started | Toggle::Debounced => "recording",
             Toggle::Stopping => "stopping",
             Toggle::Finishing | Toggle::Busy => "processing",
         };
@@ -702,10 +698,8 @@ pub(crate) fn route(
     if method == "POST" && clean_path == "/api/restart" {
         // Reply first; the restart tears this process down.
         let config_path = config_path.to_path_buf();
-        let cfg = cfg.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
-            crate::daemon::save_waiting_history(&cfg);
             let managed = std::process::Command::new("systemctl")
                 .args(["--user", "restart", "bolo.service"])
                 .status()
@@ -938,9 +932,6 @@ fn poll(
         "pill_style": doc.str_at(&["pill", "style"], PillConfig::default().style.as_str()),
         "pill_show_when_idle": doc.bool_at(&["pill", "show_when_idle"], true),
         "history_rev": history_rev,
-        // The page re-renders both notices from every poll.
-        "permission_problems": crate::hotkey::permission_problems(doc.bool_at(&["vision", "enabled"], true)),
-        "save_notices": crate::disk::notices(),
     });
     if let Some(history) = history {
         out["history"] = Value::Array(history);
@@ -991,7 +982,6 @@ fn state(config_path: &Path, shared: &Arc<Mutex<Shared>>) -> anyhow::Result<Valu
         // Only macOS has a pill renderer so far.
         "pill_supported": cfg!(target_os = "macos"),
         "permission_problems": crate::hotkey::permission_problems(doc.bool_at(&["vision", "enabled"], true)),
-        "save_notices": crate::disk::notices(),
         "jev_timeout_ms": doc.int_at(
             &["formatting", "jev", "timeout_ms"],
             crate::jev::DEFAULT_TIMEOUT_MS as i64,
@@ -1742,17 +1732,6 @@ mod tests {
                 body.len()
             ),
         )
-    }
-
-    #[test]
-    fn every_poll_carries_the_notices_the_page_renders_from_it() {
-        let port = spawn_dashboard(scratch_config("poll-notices"));
-        let (head, body) = lib_get(port, "/api/poll?history_rev=");
-        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-        let poll: Value = serde_json::from_str(&body).unwrap();
-        // An absent list hides the notice the full state showed a second before.
-        assert!(poll["permission_problems"].is_array(), "{body}");
-        assert!(poll["save_notices"].is_array(), "{body}");
     }
 
     #[test]

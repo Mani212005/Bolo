@@ -189,17 +189,17 @@ fn ensure_venv() -> anyhow::Result<PathBuf> {
     Ok(python)
 }
 
-/// The real sidecar: fw_server.py in the private venv. Its source is passed
-/// with `-c` rather than written to the data dir first, so Bolo still starts
-/// and transcribes when the disk is full.
+/// The real sidecar: fw_server.py in the private venv.
 fn venv_launcher(model: String, threads: usize) -> Launcher {
     Box::new(move || {
         let python = ensure_venv()?;
+        let script = crate::userdata::data_dir().join("fw_server.py");
+        std::fs::write(&script, include_str!("fw_server.py"))
+            .with_context(|| format!("cannot write {}", script.display()))?;
         eprintln!("[fw] starting sidecar model={model} threads={threads}");
         let mut command = Command::new(python);
         command
-            .arg("-c")
-            .arg(include_str!("fw_server.py"))
+            .arg(&script)
             .arg(&model)
             .arg(threads.to_string())
             // Keep faster-whisper's own model downloads out of snap-polluted
@@ -312,33 +312,11 @@ impl Drop for Inner {
 
 static REQ_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Where the sidecar's audio may go, in order: Bolo's private temp dir, then
-/// an owner-only dir in the user's runtime dir (memory-backed on Linux), so a
-/// full data disk does not stop transcription. Never the shared system temp
-/// dir, where other local users could read the dictation.
-fn temp_wav_dirs() -> Vec<PathBuf> {
-    let mut dirs = vec![crate::userdata::private_tmp_dir()];
-    if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
-        dirs.push(PathBuf::from(run).join("bolo"));
-    }
-    dirs
-}
-
-/// Writes the sidecar's audio to the first of `dirs` that takes all of it. A
-/// write cut short (a full disk) leaves no file behind.
-fn write_temp_wav(dirs: &[PathBuf], wav_bytes: &[u8]) -> anyhow::Result<PathBuf> {
-    let mut failures = Vec::new();
-    for dir in dirs {
-        let path = temp_wav_path_in(dir);
-        match crate::userdata::write_private_file(&path, wav_bytes) {
-            Ok(()) => return Ok(path),
-            Err(e) => {
-                let _ = std::fs::remove_file(&path);
-                failures.push(format!("cannot write {}: {e}", path.display()));
-            }
-        }
-    }
-    Err(anyhow!(failures.join("; ")))
+/// A fresh path for the audio the sidecar reads, in Bolo's owner-only temp
+/// directory: the shared system temp directory would let other local users
+/// read the dictation.
+pub(crate) fn generate_temp_wav_path() -> PathBuf {
+    temp_wav_path_in(&crate::userdata::private_tmp_dir())
 }
 
 pub(crate) fn temp_wav_path_in(dir: &std::path::Path) -> PathBuf {
@@ -360,7 +338,9 @@ impl SttProvider for FasterWhisperStt {
     async fn transcribe(&self, wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
         let audio_s = (wav_bytes.len().saturating_sub(44)) as f64
             / (2.0 * crate::config::PIPELINE_SAMPLE_RATE as f64);
-        let wav_path = write_temp_wav(&temp_wav_dirs(), wav_bytes)?;
+        let wav_path = generate_temp_wav_path();
+        crate::userdata::write_private_file(&wav_path, wav_bytes)
+            .with_context(|| format!("cannot write {}", wav_path.display()))?;
         let inner = Arc::clone(&self.inner);
         let t0 = Instant::now();
         let wav_path_str = wav_path.to_string_lossy().to_string();
@@ -603,54 +583,13 @@ mod tests {
 
     #[test]
     fn sidecar_audio_is_not_in_the_shared_temp_dir() {
-        let dirs = temp_wav_dirs();
-        assert_eq!(dirs[0], crate::userdata::private_tmp_dir());
-        assert!(crate::userdata::private_tmp_dir().starts_with(crate::userdata::data_dir()));
-        for dir in &dirs[1..] {
-            let run = std::env::var_os("XDG_RUNTIME_DIR").unwrap();
-            assert!(
-                dir.starts_with(run),
-                "sidecar audio may go to {}",
-                dir.display()
-            );
-        }
-    }
-
-    fn generate_temp_wav_path() -> PathBuf {
-        temp_wav_path_in(&crate::userdata::private_tmp_dir())
-    }
-
-    #[test]
-    fn sidecar_audio_goes_to_the_next_private_dir_when_the_first_is_full() {
-        const TEST: &str = "stt::fasterwhisper::tests::sidecar_audio_goes_to_the_next_private_dir_when_the_first_is_full";
-        if crate::userdata::full_disk::ran_in_child(TEST) {
-            return;
-        }
-        let root = std::env::temp_dir().join(format!("bolo-fw-full-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let (full, roomy) = (root.join("full"), root.join("roomy"));
-        let wav = vec![7u8; 4000];
-
-        // The data disk is full: nothing fits in Bolo's temp dir, and the
-        // cut-off file is removed.
-        crate::userdata::full_disk::limit_file_size(Some(1000));
-        let err = write_temp_wav(std::slice::from_ref(&full), &wav).unwrap_err();
-        crate::userdata::full_disk::limit_file_size(None);
-        assert!(err.to_string().contains("cannot write"), "{err:#}");
-        assert_eq!(std::fs::read_dir(&full).unwrap().count(), 0);
-
-        // The runtime dir still has room. (A file stands in for the full
-        // dir: no file can be written under it.)
-        std::fs::write(root.join("blocked"), b"").unwrap();
-        let path = write_temp_wav(&[root.join("blocked"), roomy.clone()], &wav).unwrap();
-        assert!(path.starts_with(&roomy));
-        assert_eq!(std::fs::read(&path).unwrap(), wav);
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&roomy).unwrap().permissions().mode() & 0o777,
-            0o700
+        let path = generate_temp_wav_path();
+        assert!(
+            path.starts_with(crate::userdata::private_tmp_dir()),
+            "sidecar audio goes to {}",
+            path.display()
         );
-        std::fs::remove_dir_all(root).unwrap();
+        assert!(crate::userdata::private_tmp_dir().starts_with(crate::userdata::data_dir()));
     }
 
     #[test]
