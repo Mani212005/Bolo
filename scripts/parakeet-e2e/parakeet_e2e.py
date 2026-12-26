@@ -249,6 +249,7 @@ def check_dictations(args, check, work):
             self.command("toggle")
             self.wait(lambda: len(self.rows()) > before, 60, "the text")
             self.wait(lambda: self.saw(phase="idle"), 10, "the end")
+            print(f"  wrote: {self.rows()[-1]}", flush=True)
             return self.rows()[-1], self.log()[logged:]
 
     daemon = Scratch(args.bolo, stub_paste=True)

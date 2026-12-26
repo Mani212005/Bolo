@@ -27,11 +27,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Build the helper
-        run: |
-          swift --version
-          time scripts/build-parakeet.sh target/debug
-          ls -l target/debug/bolo-parakeet
       - name: Cache Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -44,6 +39,11 @@ jobs:
           key: ${{ runner.os }}-ort-${{ hashFiles('Cargo.lock') }}
       - name: Build Bolo
         run: cargo build --locked
+      - name: Build the helper
+        run: |
+          swift --version
+          time scripts/build-parakeet.sh target/debug
+          ls -l target/debug/bolo-parakeet
       - name: Cache the speech models
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

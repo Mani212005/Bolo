@@ -69,7 +69,8 @@ fn ensure_in(
     }
     std::fs::create_dir_all(dir)?;
     let mut done = total - missing.iter().map(|file| file.size).sum::<u64>();
-    progress(done * 100 / total);
+    let mut shown = done * 100 / total;
+    progress(shown);
     anyhow::ensure!(
         free_space(dir)? >= room,
         "the disk has less than {} GB of free space",
@@ -95,7 +96,11 @@ fn ensure_in(
             while let Some(chunk) = answer.chunk().await? {
                 out.write_all(&chunk)?;
                 done += chunk.len() as u64;
-                progress((done * 100 / total).min(100));
+                let percent = (done * 100 / total).min(100);
+                if percent > shown {
+                    shown = percent;
+                    progress(shown);
+                }
             }
             anyhow::ensure!(
                 sha256(&partial)? == file.sha256,
