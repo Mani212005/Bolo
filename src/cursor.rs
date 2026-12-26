@@ -12,7 +12,7 @@ use crate::daemon::Phase;
 use crate::events::{Event, EventHub};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -108,8 +108,31 @@ pub struct Cursor {
 struct State {
     /// The words are, or were a moment ago, at the cursor.
     at_cursor: AtomicBool,
-    /// They are there now, in the field the dictation began in.
-    joins: AtomicBool,
+    /// Low bit permits a paste. Higher bits identify the last invalidation.
+    paste: AtomicU64,
+}
+
+impl State {
+    fn snapshot(&self) -> u64 {
+        self.paste.load(Ordering::SeqCst)
+    }
+
+    fn invalidate(&self) {
+        self.paste
+            .update(Ordering::SeqCst, Ordering::SeqCst, |old| {
+                (old & !1).wrapping_add(2)
+            });
+    }
+
+    fn publish(&self, before: u64, joins: bool) {
+        // An invalidated answer must never become visible, even briefly.
+        let _ = self.paste.compare_exchange(
+            before,
+            (before & !1) | u64::from(joins),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
 }
 
 impl Cursor {
@@ -159,7 +182,7 @@ impl Cursor {
 
     pub fn phase(&self, phase: Phase) {
         if !matches!(phase, Phase::Recording | Phase::Paused) {
-            self.state.joins.store(false, Ordering::SeqCst);
+            self.state.invalidate();
         }
         if phase == Phase::Idle {
             self.send(Msg::End);
@@ -169,15 +192,16 @@ impl Cursor {
     /// The user pressed a key, clicked or scrolled. Runs at every key press.
     pub fn moved(&self) {
         if self.state.at_cursor.load(Ordering::Relaxed) {
-            self.state.joins.store(false, Ordering::SeqCst);
             self.send(Msg::Moved);
         }
+        // The first lookup can still be in flight before at_cursor is set.
+        self.state.invalidate();
     }
 
     /// Whether what the user pastes now belongs among the words: they are at
     /// the cursor, in the field the dictation began in.
     pub fn takes_paste(&self) -> bool {
-        self.state.joins.load(Ordering::SeqCst)
+        self.state.snapshot() & 1 != 0
     }
 
     /// The final text is about to be pasted. True when the words were at the
@@ -201,7 +225,7 @@ impl<E: Eyes> Follower<E> {
                 Ok(Msg::Begin) => {
                     self.eyes.begin();
                     self.follow(rx);
-                    self.state.joins.store(false, Ordering::SeqCst);
+                    self.state.invalidate();
                     self.state.at_cursor.store(false, Ordering::SeqCst);
                 }
                 Ok(Msg::Quit(done)) => self.leave(&done),
@@ -222,6 +246,7 @@ impl<E: Eyes> Follower<E> {
         let mut no = String::new();
         loop {
             let asked = Instant::now();
+            let before = self.state.snapshot();
             let answer = self.eyes.look();
             if let Err(why) = &answer {
                 if *why != no {
@@ -238,9 +263,7 @@ impl<E: Eyes> Follower<E> {
                     found = true;
                     self.state.at_cursor.store(true, Ordering::SeqCst);
                 }
-                self.state
-                    .joins
-                    .store(began && place != Place::Pill, Ordering::SeqCst);
+                self.state.publish(before, began && place != Place::Pill);
                 self.show(&mut shown, place);
                 next = rx.recv_timeout(EVERY.max(took * SHARE));
             }
@@ -250,7 +273,7 @@ impl<E: Eyes> Follower<E> {
                     Ok(Msg::Words) if !found => return,
                     Ok(Msg::Words) => break,
                     Ok(Msg::Moved) => {
-                        self.state.joins.store(false, Ordering::SeqCst);
+                        self.state.invalidate();
                         self.show(&mut shown, Place::Moving);
                         next = rx.recv_timeout(REST);
                     }
@@ -393,6 +416,25 @@ mod tests {
         assert!(cursor.takes_paste());
         cursor.phase(Phase::Processing);
         assert!(!cursor.takes_paste(), "the recording is over");
+    }
+
+    #[test]
+    fn movement_after_the_queue_check_rejects_the_old_answer() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let cursor = Cursor {
+            tx: Some(tx),
+            state: Arc::default(),
+        };
+        cursor.state.at_cursor.store(true, Ordering::SeqCst);
+        let before = cursor.state.snapshot();
+        assert!(rx.try_recv().is_err());
+        cursor.moved();
+        // Publish before the follower can consume Moved or correct its answer.
+        cursor.state.publish(before, true);
+        assert!(!cursor.takes_paste());
+        assert!(matches!(rx.try_recv(), Ok(Msg::Moved)));
+        cursor.state.publish(cursor.state.snapshot(), true);
+        assert!(cursor.takes_paste());
     }
 
     #[test]
