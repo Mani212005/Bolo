@@ -84,53 +84,14 @@ pub fn save_recording_wav(id: &str, wav_bytes: &[u8]) -> std::io::Result<PathBuf
 }
 
 fn save_recording_wav_in(dir: &Path, id: &str, wav_bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
     let path = dir.join(format!("{id}.wav"));
-    replace_private_file(&path, wav_bytes)?;
-    Ok(path)
-}
-
-/// Writes `bytes` to `path` as an owner-only (0600) file in an owner-only
-/// directory, all or nothing: they go to a temporary file beside it, renamed
-/// over `path` only once they are all on disk. A failed write (a full disk)
-/// leaves `path` as it was and removes the temporary file.
-fn replace_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    replace_private_file_via(path, |mut file| file.write_all(bytes))
-}
-
-fn replace_private_file_via(
-    path: &Path,
-    write: impl FnOnce(&File) -> io::Result<()>,
-) -> io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("not a file path: {}", path.display()),
-        ));
-    };
     ensure_private_dir(dir)?;
-    let temp = dir.join(format!(
-        ".{}.{}-{}.partial",
-        name.to_string_lossy(),
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let written = (|| {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
-        write(&file)?;
-        file.sync_all()?;
-        fs::rename(&temp, path)
-    })();
-    if written.is_err() {
-        let _ = remove_if_present(&temp);
-    }
-    written
+    // All or nothing: a full disk never leaves a cut-off recording under its name.
+    crate::saving::replace(&path, wav_bytes)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -167,39 +128,48 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// A writer that gets `room` bytes onto the disk, then finds it full.
-    fn write_until_full(mut file: &File, bytes: &[u8], room: usize) -> io::Result<()> {
-        file.write_all(&bytes[..room])?;
-        Err(io::Error::from_raw_os_error(libc::ENOSPC))
-    }
-
     #[test]
     fn a_recording_cut_short_by_a_full_disk_leaves_no_file_behind() {
+        const CHILD: &str = "BOLO_TEST_FULL_DISK_CHILD";
+        const TEST: &str =
+            "userdata::tests::a_recording_cut_short_by_a_full_disk_leaves_no_file_behind";
+        if std::env::var_os(CHILD).is_none() {
+            // The file size limit below is per process: run in a child.
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&out.stdout).to_string()
+                + &String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
         let root = std::env::temp_dir().join(format!("bolo-full-rec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("recordings");
-        let path = dir.join("rec_1.wav");
-        let wav = vec![7u8; 4000];
-
-        let err =
-            replace_private_file_via(&path, |file| write_until_full(file, &wav, 1000)).unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
+        let earlier = save_recording_wav_in(&dir, "rec_1", &[1u8; 500]).unwrap();
+        // No file may grow past 1000 bytes, as on a disk with that much room.
+        // SAFETY: plain libc calls on a valid, owned rlimit value.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let mut limit = std::mem::zeroed::<libc::rlimit>();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
+            limit.rlim_cur = 1000;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+        assert!(save_recording_wav_in(&dir, "rec_2", &[7u8; 4000]).is_err());
+        assert!(save_recording_wav_in(&dir, "rec_1", &[7u8; 4000]).is_err());
         assert!(
-            !path.exists(),
-            "no truncated recording under its final name"
+            !dir.join("rec_2.wav").exists(),
+            "a cut-off recording was left"
         );
+        assert_eq!(std::fs::read(&earlier).unwrap(), [1u8; 500]);
         assert_eq!(
             std::fs::read_dir(&dir).unwrap().count(),
-            0,
-            "no temp file left"
+            1,
+            "a temp file was left"
         );
-
-        // An earlier recording under that name is kept whole.
-        save_recording_wav_in(&dir, "rec_1", &wav).unwrap();
-        replace_private_file_via(&path, |file| write_until_full(file, &[1u8; 4000], 10))
-            .unwrap_err();
-        assert_eq!(std::fs::read(&path).unwrap(), wav);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
 

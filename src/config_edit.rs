@@ -74,7 +74,7 @@ impl ConfigDoc {
     /// Writes the settings, unless Bolo could not start with them.
     pub fn save(&self) -> anyhow::Result<()> {
         self.check()?;
-        crate::saving::replace(&self.path, &self.doc.to_string())
+        crate::saving::replace(&self.path, self.doc.to_string())
             .with_context(|| format!("cannot write {}", self.path.display()))
     }
 }
