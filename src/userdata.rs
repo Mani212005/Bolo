@@ -1138,6 +1138,10 @@ mod history_row_tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "macOS does not apply RLIMIT_FSIZE to O_APPEND writes, so the full disk cannot be faked"
+    )]
     fn a_row_cut_short_by_a_full_disk_never_hides_the_next_one() {
         const TEST: &str =
             "userdata::history_row_tests::a_row_cut_short_by_a_full_disk_never_hides_the_next_one";
@@ -1257,6 +1261,10 @@ mod history_row_tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "macOS does not apply RLIMIT_FSIZE to O_APPEND writes, so the full disk cannot be faked"
+    )]
     fn a_row_a_full_disk_refused_goes_in_with_the_next_one() {
         const TEST: &str =
             "userdata::history_row_tests::a_row_a_full_disk_refused_goes_in_with_the_next_one";
@@ -1308,6 +1316,10 @@ mod history_row_tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "macOS does not apply RLIMIT_FSIZE to O_APPEND writes, so the full disk cannot be faked"
+    )]
     fn rows_a_full_disk_refused_go_in_on_quit_once_space_is_back() {
         const TEST: &str =
             "userdata::history_row_tests::rows_a_full_disk_refused_go_in_on_quit_once_space_is_back";
@@ -1353,6 +1365,10 @@ mod history_row_tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "macOS does not apply RLIMIT_FSIZE to O_APPEND writes, so the full disk cannot be faked"
+    )]
     fn rows_waiting_on_a_full_disk_do_not_come_back_after_clearing_history() {
         const TEST: &str = "userdata::history_row_tests::rows_waiting_on_a_full_disk_do_not_come_back_after_clearing_history";
         if full_disk::ran_in_child(TEST) {

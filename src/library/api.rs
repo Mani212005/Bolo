@@ -779,7 +779,15 @@ pub(crate) mod tests {
         // machine uses a different prompt ID.
         fs::write(&linux, lines.concat() + &lines[0]).unwrap();
         fs::write(&spare, &lines[0]).unwrap();
-        fs::write(imports.join("unreadable.jsonl"), [0xff]).unwrap();
+        // An import Bolo may not open. (Bytes that are not UTF-8 no longer
+        // make one unreadable: each line is decoded on its own.)
+        let unreadable = imports.join("unreadable.jsonl");
+        fs::write(&unreadable, &lines[2]).unwrap();
+        fs::set_permissions(
+            &unreadable,
+            std::os::unix::fs::PermissionsExt::from_mode(0o000),
+        )
+        .unwrap();
         fs::write(imports.join("upload.part"), &lines[1]).unwrap();
         std::os::unix::fs::symlink(&spare, imports.join("linked.jsonl")).unwrap();
         post(&lib, "/focus", json!({"on": true}));
