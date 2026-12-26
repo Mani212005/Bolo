@@ -89,6 +89,28 @@ const checks = {
     expect(!el("vocabChips").textContent.includes("Priya"), "a word that is not saved is shown");
     expect(el("newVocabInput").value === "Priya", "the word has to be typed again");
   },
+  async spelling_edits_preserve_other_words_and_new_input(expect) {
+    fake.files.vocab += "\nPriya";
+    el("vocabChips").querySelector(".chip-edit").click();
+    expect(el("newVocabInput").value === "Groq", "the chip did not open for editing");
+    el("newVocabInput").value = "Groq = grok";
+    el("addVocabBtn").click();
+    el("newVocabInput").value = "Next";
+    await wait(500);
+    expect(fake.files.vocab === "Groq = grok\nClaude\nPriya", "lost a spelling or another word");
+    expect(el("newVocabInput").value === "Next", "the next word was erased");
+  },
+  async concurrent_spellings_are_not_overwritten(expect) {
+    fake.files.vocab = "Groq = rock\nClaude";
+    el("newVocabInput").value = "Groq = grok";
+    for (let attempt = 0; attempt < 2; attempt++) {
+      el("addVocabBtn").click();
+      await wait(500);
+      expect(fake.files.vocab === "Groq = rock\nClaude", "overwrote the other spelling");
+      expect(el("newVocabInput").value === "Groq = grok", "lost the local spelling");
+      expect(/^not saved/i.test(el("toast").textContent), "the conflict was hidden");
+    }
+  },
   async an_older_page_keeps_words_added_elsewhere(expect) {
     fake.files.vocab = "Groq\nClaude\nVercel";
     el("newVocabInput").value = "Priya";
