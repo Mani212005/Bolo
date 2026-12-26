@@ -14,7 +14,10 @@ pub struct ClipboardSnapshot {
 pub enum RestoreState {
     Idle,
     Snapshotted,
-    Pasted { expected_change_count: Option<i64> },
+    Pasted {
+        expected_change_count: Option<i64>,
+    },
+    #[cfg_attr(target_os = "macos", allow(dead_code))] // the Linux paste uses it
     Restored,
     Skipped,
 }
@@ -65,6 +68,7 @@ impl ClipboardStateMachine {
         }
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))] // the Linux paste uses it
     pub fn should_restore(&self, current_change_count: Option<i64>) -> bool {
         match self.state {
             RestoreState::Pasted {
@@ -77,6 +81,7 @@ impl ClipboardStateMachine {
         }
     }
 
+    #[cfg_attr(target_os = "macos", allow(dead_code))] // the Linux paste uses it
     pub fn record_restored(&mut self) {
         if matches!(self.state, RestoreState::Pasted { .. }) {
             self.state = RestoreState::Restored;

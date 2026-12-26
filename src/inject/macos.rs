@@ -407,8 +407,9 @@ impl MacOsTextInjector {
     ) -> anyhow::Result<PasteOutcome> {
         let text = text.to_owned();
         let images = images.to_vec();
-        let restore_clipboard = self.restore_clipboard;
-        let restore_delay_ms = self.restore_delay_ms;
+        let restore_after = self
+            .restore_clipboard
+            .then(|| Duration::from_millis(self.restore_delay_ms));
         let terminal = self.terminal.clone();
         let predetected_app = active_app.map(|a| (a.bundle_id.clone(), a.name.clone()));
 
@@ -416,8 +417,7 @@ impl MacOsTextInjector {
             inject_macos_blocking_with_app(
                 &text,
                 &images,
-                restore_clipboard,
-                restore_delay_ms,
+                restore_after,
                 &terminal,
                 predetected_app,
                 target,
@@ -618,8 +618,7 @@ pub fn inject_macos_blocking(
     inject_macos_blocking_with_app(
         text,
         images,
-        restore_clipboard,
-        restore_delay_ms,
+        restore_clipboard.then(|| Duration::from_millis(restore_delay_ms)),
         terminal_cfg,
         None,
         Focus::now(),
@@ -820,8 +819,7 @@ fn whole_paste(text: &str, images: &[PathBuf], target: Target) -> Option<Paste> 
 fn inject_macos_blocking_with_app(
     text: &str,
     images: &[PathBuf],
-    restore_clipboard: bool,
-    restore_delay_ms: u64,
+    restore_after: Option<Duration>,
     terminal_cfg: &TerminalPasteConfig,
     predetected_app: Option<(Option<String>, Option<String>)>,
     focus: Option<Focus>,
@@ -841,7 +839,7 @@ fn inject_macos_blocking_with_app(
     }
 
     let mut sm = restore::ClipboardStateMachine::new();
-    if restore_clipboard {
+    if restore_after.is_some() {
         let mut waiting = WAITING.lock().unwrap();
         sm.record_snapshot(restore::Waiting::users(
             &mut waiting,
@@ -907,7 +905,7 @@ fn inject_macos_blocking_with_app(
 
     // The user's clipboard comes back once the app has read the words, unless
     // the user or another dictation has changed it. Nobody waits for that.
-    let least = Duration::from_millis(restore_delay_ms);
+    let least = restore_after.unwrap_or_default();
     std::thread::spawn(move || {
         let started = Instant::now();
         if arrival != Arrival::Seen {
