@@ -46,6 +46,26 @@ pub fn has_words(text: &str) -> bool {
     text.chars().any(char::is_alphanumeric)
 }
 
+/// Whether `text` only says what kind of sound there was, as Whisper does for
+/// noise: "[Music]" or "(knocking)". Words beside such a note make it speech.
+pub fn is_only_notes(text: &str) -> bool {
+    let mut closing = None;
+    let mut notes = false;
+    for c in text.chars() {
+        match (closing, c) {
+            (None, '[') => closing = Some(']'),
+            (None, '(') => closing = Some(')'),
+            (None, _) if c.is_alphanumeric() => return false,
+            (Some(end), _) if c == end => {
+                closing = None;
+                notes = true;
+            }
+            _ => {}
+        }
+    }
+    notes && closing.is_none()
+}
+
 /// Transcribes speech, retrying once when the result has no words or skipped
 /// part of the audio. `None` means even the retry heard no words: the caller
 /// says so instead of pasting a stray ",".
@@ -181,6 +201,29 @@ pub mod tests {
         assert!(!has_words(""));
         assert!(!has_words(" , . - ... \n"));
         assert!(!has_words("- -"));
+    }
+
+    #[test]
+    fn a_note_about_a_sound_is_not_speech() {
+        for note in [
+            "[Music]",
+            "(knocking)",
+            " [ Silence ] ",
+            "[Music] (door closes).",
+        ] {
+            assert!(is_only_notes(note), "{note}");
+        }
+        for speech in [
+            "[Silence] Send it.",
+            "Send it. (laughs)",
+            "Send it.",
+            "Press [Enter] twice",
+            "(unfinished",
+            "",
+            ",",
+        ] {
+            assert!(!is_only_notes(speech), "{speech}");
+        }
     }
 
     #[test]
