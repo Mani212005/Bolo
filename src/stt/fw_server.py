@@ -11,7 +11,9 @@ import json
 import os
 import sys
 import time
+import wave
 
+import numpy as np
 from faster_whisper import WhisperModel
 from faster_whisper.utils import download_model
 
@@ -24,6 +26,14 @@ def is_cached(name):
     except Exception:  # noqa: BLE001 - any miss means a download
         return False
     return os.path.isfile(os.path.join(path, "model.bin"))
+
+
+def samples(wav):
+    """What faster-whisper makes of a file with these bytes. Its own reader needs PyAV,
+    and fails with some versions of it."""
+    with wave.open(io.BytesIO(base64.b64decode(wav))) as w:
+        pcm = w.readframes(w.getnframes())
+    return np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
 
 
 model_name = sys.argv[1]
@@ -43,7 +53,7 @@ for line in sys.stdin:
         req = json.loads(line)
         t0 = time.monotonic()
         segments, _info = model.transcribe(
-            io.BytesIO(base64.b64decode(req["wav"])),
+            samples(req["wav"]),
             language="en",
             beam_size=1,
             initial_prompt=req.get("initial_prompt"),
