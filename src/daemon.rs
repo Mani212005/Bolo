@@ -1311,16 +1311,10 @@ async fn paste(
     };
     // Copy first; even if the chord fails the text is one Ctrl+V away.
     clipboard.inject(text).await?;
-    let waiting = match users {
-        Some((users, after)) => {
-            let id = tokio::task::spawn_blocking(move || give_back::after_words(users)).await?;
-            Some((id, after))
-        }
-        None => None,
-    };
     match chord.await {
         Ok(()) => {
-            if let Some((id, after)) = waiting {
+            if let Some((users, after)) = users {
+                let id = tokio::task::spawn_blocking(move || give_back::after_words(users)).await?;
                 std::thread::spawn(move || {
                     std::thread::sleep(after);
                     give_back::give_back(id);
@@ -1329,9 +1323,7 @@ async fn paste(
             Ok(Injected::new("paste"))
         }
         Err(e) => {
-            if let Some((id, _)) = waiting {
-                give_back::keep_words(id);
-            }
+            give_back::keep_words();
             eprintln!("[inject] paste chord failed ({e:#}); text is on the clipboard");
             Ok(Injected::new("clipboard"))
         }
@@ -3400,7 +3392,8 @@ mod tests {
     }
 
     /// Linux pastes against a scratch clipboard: the files `clip.types` and
-    /// `clip.data` in HOME, behind wl-copy and wl-paste shims.
+    /// `clip.data` in HOME, behind wl-copy, wl-paste and xclip shims that log
+    /// each run to `calls`. `<tool>.fails` in HOME makes that copier fail.
     #[cfg(target_os = "linux")]
     mod give_back {
         use super::*;
@@ -3410,8 +3403,8 @@ mod tests {
         /// The app is busy this long after Ctrl+V before it reads the clipboard.
         const BUSY: Duration = Duration::from_secs(1);
         /// Stands in for `GIVE_BACK_AFTER`, so the tests run in seconds.
-        const GIVE_BACK: Duration = Duration::from_secs(2);
-        const SETTLED: Duration = Duration::from_millis(2500);
+        const GIVE_BACK: Duration = Duration::from_secs(4);
+        const SETTLED: Duration = Duration::from_secs(5);
 
         /// Runs test `name` again in a child whose clipboard holds `users` as
         /// `mime`. Says whether this is that child.
@@ -3422,21 +3415,28 @@ mod tests {
             }
             let home = private_home("give-back");
             let copy = "#!/bin/sh\n\
+                echo wl-copy >> \"$HOME/calls\"\n\
+                [ -e \"$HOME/wl-copy.fails\" ] && exit 1\n\
                 t=\n\
                 while [ $# -gt 0 ]; do [ \"$1\" = --type ] && { t=$2; shift; }; shift; done\n\
                 /bin/cat > \"$HOME/clip.data\"\n\
                 case $t in ''|text/plain*) printf 'text/plain;charset=utf-8\\ntext/plain\\nUTF8_STRING\\n' ;;\n\
                 *) printf '%s\\n' \"$t\" ;; esac > \"$HOME/clip.types\"\n";
             let paste = "#!/bin/sh\n\
+                echo wl-paste >> \"$HOME/calls\"\n\
                 [ -s \"$HOME/clip.types\" ] || exit 1\n\
                 [ \"$1\" = --list-types ] && exec /bin/cat \"$HOME/clip.types\"\n\
                 [ \"$2\" = --type ] && { grep -qxF \"$3\" \"$HOME/clip.types\" || exit 1; }\n\
                 exec /bin/cat \"$HOME/clip.data\"\n";
-            for (tool, script) in [
-                ("wl-copy", copy),
-                ("wl-paste", paste),
-                ("xclip", "#!/bin/sh\nexit 1\n"),
-            ] {
+            // Without -t, xclip offers the text as UTF8_STRING.
+            let xclip = "#!/bin/sh\n\
+                echo xclip >> \"$HOME/calls\"\n\
+                [ -e \"$HOME/xclip.fails\" ] && exit 1\n\
+                t=\n\
+                while [ $# -gt 0 ]; do case $1 in -o) exit 1 ;; -t) t=$2; shift ;; esac; shift; done\n\
+                /bin/cat > \"$HOME/clip.data\"\n\
+                printf '%s\\n' \"${t:-UTF8_STRING}\" > \"$HOME/clip.types\"\n";
+            for (tool, script) in [("wl-copy", copy), ("wl-paste", paste), ("xclip", xclip)] {
                 let path = home.join("bin").join(tool);
                 std::fs::write(&path, script).unwrap();
                 std::fs::set_permissions(
@@ -3452,8 +3452,22 @@ mod tests {
             false
         }
 
+        fn home() -> PathBuf {
+            PathBuf::from(std::env::var_os("HOME").unwrap())
+        }
+
         fn clip(file: &str) -> Vec<u8> {
-            std::fs::read(PathBuf::from(std::env::var_os("HOME").unwrap()).join(file)).unwrap()
+            std::fs::read(home().join(file)).unwrap()
+        }
+
+        /// Makes copying with `tool` fail, or work again.
+        fn failing(tool: &str, fails: bool) {
+            let marker = home().join(format!("{tool}.fails"));
+            if fails {
+                std::fs::write(marker, "").unwrap();
+            } else {
+                std::fs::remove_file(marker).unwrap();
+            }
         }
 
         /// What is on the clipboard now: its first type and its data.
@@ -3473,6 +3487,12 @@ mod tests {
             let app = Mutex::new(None);
             // The portal returns once the keys are sent; the app reads later.
             let chord = async {
+                let calls = String::from_utf8(clip("calls")).unwrap();
+                assert_ne!(
+                    calls.lines().last(),
+                    Some("wl-paste"),
+                    "the clipboard was read between the copy and Ctrl+V"
+                );
                 *app.lock().unwrap() = Some(std::thread::spawn(move || {
                     std::thread::sleep(busy);
                     clip("clip.data")
@@ -3490,25 +3510,85 @@ mod tests {
             ("text/plain;charset=utf-8".into(), data.to_vec())
         }
 
+        fn a_busy_app_pastes_the_words_then_the_users_copy_comes_back(name: &str, busy: Duration) {
+            if !in_child(name, "text/plain;charset=utf-8", USERS) {
+                return;
+            }
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let app = dictate(&runtime, WORDS, busy);
+            assert_eq!(
+                app.join().unwrap(),
+                WORDS.as_bytes(),
+                "the app pasted the old clipboard"
+            );
+            std::thread::sleep(SETTLED - busy);
+            // The exact bytes, with no newline added.
+            assert_eq!(clipboard(), text(USERS));
+        }
+
         #[test]
-        fn an_app_busy_at_ctrl_v_pastes_the_words_then_the_users_copy_comes_back() {
+        fn an_app_busy_50_ms_at_ctrl_v_pastes_the_words_then_the_users_copy_comes_back() {
+            a_busy_app_pastes_the_words_then_the_users_copy_comes_back(
+                "an_app_busy_50_ms_at_ctrl_v_pastes_the_words_then_the_users_copy_comes_back",
+                Duration::from_millis(50),
+            );
+        }
+
+        #[test]
+        fn an_app_busy_1_s_at_ctrl_v_pastes_the_words_then_the_users_copy_comes_back() {
+            a_busy_app_pastes_the_words_then_the_users_copy_comes_back(
+                "an_app_busy_1_s_at_ctrl_v_pastes_the_words_then_the_users_copy_comes_back",
+                BUSY,
+            );
+        }
+
+        #[test]
+        fn an_app_busy_3_s_at_ctrl_v_pastes_the_words_then_the_users_copy_comes_back() {
+            a_busy_app_pastes_the_words_then_the_users_copy_comes_back(
+                "an_app_busy_3_s_at_ctrl_v_pastes_the_words_then_the_users_copy_comes_back",
+                Duration::from_secs(3),
+            );
+        }
+
+        #[test]
+        fn a_failed_copy_keeps_the_earlier_dictation_waiting() {
             if !in_child(
-                "an_app_busy_at_ctrl_v_pastes_the_words_then_the_users_copy_comes_back",
+                "a_failed_copy_keeps_the_earlier_dictation_waiting",
                 "text/plain;charset=utf-8",
                 USERS,
             ) {
                 return;
             }
             let runtime = tokio::runtime::Runtime::new().unwrap();
-            let app = dictate(&runtime, WORDS, BUSY);
-            assert_eq!(
-                app.join().unwrap(),
-                WORDS.as_bytes(),
-                "the app pasted the old clipboard"
-            );
-            std::thread::sleep(SETTLED - BUSY);
-            // The exact bytes, with no newline added.
+            let first = dictate(&runtime, "First words.", Duration::from_millis(50));
+            assert_eq!(first.join().unwrap(), b"First words.");
+            failing("wl-copy", true);
+            failing("xclip", true);
+            let mut copier = ClipboardInjector::new(&crate::config::InjectConfig::default());
+            let chord = std::future::ready(Ok(()));
+            let second = runtime.block_on(paste(WORDS, &mut copier, chord, Some(GIVE_BACK)));
+            assert!(second.is_err());
+            failing("wl-copy", false);
+            failing("xclip", false);
+            std::thread::sleep(SETTLED);
             assert_eq!(clipboard(), text(USERS));
+        }
+
+        #[test]
+        fn over_the_xclip_bridge_the_users_text_comes_back_for_x_apps() {
+            if !in_child(
+                "over_the_xclip_bridge_the_users_text_comes_back_for_x_apps",
+                "text/plain;charset=utf-8",
+                USERS,
+            ) {
+                return;
+            }
+            failing("wl-copy", true);
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let app = dictate(&runtime, WORDS, Duration::from_millis(50));
+            assert_eq!(app.join().unwrap(), WORDS.as_bytes());
+            std::thread::sleep(SETTLED);
+            assert_eq!(clipboard(), ("UTF8_STRING".into(), USERS.to_vec()));
         }
 
         #[test]

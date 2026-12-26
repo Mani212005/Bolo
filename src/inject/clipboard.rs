@@ -34,13 +34,19 @@ pub fn set_clipboard(text: &str) -> anyhow::Result<()> {
     copy(None, text.as_bytes())
 }
 
+/// The type of UTF-8 text.
+pub const UTF8_TEXT: &str = "text/plain;charset=utf-8";
+
 /// Puts `data` on the clipboard as `mime`, or as text when `mime` is `None`.
+/// xclip serves UTF-8 text under its own text targets, which X apps ask for.
 pub fn copy(mime: Option<&str>, data: &[u8]) -> anyhow::Result<()> {
     let mut wl = vec!["wl-copy"];
     let mut x = vec!["xclip", "-selection", "clipboard"];
     if let Some(mime) = mime {
         wl.extend(["--type", mime]);
-        x.extend(["-t", mime]);
+        if mime != UTF8_TEXT {
+            x.extend(["-t", mime]);
+        }
     }
     match pipe_to(&wl, "3", data) {
         Ok(()) => Ok(()),

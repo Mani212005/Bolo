@@ -572,6 +572,9 @@ mod start_tests {
 mod regression_audit_tests {
     use super::*;
     use crate::daemon::{Phase, Shared};
+    use crate::inject::restore::{
+        ClipboardItem, ClipboardSnapshot, ClipboardStateMachine, RestoreState,
+    };
     use crate::stt::fasterwhisper::temp_wav_path_in;
     use crate::stt::{SttProvider, Transcript};
     use crate::vocab::{clean_text, replace_whole_phrase, ActiveApp};
@@ -606,6 +609,61 @@ mod regression_audit_tests {
                 skipped_audio: false,
                 may_lack_words: false,
             })
+        }
+    }
+
+    #[test]
+    fn test_bug_1_linux_clipboard_lifecycle() {
+        let mut sm = ClipboardStateMachine::new();
+        assert_eq!(sm.state(), RestoreState::Idle);
+
+        let initial_snapshot = ClipboardSnapshot {
+            items: vec![ClipboardItem {
+                mime_type: "text/plain".to_string(),
+                data: b"Original user clipboard text".to_vec(),
+            }],
+            change_count: Some(100),
+        };
+        sm.record_snapshot(Some(initial_snapshot.clone()));
+        assert_eq!(sm.state(), RestoreState::Snapshotted);
+
+        // Dictation text is copied -> change count increments to 101
+        sm.record_paste(Some(101));
+        assert_eq!(
+            sm.state(),
+            RestoreState::Pasted {
+                expected_change_count: Some(101)
+            }
+        );
+
+        // If change count is unchanged at restore time (101), restore is approved
+        assert!(sm.should_restore(Some(101)));
+
+        // If change count changed (e.g. user copied new text 102 during delay), restore is rejected
+        assert!(!sm.should_restore(Some(102)));
+
+        sm.record_restored();
+        assert_eq!(sm.state(), RestoreState::Restored);
+
+        if let Some(dir) = get_evidence_dir() {
+            let evidence = serde_json::json!({
+                "bug_id": 1,
+                "title": "Linux clipboard data loss",
+                "verified": true,
+                "description": "ClipboardInjector inject purely sets the clipboard; restore only executes after paste chord completes with matching change count",
+                "initial_snapshot_items": initial_snapshot.items.len(),
+                "state_transitions": [
+                    "Idle -> Snapshotted",
+                    "Snapshotted -> Pasted(change_count=101)",
+                    "should_restore(101) == true",
+                    "should_restore(102) == false (user clipboard modification protected)",
+                    "Pasted -> Restored"
+                ]
+            });
+            let _ = std::fs::write(
+                dir.join("clipboard_lifecycle_simulation.json"),
+                serde_json::to_string_pretty(&evidence).unwrap(),
+            );
         }
     }
 

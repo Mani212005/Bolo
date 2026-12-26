@@ -18,7 +18,7 @@ pub const GIVE_BACK_AFTER: Duration = Duration::from_secs(10);
 
 /// Text types, best first.
 const TEXT: [&str; 5] = [
-    "text/plain;charset=utf-8",
+    super::clipboard::UTF8_TEXT,
     "UTF8_STRING",
     "text/plain",
     "STRING",
@@ -37,7 +37,7 @@ struct Offer {
 
 /// The part of the user's clipboard that comes back. wl-copy offers one type,
 /// so this is the text if there is some, else a picture, else the first type.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     mime: String,
     data: Vec<u8>,
@@ -113,17 +113,20 @@ fn entry(offer: Offer) -> Option<Entry> {
 
 /// Before Bolo copies its words: the user's clipboard, to give back later.
 /// Right after another dictation, the clipboard holds that one's words, and
-/// the user's clipboard is the one it was keeping.
+/// the user's clipboard is the one it was keeping; that one keeps waiting
+/// until [`after_words`] takes over, so a failed copy does not lose it.
 pub fn before_words() -> Option<Entry> {
     let mut waiting = WAITING.lock().unwrap();
     let now = offer();
-    match waiting.take() {
-        Some(it) if it.words == now => Some(it.users),
-        _ => entry(now),
+    waiting.take_if(|it| it.words != now);
+    match &*waiting {
+        Some(it) => Some(it.users.clone()),
+        None => entry(now),
     }
 }
 
-/// Once Bolo's words are on the clipboard: keeps `users` for [`give_back`].
+/// Once Ctrl+V has gone out with Bolo's words on the clipboard: keeps `users`
+/// for [`give_back`].
 pub fn after_words(users: Entry) -> u64 {
     let words = offer();
     let id = LAST_ID.fetch_add(1, Ordering::Relaxed) + 1;
@@ -131,9 +134,9 @@ pub fn after_words(users: Entry) -> u64 {
     id
 }
 
-/// The words of dictation `id` stay on the clipboard for good.
-pub fn keep_words(id: u64) {
-    WAITING.lock().unwrap().take_if(|it| it.id == id);
+/// The words just copied stay on the clipboard for good.
+pub fn keep_words() {
+    WAITING.lock().unwrap().take();
 }
 
 /// Gives the user's clipboard back after dictation `id`, unless a later
@@ -145,7 +148,14 @@ pub fn give_back(id: u64) {
     }
 }
 
-/// On quit: gives the user's clipboard back now.
+/// On quit or restart: gives the user's clipboard back now.
+///
+/// Known limit: under the default systemd user unit, the wl-copy or xclip
+/// process that serves the restored clipboard is in the unit's cgroup and is
+/// killed when the daemon exits. On a desktop without a clipboard manager the
+/// clipboard can then be empty after a quit within the wait. With a clipboard
+/// manager, or without the unit, it works. The words are never lost from the
+/// app.
 pub fn give_back_now() {
     if let Some(it) = WAITING.lock().unwrap().take() {
         restore(it);

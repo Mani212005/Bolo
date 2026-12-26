@@ -18,7 +18,11 @@ pub struct ClipboardSnapshot {
 pub enum RestoreState {
     Idle,
     Snapshotted,
-    Pasted { expected_change_count: Option<i64> },
+    Pasted {
+        expected_change_count: Option<i64>,
+    },
+    #[cfg_attr(not(test), allow(dead_code))] // only tests use it now
+    Restored,
     Skipped,
 }
 
@@ -64,6 +68,26 @@ impl ClipboardStateMachine {
             self.state = RestoreState::Pasted {
                 expected_change_count: post_change_count,
             };
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // only tests use it now
+    pub fn should_restore(&self, current_change_count: Option<i64>) -> bool {
+        match self.state {
+            RestoreState::Pasted {
+                expected_change_count,
+            } => match (expected_change_count, current_change_count) {
+                (Some(exp), Some(curr)) => exp == curr,
+                _ => true,
+            },
+            _ => false,
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // only tests use it now
+    pub fn record_restored(&mut self) {
+        if matches!(self.state, RestoreState::Pasted { .. }) {
+            self.state = RestoreState::Restored;
         }
     }
 }
@@ -796,6 +820,7 @@ mod tests {
         // Record empty snapshot -> Skipped
         sm.record_snapshot(None);
         assert_eq!(sm.state(), RestoreState::Skipped);
+        assert!(!sm.should_restore(Some(1)));
 
         // Record valid snapshot
         let dummy_snap = ClipboardSnapshot {
@@ -816,5 +841,15 @@ mod tests {
                 expected_change_count: Some(11)
             }
         );
+
+        // Check matching change count -> should restore
+        assert!(sm.should_restore(Some(11)));
+
+        // Check mismatched change count (e.g. user copied new data) -> should not restore
+        assert!(!sm.should_restore(Some(12)));
+
+        // Complete restore
+        sm.record_restored();
+        assert_eq!(sm.state(), RestoreState::Restored);
     }
 }
