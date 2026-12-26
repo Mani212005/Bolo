@@ -9,7 +9,7 @@ use crate::config::{Config, PillConfig, PillStyle};
 use crate::config_edit::{ConfigDoc, MODELS};
 use crate::daemon::{Phase, PipelineMsg, Shared, Toggle};
 use crate::saving::Saved;
-use crate::stt::SttProvider;
+use crate::stt::{parakeet::SUPPORTED as PARAKEET_SUPPORTED, SttProvider};
 use anyhow::Context;
 use crossbeam_channel::Sender;
 use serde_json::{json, Value};
@@ -483,7 +483,9 @@ pub(crate) fn route(
         ));
     }
     if method == "GET" && clean_path == "/api/state" {
-        return Ok(WebResponse::Json(state(config_path, shared)?));
+        let mut state = state(config_path, shared)?;
+        state["engine_note"] = engine_note(&**stt);
+        return Ok(WebResponse::Json(state));
     }
     if method == "GET" && clean_path == "/api/poll" {
         let client_rev = query_str
@@ -493,7 +495,9 @@ pub(crate) fn route(
                 (k == "history_rev").then(|| percent_decode(v))
             })
             .unwrap_or_default();
-        return Ok(WebResponse::Json(poll(config_path, shared, &client_rev)?));
+        let mut news = poll(config_path, shared, &client_rev)?;
+        news["engine_note"] = engine_note(&**stt);
+        return Ok(WebResponse::Json(news));
     }
     if (method == "GET" || method == "HEAD") && clean_path.starts_with("/api/audio") {
         let id = if !query_str.is_empty() {
@@ -627,6 +631,10 @@ pub(crate) fn route(
                 name.replace('_', " ")
             );
         }
+        anyhow::ensure!(
+            PARAKEET_SUPPORTED || changes["provider"].as_str() != Some("parakeet"),
+            "Parakeet is only for Macs with Apple silicon"
+        );
         let saving = crate::saving::lock();
         let mut doc = ConfigDoc::load(config_path)?;
         let mut openrouter_key = None;
@@ -945,6 +953,11 @@ fn permission_problems(doc: &ConfigDoc) -> Vec<String> {
     crate::hotkey::permission_problems(doc.bool_at(&["vision", "enabled"], true))
 }
 
+/// How far Parakeet is, if it is the engine in use.
+fn engine_note(stt: &dyn SttProvider) -> Value {
+    json!(stt.parakeet().map(|parakeet| parakeet.note()))
+}
+
 /// What the open dashboard asks for every second: status, what other windows,
 /// the pill's own menu and System Settings can change, and history only when
 /// it changed.
@@ -1019,6 +1032,7 @@ fn state(config_path: &Path, shared: &Arc<Mutex<Shared>>) -> anyhow::Result<Valu
         "pill_style": doc.str_at(&["pill", "style"], PillConfig::default().style.as_str()),
         "pill_show_when_idle": doc.bool_at(&["pill", "show_when_idle"], true),
         "pill_live_words": doc.bool_at(&["pill", "live_words"], true),
+        "parakeet_supported": PARAKEET_SUPPORTED,
         // Only macOS has a pill renderer so far.
         "pill_supported": cfg!(target_os = "macos"),
         "permission_problems": permission_problems(&doc),
@@ -1769,9 +1783,14 @@ mod tests {
             .skip(1)
             .map(|option| option.split('"').next().unwrap())
             .collect();
-        assert_eq!(engines.len(), 3, "{engines:?}");
+        assert_eq!(engines.len(), 4, "{engines:?}");
         for engine in engines {
-            post_config(&json!({ "provider": engine }).to_string(), &path, &shared).unwrap();
+            let saved = post_config(&json!({ "provider": engine }).to_string(), &path, &shared);
+            if engine == "parakeet" && !PARAKEET_SUPPORTED {
+                assert!(saved.unwrap_err().to_string().contains("only for Macs"));
+                continue;
+            }
+            saved.unwrap();
             Config::load(&path).unwrap_or_else(|e| panic!("no start with {engine:?}: {e}"));
         }
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

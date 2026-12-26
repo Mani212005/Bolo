@@ -140,7 +140,7 @@ Bolo configuration files live in `~/.config/bolo/`:
 - **`~/.config/bolo/config.toml`**: Speech engine, models, hotkeys, and VAD parameters.
   ```toml
   [stt]
-  provider = "faster-whisper" # "faster-whisper", "whisper", or "groq"
+  provider = "faster-whisper" # "faster-whisper", "whisper", "parakeet" (Macs with Apple silicon), or "groq"
 
   [stt.whisper]
   model = "small.en"          # "tiny.en", "base.en", "small.en", "large-v3-turbo"
@@ -178,6 +178,8 @@ Bolo configuration files live in `~/.config/bolo/`:
   timeout_ms = 2500           # async decision timeout (cleanly falls back if exceeded)
   # api_key = "..."          # optional: config, else TYPESAFE_API_KEY / OPENROUTER_API_KEY from env or ~/.env
   ```
+
+  **Parakeet** transcribes while you speak, so your words are there right after you stop, however long you spoke. To use it: choose it in the dashboard (or set `provider = "parakeet"`), run `./install.sh` again, and start Bolo again. It needs a Mac with Apple silicon, macOS 14, and about 1 GB of disk; the 483 MB model is downloaded once. Whisper stays loaded beside it and does the work until Parakeet is ready, and whenever it fails. It knows 25 European languages; for others keep Whisper.
 
 - **`~/.config/bolo/vocabulary.txt`**: Custom word prompts (names, brand terms, acronyms), one per line. If a word still comes out wrong, name what Bolo writes instead: `Groq = Grok, Grock`.
 - **`~/.config/bolo/enhance_prompt.txt`**: Prompt template for AI enhancement.
@@ -384,6 +386,7 @@ exclude_apps = []           # never split in these apps; wins over everything
    [ Local Private STT ]                 [ Cloud Fast STT ]
     * faster-whisper (CTranslate2)        * Groq Whisper-Large-v3
     * whisper.cpp (Metal/CPU)             * ~250ms ultra-low latency
+    * Parakeet (Apple Neural Engine)
             |                                     |
             +------------------+------------------+
                                v
@@ -397,3 +400,5 @@ exclude_apps = []           # never split in these apps; wins over everything
 ## License
 
 [MIT License](LICENSE). Free and open source.
+
+The optional Parakeet engine uses Parakeet TDT 0.6b v3 by NVIDIA, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), converted to Core ML by FluidInference, and FluidAudio, Apache 2.0. See [assets/parakeet/LICENSE](assets/parakeet/LICENSE).

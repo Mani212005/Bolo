@@ -9,6 +9,7 @@ use crate::inject::TextInjector;
 #[cfg(target_os = "linux")]
 use crate::inject::{clipboard::ClipboardInjector, portal::PortalInjector};
 use crate::stt::groq::encode_wav_bytes;
+use crate::stt::parakeet::{Parakeet, Recording};
 use crate::vad::{self, Control, StopReason, Utterance};
 use anyhow::Context;
 use crossbeam_channel::{Receiver, Sender};
@@ -175,6 +176,8 @@ pub(crate) enum PipelineMsg {
         session: u64,
         utt: Utterance,
         audio_id: String,
+        /// What Parakeet heard of it while it was spoken.
+        recording: Option<Recording>,
     },
     Insert {
         session: u64,
@@ -240,6 +243,7 @@ fn add_segment(
     stt: &Arc<dyn crate::stt::SttProvider>,
     utt: Utterance,
     audio_id: String,
+    recording: Option<Recording>,
 ) {
     eprintln!(
         "[segment] n={} reason={} speech_ms={}",
@@ -255,6 +259,7 @@ fn add_segment(
     if let Err(e) = session.draft().push_spoken(&audio_id, duration_s) {
         eprintln!("[recovery] draft save failed: {e}");
     }
+    let heard = recording.and_then(|recording| recording.finish(&utt.samples_16k));
     let wav = match encode_wav_bytes(&utt.samples_16k) {
         Ok(wav) => wav,
         Err(e) => {
@@ -268,7 +273,8 @@ fn add_segment(
     let audio_id_for_disk = audio_id.clone();
     let stt = Arc::clone(stt);
     // Start STT immediately; persist the WAV concurrently.
-    let handle = runtime.spawn(async move { crate::stt::transcribe_speech(&*stt, wav).await });
+    let handle =
+        runtime.spawn(async move { crate::stt::transcribe_dictation(&*stt, heard, &wav).await });
     let save_handle = runtime.spawn_blocking(move || {
         match crate::userdata::save_recording_wav(&audio_id_for_disk, &wav_for_disk) {
             Ok(_) => {
@@ -405,6 +411,7 @@ fn hand_over(
     session: u64,
     result: anyhow::Result<Utterance>,
     checkpoint: crate::recovery::Checkpoint,
+    recording: Option<Recording>,
 ) -> bool {
     let utt = match result {
         Ok(utt) => utt,
@@ -426,6 +433,7 @@ fn hand_over(
                 session,
                 utt,
                 audio_id,
+                recording,
             })
             .is_err()
         {
@@ -445,6 +453,7 @@ fn hand_over(
             session,
             utt,
             audio_id,
+            recording,
         });
         let mut s = shared.lock().unwrap();
         if spoke {
@@ -472,6 +481,7 @@ fn hand_over(
         session,
         utt,
         audio_id,
+        recording,
     });
     false
 }
@@ -757,7 +767,7 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
 
     // Fail fast: missing GROQ_API_KEY (groq) or a first-time model download
     // (whisper) both surface here, before any recording.
-    if cfg.stt.provider == SttBackend::Whisper
+    if matches!(cfg.stt.provider, SttBackend::Whisper | SttBackend::Parakeet)
         && !crate::stt::whisper::model_path(&cfg.stt.whisper.model).exists()
     {
         notify(
@@ -769,6 +779,9 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
         );
     }
     let stt = crate::stt::make_provider(&cfg)?;
+    if let Some(parakeet) = stt.parakeet().filter(|p| p.is_far_from_ready()) {
+        notify(&cfg, &parakeet.note());
+    }
 
     crate::sound::configure(&cfg.daemon);
     crate::sound::init();
@@ -797,7 +810,7 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
         let pipeline_tx = pipeline_tx.clone();
         let vad_cfg = cfg.vad.clone();
         let events = events.clone();
-        let stt_for_warmup = Arc::clone(&stt);
+        let stt = Arc::clone(&stt);
         std::thread::spawn(move || {
             // Created lazily on first recording (keeps idle RSS lean before
             // first use) and reused across all subsequent recordings/splices.
@@ -806,7 +819,7 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
             for () in start_rx.iter() {
                 if !stt_warmed {
                     stt_warmed = true;
-                    let stt_warm = Arc::clone(&stt_for_warmup);
+                    let stt_warm = Arc::clone(&stt);
                     std::thread::Builder::new()
                         .name("bolo-stt-warmup".into())
                         .spawn(move || stt_warm.warmup())
@@ -857,6 +870,13 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                     // crash mid-dictation leaves it for recovery.
                     let mut checkpoint =
                         crate::recovery::Checkpoint::new(crate::recovery::new_audio_id());
+                    let mut recording = stt.parakeet().and_then(Parakeet::listen);
+                    let mut on_speech = |samples: &[i16]| {
+                        checkpoint.append(samples);
+                        if let Some(recording) = &mut recording {
+                            recording.hear(samples);
+                        }
+                    };
                     let result = match endpointer_resources.as_mut() {
                         Some(res) => vad::run_endpointer_with(
                             audio_rx.clone(),
@@ -865,7 +885,7 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                             info.sample_rate,
                             vad_cfg.auto_endpoint,
                             &|chunk, speech| events.hear(chunk, speech),
-                            &mut |samples| checkpoint.append(samples),
+                            &mut on_speech,
                             res,
                         ),
                         None => vad::run_endpointer(
@@ -875,18 +895,32 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                             info.sample_rate,
                             vad_cfg.auto_endpoint,
                             &|chunk, speech| events.hear(chunk, speech),
-                            &mut |samples| checkpoint.append(samples),
+                            &mut on_speech,
                         ),
                     };
                     // A splice keeps the stream: capture goes on seamlessly.
                     if matches!(&result, Ok(utt) if matches!(utt.reason, StopReason::Splice(_))) {
-                        if hand_over(&shared, &pipeline_tx, session, result, checkpoint) {
+                        if hand_over(
+                            &shared,
+                            &pipeline_tx,
+                            session,
+                            result,
+                            checkpoint,
+                            recording,
+                        ) {
                             continue;
                         }
                         break;
                     }
                     drop(stream);
-                    hand_over(&shared, &pipeline_tx, session, result, checkpoint);
+                    hand_over(
+                        &shared,
+                        &pipeline_tx,
+                        session,
+                        result,
+                        checkpoint,
+                        recording,
+                    );
                     break;
                 }
             }
@@ -1043,12 +1077,13 @@ fn run_pipeline(
                 session: id,
                 utt,
                 audio_id,
+                recording,
             } => {
                 if !sessions.admit(id, &mut session, &mut capped) {
                     continue;
                 }
                 let reason = utt.reason.clone();
-                add_segment(&runtime, &mut session, &stt, utt, audio_id);
+                add_segment(&runtime, &mut session, &stt, utt, audio_id, recording);
                 match &reason {
                     StopReason::MaxCap => {
                         capped = true;
@@ -3072,6 +3107,7 @@ mod tests {
             3,
             Ok(speech(StopReason::Pause)),
             checkpoint(),
+            None,
         ));
 
         assert!(matches!(
@@ -3399,6 +3435,7 @@ mod tests {
                 &stt,
                 tone_segment(),
                 "rec_5000".into(),
+                None,
             );
             let left = finalize(
                 &runtime,
@@ -3458,6 +3495,7 @@ mod tests {
                 &failing,
                 tone_segment(),
                 "rec_6000".into(),
+                None,
             );
             let left = finalize(
                 &runtime,
@@ -3518,7 +3556,7 @@ mod tests {
                 let mut checkpoint = crate::recovery::Checkpoint::new(id.into());
                 checkpoint.append(&segment.samples_16k);
                 let audio_id = checkpoint.hand_over();
-                add_segment(&runtime, &mut session, &stt, segment, audio_id);
+                add_segment(&runtime, &mut session, &stt, segment, audio_id, None);
             }
             let left = finalize(
                 &runtime,
@@ -3626,6 +3664,7 @@ mod tests {
             4,
             Ok(speech(StopReason::Pause)),
             checkpoint(),
+            None,
         ));
         assert!(matches!(
             pipeline_rx.try_recv(),
@@ -4034,6 +4073,7 @@ mod tests {
                         session,
                         Ok(speech(reason)),
                         checkpoint(),
+                        None,
                     ) {
                         break;
                     }
@@ -4260,6 +4300,7 @@ mod tests {
                         7,
                         Ok(speech(StopReason::Pause)),
                         checkpoint(),
+                        None,
                     )
                 })
             };

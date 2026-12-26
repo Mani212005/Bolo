@@ -2,10 +2,14 @@
 # groq           = cloud, ~0.5s per utterance (fastest)
 # faster-whisper = local & private, CTranslate2 INT8 sidecar (fast local pick)
 # whisper        = local & private, whisper.cpp (no Python, but slower)
+# parakeet       = local & private, Macs with Apple silicon: your words are there right after you
+#                  stop, however long you spoke. Run ./install.sh again after choosing it. It
+#                  downloads a 483 MB model once; whisper does the work until it is ready, and
+#                  whenever it fails. 25 European languages.
 provider = "faster-whisper"
 
 [stt.whisper]
-# Local model, shared by both local providers. Warm-transcription time for
+# Local model, shared by all local providers (parakeet falls back to it). Warm-transcription time for
 # 11s of audio, measured on this machine (CPU, 12 threads):
 #   faster-whisper: base.en 0.7s · distil-small.en 1.5s · small.en 1.9s
 #   whisper.cpp:    base.en 2.4s · distil-small.en 5.8s · small.en 6.9s

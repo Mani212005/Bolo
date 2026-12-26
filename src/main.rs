@@ -140,6 +140,10 @@ fn main() -> anyhow::Result<()> {
                 spec.channels
             );
             let stt = stt::make_provider(&cfg)?;
+            if let Some(parakeet) = stt.parakeet() {
+                parakeet.wait_until_loaded();
+                eprintln!("[parakeet] {}", parakeet.note());
+            }
             let runtime = tokio::runtime::Runtime::new()?;
             match runtime.block_on(stt::transcribe_speech(&*stt, bytes))? {
                 Some(transcript) => println!("[result]  {}", transcript.text),
@@ -148,7 +152,7 @@ fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Some("model") => {
-            // bolo model download [name]  - pre-fetch a local whisper model.
+            // bolo model download [name]  - pre-fetch a local whisper model, or parakeet's.
             let cfg = Config::load(&config_path)?;
             let name = match (args.get(2).map(String::as_str), args.get(3)) {
                 (Some("download"), name) => name
@@ -156,7 +160,11 @@ fn main() -> anyhow::Result<()> {
                     .unwrap_or_else(|| cfg.stt.whisper.model.clone()),
                 _ => anyhow::bail!("usage: bolo model download [name]"),
             };
-            let path = stt::whisper::ensure_model_blocking(&name)?;
+            let path = if name == "parakeet" {
+                stt::parakeet::ensure_model(true, &|percent| eprint!("\r[model] {percent}% "))?
+            } else {
+                stt::whisper::ensure_model_blocking(&name)?
+            };
             println!("[model] ready: {}", path.display());
             return Ok(());
         }

@@ -1,0 +1,15 @@
+Bolo does not contain these files. It downloads them when you choose the Parakeet engine.
+
+Speech model: Parakeet TDT 0.6b v3 by NVIDIA
+  https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
+  converted to Core ML by FluidInference
+  https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml
+  Licence: Creative Commons Attribution 4.0 International (CC BY 4.0)
+  https://creativecommons.org/licenses/by/4.0/
+  Bolo uses the converted files as they are. files.txt lists them with their checksums.
+
+Library that runs it: FluidAudio by FluidInference
+  https://github.com/FluidInference/FluidAudio
+  Licence: Apache License 2.0
+  https://www.apache.org/licenses/LICENSE-2.0
+  Bolo builds a part of it with the small change in src/stt/parakeet/fluidaudio.patch.

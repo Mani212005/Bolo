@@ -1,5 +1,6 @@
 pub mod fasterwhisper;
 pub mod groq;
+pub mod parakeet;
 pub mod whisper;
 
 use crate::config::{Config, SttBackend};
@@ -31,6 +32,12 @@ pub trait SttProvider: Send + Sync {
     /// Optional background warmup called after the daemon is listening (e.g.
     /// pre-allocating Metal/KV inference state off the first-dictation path).
     fn warmup(&self) {}
+
+    /// The engine that hears a recording while it is spoken and gets the first
+    /// try, if this is that backend.
+    fn parakeet(&self) -> Option<&parakeet::Parakeet> {
+        None
+    }
 }
 
 pub struct Transcript {
@@ -86,6 +93,31 @@ pub async fn transcribe_speech(
     wav_bytes: impl AsRef<[u8]>,
 ) -> anyhow::Result<Option<Transcript>> {
     let wav_bytes = wav_bytes.as_ref();
+    if let Some(parakeet) = stt.parakeet() {
+        if let Some(transcript) = parakeet.transcribe(wav_bytes).await {
+            return Ok(Some(transcript));
+        }
+    }
+    listen(stt, wav_bytes).await
+}
+
+/// [`transcribe_speech`] for a dictation that Parakeet may have `heard` while
+/// it was spoken.
+pub async fn transcribe_dictation(
+    stt: &dyn SttProvider,
+    heard: Option<parakeet::Heard>,
+    wav_bytes: &[u8],
+) -> anyhow::Result<Option<Transcript>> {
+    let Some(heard) = heard else {
+        return transcribe_speech(stt, wav_bytes).await;
+    };
+    match heard.transcript().await {
+        Some(transcript) => Ok(Some(transcript)),
+        None => listen(stt, wav_bytes).await,
+    }
+}
+
+async fn listen(stt: &dyn SttProvider, wav_bytes: &[u8]) -> anyhow::Result<Option<Transcript>> {
     let first = stt.transcribe(wav_bytes).await?;
     let heard = if first.complete() {
         Some(first)
@@ -145,6 +177,15 @@ pub fn make_provider(cfg: &Config) -> anyhow::Result<Arc<dyn SttProvider>> {
             &cfg.stt.whisper,
             &cfg.groq.language,
         )?)),
+        SttBackend::Parakeet => {
+            // Loads while Whisper does.
+            let parakeet = parakeet::Parakeet::start();
+            let whisper = whisper::WhisperStt::new(&cfg.stt.whisper, &cfg.groq.language)?;
+            Ok(Arc::new(parakeet::ParakeetStt {
+                parakeet,
+                whisper: Arc::new(whisper),
+            }))
+        }
         // Shares the [stt.whisper] model knob: one "local model" setting.
         SttBackend::FasterWhisper => Ok(Arc::new(fasterwhisper::FasterWhisperStt::new(
             &cfg.stt.whisper.model,

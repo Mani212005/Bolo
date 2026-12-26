@@ -1,5 +1,6 @@
 // Loaded into the scratch daemon by focus_e2e.py: the default microphone of this process is a
-// made-up one that hums. No check may listen to the room.
+// made-up one that hums. No check may listen to the room. With BOLO_TEST_SPEECH it plays that
+// file instead, 48 kHz mono 32-bit floats, from its start in every recording, and then silence.
 //
 // The daemon opens its input as an audio unit of the kind AUHAL. This process never gets a real
 // one, only the stand-in below, so it cannot reach a real microphone. Its output (sound cues)
@@ -28,10 +29,23 @@ static const AudioStreamBasicDescription FORMAT = {
     .mBitsPerChannel = 32,
 };
 
+static float *speech;
+static size_t speech_frames;
+
 __attribute__((constructor)) static void loaded(void) {
     // Not for the programs it starts: macOS's own cannot load this library, and where System
     // Integrity Protection is off, as on GitHub's Macs, they would not start.
     unsetenv("DYLD_INSERT_LIBRARIES");
+    const char *path = getenv("BOLO_TEST_SPEECH");
+    FILE *file = path ? fopen(path, "rb") : NULL;
+    if (file) {
+        fseek(file, 0, SEEK_END);
+        speech_frames = ftell(file) / sizeof *speech;
+        rewind(file);
+        speech = calloc(speech_frames, sizeof *speech);
+        speech_frames = fread(speech, sizeof *speech, speech_frames, file);
+        fclose(file);
+    }
     fprintf(stderr, "[test-sound] this process has no real microphone\n");
 }
 
@@ -184,6 +198,10 @@ static OSStatus render(AudioUnit unit, AudioUnitRenderActionFlags *flags, const 
     if (!in) return AudioUnitRender(unit, flags, at, bus, frames, out);
     float *samples = out->mBuffers[0].mData;
     for (UInt32 i = 0; i < frames; i++) {
+        if (speech) {
+            samples[i] = in->frame + i < speech_frames ? speech[in->frame + i] : 0;
+            continue;
+        }
         double t = (double)(in->frame + i) / RATE;
         // Louder and quieter four times a second, about as syllables are.
         samples[i] = 0.1 * (1 + sin(2 * M_PI * 4 * t)) * sin(2 * M_PI * 220 * t);

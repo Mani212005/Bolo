@@ -1,0 +1,31 @@
+FluidAudio keeps the sound of every window it has decoded, to find the window again, and at
+most 32 windows, about six minutes. So a long dictation needs hundreds of megabytes, and its
+beginning is decoded again and again. A hash finds the same window, and then there is room for all.
+
+diff --git a/Sources/FluidAudio/ASR/Parakeet/SlidingWindow/TDT/BatchWindowReuseCache.swift b/Sources/FluidAudio/ASR/Parakeet/SlidingWindow/TDT/BatchWindowReuseCache.swift
+index 3b25282..73cd28c 100644
+--- a/Sources/FluidAudio/ASR/Parakeet/SlidingWindow/TDT/BatchWindowReuseCache.swift
++++ b/Sources/FluidAudio/ASR/Parakeet/SlidingWindow/TDT/BatchWindowReuseCache.swift
+@@ -1,3 +1,4 @@
++import CryptoKit
+ import Foundation
+ 
+ /// Reuses decoded batch windows across repeated `transcribe` calls on one growing recording.
+@@ -58,7 +59,7 @@ internal actor BatchWindowReuseCache {
+             emitTokensAfterFrame: Int?, initialTimeIndex: Int?
+         ) {
+             self.model = model
+-            self.pcm = samples.withUnsafeBytes { Data($0) }
++            self.pcm = samples.withUnsafeBytes { Data(SHA256.hash(data: $0)) }
+             self.contextSamples = contextSamples
+             self.chunkStart = chunkStart
+             self.isLastChunk = isLastChunk
+@@ -83,7 +84,7 @@ internal actor BatchWindowReuseCache {
+     private var hits = 0
+     private var misses = 0
+ 
+-    init(maximumEntries: Int) { self.maximumEntries = max(1, min(32, maximumEntries)) }
++    init(maximumEntries: Int) { self.maximumEntries = max(1, maximumEntries) }
+ 
+     func value(for key: Key) -> Value? {
+         guard let value = values[key] else {
