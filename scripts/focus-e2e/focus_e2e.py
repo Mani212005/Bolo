@@ -203,9 +203,10 @@ class Daemon:
         return any(want.items() <= event.items() for event in self.events)
 
     def stop(self):
-        """Presses until Bolo says that it counted: within 0.8 s of the start it
-        ignores a press, as a double tap, and says nothing."""
-        self.wait(lambda: self.command("toggle") in ("ok stopping", "ok finishing"), 10, "Bolo to take the press")
+        """Presses until Bolo answers: within 0.8 s of the start it ignores a press,
+        as a double tap, and says nothing. Any answer ends this, also "busy": one
+        press more could start the next recording."""
+        self.wait(lambda: self.command("toggle"), 10, "Bolo to take the press")
 
     def dictate(self, text, while_transcribing=lambda: None, while_pasting=None):
         """One dictation. Returns (outcome event, number of stubbed Cmd+V presses)."""
