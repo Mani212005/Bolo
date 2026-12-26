@@ -560,23 +560,8 @@ fn draw_outline(img: &mut RgbImage, x0: i64, y0: i64, x1: i64, y1: i64, t: i64) 
 pub fn encode_png(img: &RgbImage, path: &Path) -> Result<()> {
     use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
     use image::{ExtendedColorType, ImageEncoder};
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
-    let encoder = PngEncoder::new_with_quality(
-        std::io::BufWriter::new(file),
-        CompressionType::Default,
-        PngFilter::Adaptive,
-    );
-    encoder
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Default, PngFilter::Adaptive)
         .write_image(
             img.as_raw(),
             img.width(),
@@ -584,7 +569,8 @@ pub fn encode_png(img: &RgbImage, path: &Path) -> Result<()> {
             ExtendedColorType::Rgb8,
         )
         .with_context(|| format!("encoding {}", path.display()))?;
-    Ok(())
+    crate::userdata::write_private_file(path, &png)
+        .with_context(|| format!("creating {}", path.display()))
 }
 
 /// Finds where `needle` sits in `haystack`, pixel for pixel.
