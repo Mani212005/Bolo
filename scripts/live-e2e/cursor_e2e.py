@@ -345,11 +345,19 @@ def cases(lab):
         """Ends a case about where the words are: nothing is pasted."""
         return {"kind": "not pasted"}
 
+    def arrives(ready, timeout=6):
+        end = time.monotonic() + timeout
+        while not ready() and time.monotonic() < end:
+            time.sleep(0.05)
+        return ready()
+
     def finish(bolo, checks, want, undo=None):
         bolo.stop()
         outcome = bolo.finish()
         checks["nothing is drawn any more"] = not lab.overlays(bolo)
-        checks["the final text is there once"] = page.text() == want
+        # A busy page takes its time. Words that are missing or doubled never match.
+        arrives(lambda: page.text() == want)
+        checks[f"the final text is there once{'' if page.text() == want else f', not {page.text()!r}'}"] = page.text() == want
         if undo is not None:
             page.key("z", 90, 4, "undo")
             time.sleep(0.3)
@@ -419,6 +427,21 @@ def cases(lab):
         checks["the page has the link at once"] = page.text() == f"Hi team, {LINK}"
         outcome = finish(bolo, checks, f"Hi team, {LINK} {FINAL}")
         checks["the clipboard is as before the paste"] = app("clip")["clip"] == LINK + " "
+        return outcome, checks
+
+    def busy_page(bolo, app):
+        checks = {}
+        page.type("Hi team, ")
+        subprocess.run(["pbcopy"], input=LINK, text=True, check=True)
+        bolo.start(FINAL)
+        speak(bolo, checks)
+        # Cmd+V finds the page at work: it reads the clipboard only two seconds later.
+        page.js("document.addEventListener('keydown', function busy(e) { if (e.key != 'v') return;"
+                " document.removeEventListener('keydown', busy, true);"
+                " for (const t = performance.now(); performance.now() - t < 2000;); }, true)")
+        outcome = finish(bolo, checks, f"Hi team, {FINAL}", undo="Hi team,")
+        checks["it is not called pasted before it is"] = outcome.get("detail") == "sent"
+        checks["the clipboard is as before the dictation"] = arrives(lambda: app("clip")["clip"] == LINK)
         return outcome, checks
 
     def text_after(bolo, app):
@@ -640,6 +663,7 @@ def cases(lab):
         "a link pasted while speaking": (link_while_speaking, {"keys": True}),
         "a key and then a paste": (key_then_paste, {"keys": True}),
         "a paste while Bolo is processing": (paste_while_processing, {"keys": True}),
+        "a paste into a busy page": (busy_page, {}),
         "text after the cursor": (text_after, {}),
         "a selection": (selection, {}),
         "more words than fit": (long_and_wrapped, {}),
