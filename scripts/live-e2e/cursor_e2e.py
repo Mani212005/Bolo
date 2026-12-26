@@ -336,7 +336,9 @@ def cases(lab):
         checks["they are drawn inside the field"] = len(frames) == 1 and (
             frames[0][0] >= box[0] - 2 and frames[0][1] >= box[1] - 6
             and frames[0][0] + frames[0][2] <= box[2] + 2 and frames[0][1] + frames[0][3] <= box[3] + 6)
-        checks["they are as large as the text"] = abs(bolo.place().get("font_size", 0) - page.font_size()) <= 0.8
+        size, real = bolo.place().get("font_size", 0), page.font_size()
+        checks["they are as large as the text" + (f", not {size:.1f} for {real:.1f}" if abs(size - real) > 0.8 else "")] = (
+            abs(size - real) <= 0.8)
         checks["the page does not have them"] = page.text() == before
         if name:
             lab.snap(bolo, name)
