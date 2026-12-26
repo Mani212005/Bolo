@@ -13,9 +13,17 @@ import sys
 import time
 import wave
 
+import av
 import numpy as np
 from faster_whisper import WhisperModel
 from faster_whisper.utils import download_model
+
+
+if int(av.__version__.split(".")[0]) >= 19:
+    # faster-whisper 1.2.1 still opens files with an argument that PyAV 19 no longer
+    # has, and a fresh install gets both. Without this it can read no sound file.
+    av_open = av.open
+    av.open = lambda *args, metadata_errors=None, **kwargs: av_open(*args, **kwargs)
 
 
 def is_cached(name):
