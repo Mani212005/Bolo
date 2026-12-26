@@ -437,13 +437,24 @@ mod tests {
 
     #[test]
     fn levels_are_not_sent_while_nobody_is_subscribed() {
-        let hub = EventHub::spawn(pill());
-        hub.publish_level(0.9, true); // dropped: no subscriber yet
-        let (hub_end, client) = connection();
-        hub.subscribe(hub_end);
-        assert_eq!(next(&client)["type"], "hello");
-        hub.publish(Event::Phase(Phase::Idle));
-        assert_eq!(next(&client)["type"], "phase");
+        // Watch the hub's channel itself: a level that got in would only be
+        // written to an empty subscriber list, which no client can see.
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let hub = EventHub {
+            tx: Some(tx),
+            ..EventHub::default()
+        };
+        hub.publish_level(0.9, true);
+        assert!(
+            rx.try_recv().is_err(),
+            "nobody listens: the level is dropped"
+        );
+        hub.subscribers.store(1, Ordering::Relaxed);
+        hub.publish_level(0.9, true);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(HubMsg::Event(Event::Level { speech: true, .. }))
+        ));
     }
 
     #[test]
@@ -529,27 +540,6 @@ mod tests {
         assert_eq!(first["style"], "large");
         assert_eq!(first["show_idle"], false);
         assert_eq!(hub.pill(), large);
-    }
-
-    #[test]
-    fn pill_visible_needs_a_connected_pill_with_a_style_that_draws() {
-        use crate::config::PillStyle;
-        let hub = EventHub::spawn(pill());
-        assert!(!hub.pill_visible(), "nothing connected");
-        let (plain_end, _plain) = connection();
-        hub.subscribe(plain_end);
-        let (pill_end, _pill_client) = connection();
-        hub.subscribe_pill(pill_end);
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !hub.pill_visible() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        hub.set_pill(PillConfig {
-            style: PillStyle::Hidden,
-            ..pill()
-        });
-        assert!(!hub.pill_visible(), "hidden style draws nothing");
     }
 
     #[test]

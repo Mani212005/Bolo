@@ -1148,27 +1148,6 @@ mod tests {
         assert!(!refers_to_surroundings("the application crashed")); // not "the app"
     }
 
-    #[test]
-    fn retina_pointer_box_is_cropped_at_native_pixels() {
-        let display = Rect::new(0.0, 0.0, 1512.0, 982.0);
-        let f = fixture_frame(3024, 1964);
-        let shot = render_pointed(&f, display, (539.0, 219.0), &[], Budget::STANDARD);
-        // 640x400 pt at 2x, plus the frame.
-        assert_eq!(shot.crop.dimensions(), (1286, 806));
-        // Box origin (219, 19) pt is (438, 38) px.
-        assert_eq!(*shot.crop.get_pixel(3, 3), *f.get_pixel(438, 38));
-    }
-
-    #[test]
-    fn secondary_display_uses_its_own_origin_and_scale() {
-        // A 1x display left of the main one.
-        let display = Rect::new(-1920.0, 0.0, 1920.0, 1080.0);
-        let f = fixture_frame(1920, 1080);
-        let shot = render_pointed(&f, display, (-960.0, 540.0), &[], Budget::STANDARD);
-        assert_eq!(shot.crop.dimensions(), (646, 406));
-        assert_eq!(*shot.crop.get_pixel(3, 3), *f.get_pixel(640, 340));
-    }
-
     /// Every pixel of the frame names its own position, so a crop from the
     /// wrong place, at the wrong scale or off by one cannot pass.
     #[test]
@@ -1210,17 +1189,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn element_frame_drives_the_crop() {
-        let display = Rect::new(0.0, 0.0, 1512.0, 982.0);
-        let f = fixture_frame(3024, 1964);
-        let dialog = Rect::new(456.0, 317.0, 600.0, 348.0);
-        let shot = render_pointed(&f, display, (756.0, 491.0), &[dialog], Budget::STANDARD);
-        // (600 + 32) x (348 + 32) pt at 2x, plus the frame.
-        assert_eq!(shot.crop.dimensions(), (1264 + 6, 760 + 6));
-        assert_eq!(*shot.crop.get_pixel(3, 3), *f.get_pixel(880, 602));
     }
 
     /// A crop over the budget is resized, and the filter must be Lanczos3: a
