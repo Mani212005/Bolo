@@ -1,3 +1,7 @@
+// Linux gives the clipboard back with `inject::give_back`; the rest of this
+// file is for macOS.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardItem {
     pub mime_type: String,
@@ -17,7 +21,7 @@ pub enum RestoreState {
     Pasted {
         expected_change_count: Option<i64>,
     },
-    #[cfg_attr(target_os = "macos", allow(dead_code))] // the Linux paste uses it
+    #[cfg_attr(not(test), allow(dead_code))] // only tests use it now
     Restored,
     Skipped,
 }
@@ -36,7 +40,6 @@ impl ClipboardStateMachine {
         }
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the macOS paste loop uses it
     pub fn state(&self) -> RestoreState {
         self.state
     }
@@ -68,7 +71,7 @@ impl ClipboardStateMachine {
         }
     }
 
-    #[cfg_attr(target_os = "macos", allow(dead_code))] // the Linux paste uses it
+    #[cfg_attr(not(test), allow(dead_code))] // only tests use it now
     pub fn should_restore(&self, current_change_count: Option<i64>) -> bool {
         match self.state {
             RestoreState::Pasted {
@@ -81,7 +84,7 @@ impl ClipboardStateMachine {
         }
     }
 
-    #[cfg_attr(target_os = "macos", allow(dead_code))] // the Linux paste uses it
+    #[cfg_attr(not(test), allow(dead_code))] // only tests use it now
     pub fn record_restored(&mut self) {
         if matches!(self.state, RestoreState::Pasted { .. }) {
             self.state = RestoreState::Restored;
@@ -91,14 +94,12 @@ impl ClipboardStateMachine {
 
 /// The user's clipboard while Bolo's words take its place.
 #[derive(Debug)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS says what changed the clipboard
 pub struct Waiting {
     pub original: ClipboardSnapshot,
     /// The change count of Bolo's words.
     pub words: Option<i64>,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl Waiting {
     /// What the user copied last. A dictation right after another finds the
     /// first one's words on the clipboard; those are not the user's.
@@ -150,11 +151,7 @@ pub fn snapshot_clipboard() -> Option<ClipboardSnapshot> {
     {
         macos_pasteboard::snapshot()
     }
-    #[cfg(target_os = "linux")]
-    {
-        linux_clipboard::snapshot()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(target_os = "macos"))]
     {
         None
     }
@@ -165,11 +162,7 @@ pub fn restore_clipboard(snapshot: &ClipboardSnapshot) -> bool {
     {
         macos_pasteboard::restore(snapshot)
     }
-    #[cfg(target_os = "linux")]
-    {
-        linux_clipboard::restore(snapshot)
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(target_os = "macos"))]
     {
         let _ = snapshot;
         false
@@ -747,116 +740,6 @@ pub mod macos_pasteboard {
             );
             assert_eq!(ours, theirs);
         }
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub mod linux_clipboard {
-    use super::{ClipboardItem, ClipboardSnapshot};
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    pub fn snapshot() -> Option<ClipboardSnapshot> {
-        if let Ok(output) = Command::new("wl-paste").arg("--list-types").output() {
-            if output.status.success() {
-                let types_str = String::from_utf8_lossy(&output.stdout);
-                let types: Vec<&str> = types_str
-                    .lines()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-
-                let mut items = Vec::new();
-                for t in types {
-                    if let Ok(out) = Command::new("wl-paste").args(["--type", t]).output() {
-                        if out.status.success() && !out.stdout.is_empty() {
-                            items.push(ClipboardItem {
-                                mime_type: t.to_string(),
-                                data: out.stdout,
-                            });
-                        }
-                    }
-                }
-
-                if !items.is_empty() {
-                    return Some(ClipboardSnapshot {
-                        items,
-                        change_count: None,
-                    });
-                }
-            }
-        }
-
-        if let Ok(output) = Command::new("xclip")
-            .args(["-selection", "clipboard", "-o"])
-            .output()
-        {
-            if output.status.success() && !output.stdout.is_empty() {
-                return Some(ClipboardSnapshot {
-                    items: vec![ClipboardItem {
-                        mime_type: "text/plain".to_string(),
-                        data: output.stdout,
-                    }],
-                    change_count: None,
-                });
-            }
-        }
-
-        None
-    }
-
-    pub fn restore(snapshot: &ClipboardSnapshot) -> bool {
-        let mut restored = false;
-        for item in &snapshot.items {
-            let wl_res = Command::new("timeout")
-                .arg("3")
-                .args(["wl-copy", "--type", &item.mime_type])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .and_then(|mut child| {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(&item.data);
-                    }
-                    child.wait()
-                });
-
-            if let Ok(status) = wl_res {
-                if status.success() {
-                    restored = true;
-                    continue;
-                }
-            }
-
-            let x_res = Command::new("timeout")
-                .arg("2")
-                .args([
-                    "xclip",
-                    "-selection",
-                    "clipboard",
-                    "-target",
-                    &item.mime_type,
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .and_then(|mut child| {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(&item.data);
-                    }
-                    child.wait()
-                });
-
-            if let Ok(status) = x_res {
-                if status.success() {
-                    restored = true;
-                    continue;
-                }
-            }
-        }
-        restored
     }
 }
 

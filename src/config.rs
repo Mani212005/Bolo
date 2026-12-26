@@ -438,7 +438,10 @@ pub struct InjectConfig {
     pub type_delay_ms: u64,
     #[serde(default = "default_true")]
     pub restore_clipboard: bool,
+    /// macOS only: Linux keeps the words on the clipboard for a fixed time
+    /// (`inject::give_back::GIVE_BACK_AFTER`).
     #[serde(default = "default_restore_delay_ms")]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub restore_delay_ms: u64,
     pub terminal: TerminalPasteConfig,
 }
