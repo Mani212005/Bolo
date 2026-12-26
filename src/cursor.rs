@@ -226,6 +226,8 @@ impl Cursor {
     /// cursor and have to make way.
     pub fn end(&self) -> bool {
         self.send(Msg::End);
+        // Not left to the follower: it says so only after the words are gone.
+        self.state.invalidate();
         self.state.at_cursor.swap(false, Ordering::SeqCst)
     }
 }
@@ -381,6 +383,10 @@ mod tests {
         cursor.first_words();
         assert!(cursor.takes_paste());
         assert!(cursor.end(), "the words have to make way for the paste");
+        assert!(
+            !cursor.takes_paste(),
+            "at once, not when the words are gone"
+        );
         assert_eq!(at(&rx), "pill");
         assert!(!cursor.takes_paste());
         assert!(!cursor.end());
