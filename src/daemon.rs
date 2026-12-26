@@ -1310,20 +1310,23 @@ async fn paste(
         None => None,
     };
     // Copy first; even if the chord fails the text is one Ctrl+V away.
-    clipboard.inject(text).await?;
+    if let Err(e) = clipboard.inject(text).await {
+        if let Some((users, after)) = users {
+            if let Some(earlier) = give_back::words_not_copied(users) {
+                give_back::give_back_in(after, earlier);
+            }
+        }
+        return Err(e);
+    }
     match chord.await {
         Ok(()) => {
             if let Some((users, after)) = users {
                 let id = tokio::task::spawn_blocking(move || give_back::after_words(users)).await?;
-                std::thread::spawn(move || {
-                    std::thread::sleep(after);
-                    give_back::give_back(id);
-                });
+                give_back::give_back_in(after, id);
             }
             Ok(Injected::new("paste"))
         }
         Err(e) => {
-            give_back::keep_words();
             eprintln!("[inject] paste chord failed ({e:#}); text is on the clipboard");
             Ok(Injected::new("clipboard"))
         }
@@ -3483,6 +3486,16 @@ mod tests {
             words: &str,
             busy: Duration,
         ) -> std::thread::JoinHandle<Vec<u8>> {
+            dictate_through(runtime, words, busy, Duration::ZERO)
+        }
+
+        /// Like [`dictate`], with a portal that takes `portal` to send Ctrl+V.
+        fn dictate_through(
+            runtime: &tokio::runtime::Runtime,
+            words: &str,
+            busy: Duration,
+            portal: Duration,
+        ) -> std::thread::JoinHandle<Vec<u8>> {
             let mut copier = ClipboardInjector::new(&crate::config::InjectConfig::default());
             let app = Mutex::new(None);
             // The portal returns once the keys are sent; the app reads later.
@@ -3497,6 +3510,7 @@ mod tests {
                     std::thread::sleep(busy);
                     clip("clip.data")
                 }));
+                std::thread::sleep(portal);
                 Ok(())
             };
             let injected = runtime
@@ -3548,6 +3562,30 @@ mod tests {
                 "an_app_busy_3_s_at_ctrl_v_pastes_the_words_then_the_users_copy_comes_back",
                 Duration::from_secs(3),
             );
+        }
+
+        #[test]
+        fn the_same_words_pasted_again_as_the_first_give_back_fires_still_arrive() {
+            if !in_child(
+                "the_same_words_pasted_again_as_the_first_give_back_fires_still_arrive",
+                "text/plain;charset=utf-8",
+                USERS,
+            ) {
+                return;
+            }
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let first = dictate(&runtime, WORDS, Duration::from_millis(50));
+            assert_eq!(first.join().unwrap(), WORDS.as_bytes());
+            // The first give-back fires while the second Ctrl+V is going out.
+            std::thread::sleep(GIVE_BACK - Duration::from_millis(500));
+            let again = dictate_through(&runtime, WORDS, BUSY, Duration::from_secs(1));
+            assert_eq!(
+                again.join().unwrap(),
+                WORDS.as_bytes(),
+                "the old clipboard came back in the middle of the paste"
+            );
+            std::thread::sleep(SETTLED);
+            assert_eq!(clipboard(), text(USERS));
         }
 
         #[test]

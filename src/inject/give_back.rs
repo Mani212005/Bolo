@@ -37,17 +37,25 @@ struct Offer {
 
 /// The part of the user's clipboard that comes back. wl-copy offers one type,
 /// so this is the text if there is some, else a picture, else the first type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Entry {
     mime: String,
     data: Vec<u8>,
 }
 
 /// The user's clipboard while a dictation's words are on it.
-struct Waiting {
+pub struct Waiting {
     id: u64,
     users: Entry,
     words: Offer,
+}
+
+/// The user's clipboard a paste gives back.
+pub enum Users {
+    /// The earlier dictation's, whose words are still on the clipboard.
+    Earlier(Waiting),
+    /// What is on the clipboard now.
+    Now(Entry),
 }
 
 /// At most one dictation waits: a later one takes over the user's clipboard.
@@ -113,35 +121,51 @@ fn entry(offer: Offer) -> Option<Entry> {
 
 /// Before Bolo copies its words: the user's clipboard, to give back later.
 /// Right after another dictation, the clipboard holds that one's words, and
-/// the user's clipboard is the one it was keeping; that one keeps waiting
-/// until [`after_words`] takes over, so a failed copy does not lose it.
-pub fn before_words() -> Option<Entry> {
+/// the user's clipboard is the one it was keeping. That one stops waiting, so
+/// its give-back cannot land in the middle of this paste.
+pub fn before_words() -> Option<Users> {
     let mut waiting = WAITING.lock().unwrap();
     let now = offer();
-    waiting.take_if(|it| it.words != now);
-    match &*waiting {
-        Some(it) => Some(it.users.clone()),
-        None => entry(now),
+    match waiting.take() {
+        Some(it) if it.words == now => Some(Users::Earlier(it)),
+        _ => entry(now).map(Users::Now),
     }
 }
 
 /// Once Ctrl+V has gone out with Bolo's words on the clipboard: keeps `users`
-/// for [`give_back`].
-pub fn after_words(users: Entry) -> u64 {
+/// to give back.
+pub fn after_words(users: Users) -> u64 {
+    let users = match users {
+        Users::Earlier(it) => it.users,
+        Users::Now(entry) => entry,
+    };
     let words = offer();
     let id = LAST_ID.fetch_add(1, Ordering::Relaxed) + 1;
     *WAITING.lock().unwrap() = Some(Waiting { id, users, words });
     id
 }
 
-/// The words just copied stay on the clipboard for good.
-pub fn keep_words() {
-    WAITING.lock().unwrap().take();
+/// The words could not be copied: the earlier dictation waits again, and
+/// this says which one to give back.
+pub fn words_not_copied(users: Users) -> Option<u64> {
+    let Users::Earlier(it) = users else {
+        return None;
+    };
+    let id = it.id;
+    *WAITING.lock().unwrap() = Some(it);
+    Some(id)
 }
 
-/// Gives the user's clipboard back after dictation `id`, unless a later
-/// dictation took over.
-pub fn give_back(id: u64) {
+/// Gives the user's clipboard back `after` from now, unless a later dictation
+/// took over from dictation `id`.
+pub fn give_back_in(after: Duration, id: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        give_back(id);
+    });
+}
+
+fn give_back(id: u64) {
     let mut waiting = WAITING.lock().unwrap();
     if let Some(it) = waiting.take_if(|it| it.id == id) {
         restore(it);
