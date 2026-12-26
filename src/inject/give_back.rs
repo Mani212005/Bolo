@@ -133,16 +133,18 @@ pub fn before_words() -> Option<Users> {
 }
 
 /// Once Ctrl+V has gone out with Bolo's words on the clipboard: keeps `users`
-/// to give back.
-pub fn after_words(users: Users) -> u64 {
+/// to give back. If the clipboard cannot be read, nothing comes back later
+/// and the words stay, since a copy made meanwhile could not be told apart.
+pub fn after_words(users: Users) -> Option<u64> {
     let users = match users {
         Users::Earlier(it) => it.users,
         Users::Now(entry) => entry,
     };
     let words = offer();
+    words.text.as_ref()?;
     let id = LAST_ID.fetch_add(1, Ordering::Relaxed) + 1;
     *WAITING.lock().unwrap() = Some(Waiting { id, users, words });
-    id
+    Some(id)
 }
 
 /// The words could not be copied: the earlier dictation waits again, and
@@ -188,8 +190,9 @@ pub fn give_back_now() {
 
 /// Runs with `WAITING` locked, so a dictation starting now waits for it.
 fn restore(it: Waiting) {
-    if offer() != it.words {
-        return; // the user copied something since
+    let now = offer();
+    if now.text.is_none() || now != it.words {
+        return; // unreadable, or the user copied something since
     }
     if let Err(e) = super::clipboard::copy(Some(&it.users.mime), &it.users.data) {
         eprintln!("[inject] could not give the clipboard back: {e:#}");

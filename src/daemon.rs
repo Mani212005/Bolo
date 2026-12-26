@@ -1322,7 +1322,9 @@ async fn paste(
         Ok(()) => {
             if let Some((users, after)) = users {
                 let id = tokio::task::spawn_blocking(move || give_back::after_words(users)).await?;
-                give_back::give_back_in(after, id);
+                if let Some(id) = id {
+                    give_back::give_back_in(after, id);
+                }
             }
             Ok(Injected::new("paste"))
         }
@@ -3427,6 +3429,7 @@ mod tests {
                 *) printf '%s\\n' \"$t\" ;; esac > \"$HOME/clip.types\"\n";
             let paste = "#!/bin/sh\n\
                 echo wl-paste >> \"$HOME/calls\"\n\
+                [ -e \"$HOME/wl-paste.fails\" ] && exit 1\n\
                 [ -s \"$HOME/clip.types\" ] || exit 1\n\
                 [ \"$1\" = --list-types ] && exec /bin/cat \"$HOME/clip.types\"\n\
                 [ \"$2\" = --type ] && { grep -qxF \"$3\" \"$HOME/clip.types\" || exit 1; }\n\
@@ -3463,7 +3466,7 @@ mod tests {
             std::fs::read(home().join(file)).unwrap()
         }
 
-        /// Makes copying with `tool` fail, or work again.
+        /// Makes `tool` fail, or work again.
         fn failing(tool: &str, fails: bool) {
             let marker = home().join(format!("{tool}.fails"));
             if fails {
@@ -3643,6 +3646,32 @@ mod tests {
             assert_eq!(app.join().unwrap(), WORDS.as_bytes());
             crate::inject::clipboard::set_clipboard("Copied meanwhile.").unwrap();
             std::thread::sleep(SETTLED);
+            assert_eq!(clipboard(), text(b"Copied meanwhile."));
+        }
+
+        #[test]
+        fn a_clipboard_that_cannot_be_read_after_the_copy_keeps_a_copy_made_meanwhile() {
+            if !in_child(
+                "a_clipboard_that_cannot_be_read_after_the_copy_keeps_a_copy_made_meanwhile",
+                "text/plain;charset=utf-8",
+                USERS,
+            ) {
+                return;
+            }
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mut copier = ClipboardInjector;
+            let chord = async {
+                failing("wl-paste", true);
+                Ok(())
+            };
+            let injected = runtime
+                .block_on(paste(WORDS, &mut copier, chord, Some(GIVE_BACK)))
+                .unwrap();
+            assert_eq!(injected.method, "paste");
+            assert_eq!(clipboard(), text(WORDS.as_bytes()));
+            crate::inject::clipboard::set_clipboard("Copied meanwhile.").unwrap();
+            std::thread::sleep(SETTLED);
+            failing("wl-paste", false);
             assert_eq!(clipboard(), text(b"Copied meanwhile."));
         }
 
