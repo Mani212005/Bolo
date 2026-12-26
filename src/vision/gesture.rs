@@ -6,13 +6,6 @@ pub struct CircleGesture {
     pub radius: f64,
 }
 
-impl CircleGesture {
-    #[allow(dead_code)]
-    pub fn new(center: (f64, f64), radius: f64) -> Self {
-        Self { center, radius }
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct Bounds {
     min_x: f64,
@@ -62,11 +55,6 @@ impl CircleGestureDetector {
         self.waiting_for_exit = None;
     }
 
-    #[allow(dead_code)]
-    pub fn minimum_angle_degrees(&self) -> f64 {
-        self.minimum_angle_degrees
-    }
-
     pub fn add(&mut self, point: (f64, f64), time: f64) -> Option<CircleGesture> {
         if let Some(gesture) = self.waiting_for_exit {
             let dist = (point.0 - gesture.center.0).hypot(point.1 - gesture.center.1);
@@ -90,10 +78,6 @@ impl CircleGestureDetector {
         self.samples.push(Sample { point, time });
         let cutoff = time - self.window;
         self.samples.retain(|s| s.time >= cutoff);
-
-        if time < self.cooldown_until || self.samples.len() < 12 {
-            return None;
-        }
 
         let gesture = Self::recognized_gesture(
             &self.samples,
@@ -266,15 +250,15 @@ mod tests {
     #[test]
     fn test_circle_threshold_clamping() {
         assert_eq!(
-            CircleGestureDetector::default().minimum_angle_degrees(),
+            CircleGestureDetector::default().minimum_angle_degrees,
             315.0
         );
         assert_eq!(
-            CircleGestureDetector::new(290.0).minimum_angle_degrees(),
+            CircleGestureDetector::new(290.0).minimum_angle_degrees,
             300.0
         );
         assert_eq!(
-            CircleGestureDetector::new(370.0).minimum_angle_degrees(),
+            CircleGestureDetector::new(370.0).minimum_angle_degrees,
             359.0
         );
     }

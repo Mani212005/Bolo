@@ -321,7 +321,7 @@ def main():
 
     lab = Lab(args.bolo, args.pill)
     try:
-        run_checks(lab, args)
+        run_checks(lab)
     finally:
         lab.close()
     if failures:
@@ -332,7 +332,7 @@ def main():
     print("\nall pill checks passed")
 
 
-def run_checks(lab, args):
+def run_checks(lab):
     print("daemon and pill")
     if not check(lab.start_daemon(), "private daemon is up"):
         print(open(os.path.join(lab.home, "daemon.log")).read())

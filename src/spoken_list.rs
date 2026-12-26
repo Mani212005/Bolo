@@ -570,17 +570,13 @@ pub fn layout(segments: &[(&str, Role)]) -> Option<Layout> {
         return None;
     }
 
-    let mut seen_item = false;
+    // Both callers send lead-in and "before" segments only ahead of the items.
     let mut scanned = scanned.into_iter();
     for (text, role) in segments {
         match role {
-            Role::LeadIn | Role::Before if !seen_item => lead.push(text.trim().to_string()),
-            Role::LeadIn | Role::Before | Role::After if seen_item => {
-                tail.push(text.trim().to_string())
-            }
+            Role::LeadIn | Role::Before => lead.push(text.trim().to_string()),
             Role::After => tail.push(text.trim().to_string()),
             Role::Item => {
-                seen_item = true;
                 let segs = scanned.next()?;
                 let whole_sentence = segs.len() == 1;
                 for seg in segs {
@@ -601,7 +597,6 @@ pub fn layout(segments: &[(&str, Role)]) -> Option<Layout> {
                     }
                 }
             }
-            _ => unreachable!(),
         }
     }
 

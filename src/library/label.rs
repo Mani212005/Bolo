@@ -884,7 +884,6 @@ mod tests {
                 kind: "dictation".into(),
                 text: text.into(),
                 duration_s: None,
-                image_count: 0,
                 redacted: false,
             },
             spans,

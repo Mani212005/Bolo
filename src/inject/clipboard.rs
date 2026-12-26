@@ -1,16 +1,9 @@
 use super::TextInjector;
-use crate::config::InjectConfig;
 use anyhow::Context;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
 pub struct ClipboardInjector;
-
-impl ClipboardInjector {
-    pub fn new(_cfg: &InjectConfig) -> Self {
-        Self
-    }
-}
 
 fn pipe_to(cmd: &[&str], secs: &str, text: &str) -> anyhow::Result<()> {
     let mut child = Command::new("timeout")
@@ -50,20 +43,5 @@ impl TextInjector for ClipboardInjector {
         tokio::task::spawn_blocking(move || set_clipboard(&text)).await??;
 
         Ok(())
-    }
-
-    fn name(&self) -> &'static str {
-        "clipboard"
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_clipboard_injector_name() {
-        let injector = ClipboardInjector;
-        assert_eq!(injector.name(), "clipboard");
     }
 }

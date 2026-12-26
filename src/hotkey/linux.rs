@@ -70,7 +70,7 @@ fn watch_keyboard(
                 break;
             }
         };
-        for raw in buf[..n].chunks_exact(INPUT_EVENT_SIZE) {
+        for raw in buf[..n].as_chunks::<INPUT_EVENT_SIZE>().0 {
             if let Some(event) = KeyEvent::parse(raw) {
                 let triggered = tap.lock().unwrap().feed(device_id, event);
                 if triggered {
@@ -104,10 +104,7 @@ struct KeyEvent {
 }
 
 impl KeyEvent {
-    fn parse(raw: &[u8]) -> Option<Self> {
-        if raw.len() != INPUT_EVENT_SIZE {
-            return None;
-        }
+    fn parse(raw: &[u8; INPUT_EVENT_SIZE]) -> Option<Self> {
         let long = |i: usize| -> i64 {
             let bytes = &raw[i * LONG..(i + 1) * LONG];
             if LONG == 8 {
@@ -377,12 +374,12 @@ mod tests {
         raw.extend_from_slice(&EV_KEY.to_ne_bytes());
         raw.extend_from_slice(&KEY_LEFTCTRL.to_ne_bytes());
         raw.extend_from_slice(&1i32.to_ne_bytes());
-        assert_eq!(KeyEvent::parse(&raw), Some(key(KEY_LEFTCTRL, 1, 12_345)));
+        let raw: &mut [u8; INPUT_EVENT_SIZE] = raw.as_mut_slice().try_into().unwrap();
+        assert_eq!(KeyEvent::parse(raw), Some(key(KEY_LEFTCTRL, 1, 12_345)));
         // Non-key events (EV_SYN, EV_MSC) are skipped.
         let at = 2 * LONG;
         raw[at..at + 2].copy_from_slice(&4u16.to_ne_bytes());
-        assert_eq!(KeyEvent::parse(&raw), None);
-        assert_eq!(KeyEvent::parse(&raw[1..]), None);
+        assert_eq!(KeyEvent::parse(raw), None);
     }
 
     /// Excerpt of `/proc/bus/input/devices` from a 64-bit laptop.

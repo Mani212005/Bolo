@@ -39,7 +39,6 @@ pub struct PromptRow {
     pub kind: String,
     pub text: String,
     pub duration_s: Option<f64>,
-    pub image_count: u32,
     pub redacted: bool,
 }
 
@@ -342,7 +341,7 @@ impl Store {
     /// Live prompts, oldest first.
     pub fn live_prompts(&self) -> anyhow::Result<Vec<PromptRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT rowid, id, source, ts, kind, text, duration_s, image_count, redacted
+            "SELECT rowid, id, source, ts, kind, text, duration_s, redacted
              FROM prompt WHERE state = 0 ORDER BY ts, rowid",
         )?;
         let rows = stmt
@@ -356,8 +355,7 @@ impl Store {
                     kind: r.get(4)?,
                     text: r.get(5)?,
                     duration_s: r.get(6)?,
-                    image_count: r.get::<_, i64>(7)? as u32,
-                    redacted: r.get::<_, i64>(8)? != 0,
+                    redacted: r.get::<_, i64>(7)? != 0,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;

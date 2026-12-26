@@ -493,7 +493,6 @@ fn preview_source(
             kind: r.kind.as_str().to_string(),
             text: r.text.clone(),
             duration_s: r.duration_s,
-            image_count: r.image_count as u32,
             redacted: false,
         });
     }

@@ -80,21 +80,6 @@ pub trait TextInjector: Send + Sync {
         let _ = images;
         self.inject(text).await
     }
-    /// Deliver `text` and optionally an accompanying image to the user's focused application.
-    #[allow(dead_code)]
-    async fn inject_with_image(
-        &mut self,
-        text: &str,
-        image_path: Option<&std::path::Path>,
-    ) -> anyhow::Result<()> {
-        let images = image_path
-            .map(|p| vec![p.to_path_buf()])
-            .unwrap_or_default();
-        self.inject_with_images(text, &images).await
-    }
-    /// Human-readable name for logs/notifications.
-    #[allow(dead_code)]
-    fn name(&self) -> &'static str;
 }
 
 #[cfg(test)]

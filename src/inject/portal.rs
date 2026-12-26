@@ -126,8 +126,4 @@ impl TextInjector for PortalInjector {
         }
         Ok(())
     }
-
-    fn name(&self) -> &'static str {
-        "portal"
-    }
 }

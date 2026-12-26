@@ -58,35 +58,14 @@ pub fn build_set_image_applescript(path: &Path) -> String {
 
 pub use super::format_image_paths_for_cli;
 
-/// Selects the last captured screenshot image from a session image list.
-#[allow(dead_code)]
-pub fn select_last_session_image(images: &[PathBuf]) -> Option<&Path> {
-    images.last().map(|p| p.as_path())
-}
-
 /// Checks whether the frontmost application is a terminal emulator or CLI prompt.
 pub fn is_terminal_app(bundle_id: Option<&str>, app_name: Option<&str>) -> bool {
-    let terminal_ids = [
-        "com.apple.terminal",
-        "com.googlecode.iterm2",
-        "net.kovidgoyal.kitty",
-        "io.alacritty",
-        "org.alacritty",
-        "com.mitchellh.ghostty",
-        "com.github.wez.wezterm",
-        "dev.warp.warp-stable",
-        "dev.warp.warp",
-        "co.zeit.hyper",
-        "org.tabby",
-        "com.termius-danilook.mac",
-    ];
+    // Terminals whose ids hold none of the words checked below.
+    let terminal_ids = ["co.zeit.hyper", "org.tabby", "com.termius-danilook.mac"];
 
     if let Some(id) = bundle_id {
         let id_lower = id.to_lowercase();
-        if terminal_ids
-            .iter()
-            .any(|t| id_lower == *t || id_lower.contains(t))
-        {
+        if terminal_ids.iter().any(|t| id_lower.contains(t)) {
             return true;
         }
         if id_lower.contains("terminal")
@@ -426,17 +405,6 @@ impl MacOsTextInjector {
         })
         .await?
     }
-
-    pub async fn inject_with_image(
-        &mut self,
-        text: &str,
-        image_path: Option<&Path>,
-    ) -> anyhow::Result<PasteOutcome> {
-        let images = image_path
-            .map(|p| vec![p.to_path_buf()])
-            .unwrap_or_default();
-        self.inject_with_images(text, &images).await
-    }
 }
 
 #[async_trait::async_trait]
@@ -449,19 +417,6 @@ impl TextInjector for MacOsTextInjector {
     async fn inject_with_images(&mut self, text: &str, images: &[PathBuf]) -> anyhow::Result<()> {
         MacOsTextInjector::inject_with_images(self, text, images).await?;
         Ok(())
-    }
-
-    async fn inject_with_image(
-        &mut self,
-        text: &str,
-        image_path: Option<&Path>,
-    ) -> anyhow::Result<()> {
-        MacOsTextInjector::inject_with_image(self, text, image_path).await?;
-        Ok(())
-    }
-
-    fn name(&self) -> &'static str {
-        "macos"
     }
 }
 
@@ -1023,31 +978,6 @@ mod tests {
         assert_eq!(
             format_image_paths_for_cli(&multiple),
             "\"/tmp/session_1/context-1.png\" \"/tmp/session_1/context-2.png\""
-        );
-    }
-
-    #[test]
-    fn test_select_last_session_image_selection() {
-        // Case 1: No images captured
-        let empty_images: Vec<PathBuf> = Vec::new();
-        assert_eq!(select_last_session_image(&empty_images), None);
-
-        // Case 2: Single image captured
-        let single_image = vec![PathBuf::from("/tmp/session_1/context-1.png")];
-        assert_eq!(
-            select_last_session_image(&single_image),
-            Some(Path::new("/tmp/session_1/context-1.png"))
-        );
-
-        // Case 3: Multiple images captured
-        let multiple_images = vec![
-            PathBuf::from("/tmp/session_1/context-1.png"),
-            PathBuf::from("/tmp/session_1/context-2.png"),
-            PathBuf::from("/tmp/session_1/context-3.png"),
-        ];
-        assert_eq!(
-            select_last_session_image(&multiple_images),
-            Some(Path::new("/tmp/session_1/context-3.png"))
         );
     }
 

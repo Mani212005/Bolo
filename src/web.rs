@@ -810,7 +810,7 @@ pub(crate) fn route(
             "daemon is {} — finish the dictation first",
             phase.as_str()
         );
-        let (text, audio_id) = crate::mictest::run(&fresh, 3)?;
+        let (text, audio_id) = crate::mictest::run(&fresh)?;
         return Ok(WebResponse::Json(
             json!({ "text": text, "audio_id": audio_id }),
         ));
