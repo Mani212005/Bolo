@@ -549,6 +549,9 @@ async fn recover_draft(draft: &mut Draft, stt: &dyn SttProvider) -> anyhow::Resu
 async fn recover_checkpoint(audio_id: &str, stt: &dyn SttProvider) -> anyhow::Result<Step> {
     let pcm = fs::read(checkpoint_path(audio_id))?;
     let (wav, duration_s) = pcm_to_wav(&pcm)?;
+    // Known limitation: only the segment whose audio id is the row's id is
+    // recognised, so an earlier segment of a multi-segment dictation whose
+    // draft a full disk kept off disk can still come back as a second row.
     if crate::userdata::history_has_id(audio_id)? {
         if !crate::userdata::recordings_dir()
             .join(format!("{audio_id}.wav"))

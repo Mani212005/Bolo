@@ -494,7 +494,7 @@ fn is_disk_full(e: &std::io::Error) -> bool {
 /// What to say once a dictation is done when a full disk got in its way.
 /// `recording_lost`: a recording did not fit. `history_lost`: its History row
 /// did not fit. `failed`: the session failed on a full disk before its words
-/// were saved, so it is left for recovery.
+/// were saved.
 fn disk_full_message(
     recording_lost: bool,
     history_lost: bool,
@@ -504,7 +504,7 @@ fn disk_full_message(
     if history_lost {
         Some("Your disk was full, so this dictation was not saved to History. Alt+I types its text again.")
     } else if failed {
-        Some("Your disk was full, so this dictation is kept and goes to History when Bolo next starts.")
+        Some("Your disk was full, so this dictation could not be finished. Any of its speech Bolo kept goes to History when Bolo next starts.")
     } else if !recording_lost {
         None
     } else if in_history {
@@ -2458,12 +2458,12 @@ mod tests {
             says(true, true, false, false),
             Some("Your disk was full, so this dictation was not saved to History. Alt+I types its text again.")
         );
-        // A session that failed on a full disk is kept for recovery, whether
-        // or not its recording fit.
+        // A session that failed on a full disk claims neither that it was
+        // kept nor that it was lost, whether or not its recording fit.
         for recording_lost in [false, true] {
             assert_eq!(
                 says(recording_lost, false, true, false),
-                Some("Your disk was full, so this dictation is kept and goes to History when Bolo next starts.")
+                Some("Your disk was full, so this dictation could not be finished. Any of its speech Bolo kept goes to History when Bolo next starts.")
             );
         }
     }
