@@ -330,7 +330,10 @@ mod tests {
             message.starts_with("Bolo could not save everything when you last dictated: the recording of that dictation was not saved (Permission denied"),
             "{message}"
         );
-        assert!(message.ends_with(" Your words are in History."), "{message}");
+        assert!(
+            message.ends_with(" Your words are in History."),
+            "{message}"
+        );
     }
 
     #[test]
