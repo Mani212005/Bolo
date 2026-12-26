@@ -211,9 +211,6 @@ class Bolo(Daemon):
         self.command("toggle")
         self.wait(lambda: self.heard > heard + 5, 10, "the test sound")
 
-    def stop(self):
-        self.command("toggle")
-
     def finish(self):
         self.wait(lambda: self.saw(type="outcome"), 40, "an outcome")
         time.sleep(0.8)
@@ -430,7 +427,8 @@ def cases(lab):
         time.sleep(0.4)
         checks["Bolo is still processing"] = bolo.command("status") == "processing"
         checks["the page has the link at once"] = page.text() == f"Hi team, {LINK}"
-        outcome = finish(bolo, checks, f"Hi team, {LINK} {FINAL}")
+        outcome = finish(bolo, checks, f"Hi team, {LINK} {FINAL}")  # presses again, while Bolo is processing
+        checks["that press starts no second recording"] = sum(e.get("phase") == "recording" for e in bolo.events) == 1
         checks["the clipboard is as before the paste"] = app("clip")["clip"] == LINK + " "
         return outcome, checks
 
