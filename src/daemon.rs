@@ -1617,6 +1617,12 @@ fn finalize(
         Ok(Ending::Delivered(Transcribed { injected, text }))
     });
     let closing = finalize_outcome(&outcome, capped);
+    if let Err(e) = &outcome {
+        disk_full |= e
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .any(is_disk_full);
+    }
     if !recording_failures.is_empty() && !disk_full {
         notify(
             cfg,
@@ -1661,15 +1667,15 @@ fn finalize(
         }
         Err(e) => {
             eprintln!("[daemon] session failed: {e:#}");
-            notify(
-                cfg,
-                &format!(
-                    "Error: {e}. The recording is kept and goes to History when Bolo next starts or after the next failed dictation"
-                ),
-            );
+            let what = if disk_full {
+                disk_full_message(false, saved.is_some())
+            } else {
+                "The recording is kept and goes to History when Bolo next starts or after the next failed dictation"
+            };
+            notify(cfg, &format!("Error: {e}. {what}"));
         }
     }
-    if disk_full {
+    if disk_full && (in_history || outcome.is_ok()) {
         // Said after the result, so it is the banner on top.
         notify(cfg, disk_full_message(in_history, saved.is_some()));
     }

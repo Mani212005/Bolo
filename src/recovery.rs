@@ -549,6 +549,15 @@ async fn recover_draft(draft: &mut Draft, stt: &dyn SttProvider) -> anyhow::Resu
 async fn recover_checkpoint(audio_id: &str, stt: &dyn SttProvider) -> anyhow::Result<Step> {
     let pcm = fs::read(checkpoint_path(audio_id))?;
     let (wav, duration_s) = pcm_to_wav(&pcm)?;
+    if crate::userdata::history_has_id(audio_id)? {
+        if !crate::userdata::recordings_dir()
+            .join(format!("{audio_id}.wav"))
+            .is_file()
+        {
+            crate::userdata::save_recording_wav(audio_id, &wav)?;
+        }
+        return Ok(Step::Done { saved: false });
+    }
     crate::userdata::save_recording_wav(audio_id, &wav)?;
     match transcribe(stt, wav).await {
         Ok(Some(text)) if !text.is_empty() => {
@@ -1002,6 +1011,53 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(history(&home).len(), 1);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_checkpoint_of_a_dictation_already_in_history_only_restores_its_recording() {
+        const TEST: &str =
+            "a_checkpoint_of_a_dictation_already_in_history_only_restores_its_recording";
+        if std::env::var(CHILD).as_deref() == Ok("run") {
+            // Saved to History, but its draft and recording were not
+            // written: the disk was full.
+            crate::userdata::save_history(crate::userdata::HistoryRecord {
+                id: Some("rec_5000"),
+                kind: "dictation",
+                text: "Saved on a full disk.",
+                audio_id: Some("rec_5000"),
+                duration_s: Some(1.0),
+                images: None,
+                context: crate::userdata::HistoryContext::from_app(None),
+            })
+            .unwrap();
+            let mut checkpoint = Checkpoint::new("rec_5000".to_string());
+            checkpoint.append(&tone());
+            checkpoint.hand_over();
+            disown(&checkpoint_path("rec_5000"));
+            let stt = ScriptedStt::new(vec![transcript("Heard again.")]);
+            let report = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(recover_pending(&stt));
+            assert_eq!(report, Recovered::default());
+            assert!(stt.calls.lock().unwrap().is_empty());
+            return;
+        }
+        let home = scratch_home("checkpoint-in-history");
+        let out = child(TEST, &home, "run");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows = history(&home);
+        assert_eq!(rows.len(), 1, "no second row for the same dictation");
+        assert_eq!(rows[0]["text"], "Saved on a full disk.");
+        let wav = home.join(".local/share/bolo/recordings/rec_5000.wav");
+        assert_eq!(wav_samples(&wav), tone());
+        assert!(!home
+            .join(".local/share/bolo/recovery/rec_5000.pcm")
+            .exists());
         fs::remove_dir_all(home).unwrap();
     }
 

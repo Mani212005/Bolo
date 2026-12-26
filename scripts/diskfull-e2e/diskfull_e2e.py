@@ -403,9 +403,9 @@ class Checks:
             self.expect(declared == size - 44 and size > 44 and not name.startswith("."),
                         f"recordings/{name} is cut off or empty ({size} bytes)")
         if final:
-            tmp = os.path.join(rig.data, "tmp")
-            left = os.listdir(tmp) if os.path.isdir(tmp) else []
-            self.expect(not left, f"temp files left behind: {left}")
+            for tmp in (os.path.join(rig.data, "tmp"), os.path.join(rig.run, "bolo")):
+                left = os.listdir(tmp) if os.path.isdir(tmp) else []
+                self.expect(not left, f"temp files left behind in {tmp}: {left}")
 
     def told(self, rig):
         notes = rig.notifications()
@@ -435,20 +435,10 @@ def seed_history(rig, short_of_page):
     os.chmod(path, 0o600)
 
 
-def keep_tmp_off_disk(rig):
-    """Puts Bolo's private temp dir (the speech engine's copy of the audio) on a
-    roomy owner-only dir, so only the history, recording and checkpoint writes
-    meet the full disk."""
-    roomy = os.path.join(rig.home, "roomy-tmp")
-    os.makedirs(roomy, mode=0o700)
-    os.symlink(roomy, os.path.join(rig.data, "tmp"))
-
-
 def scenario_history(rig):
     """(a), (b) The history row meets the full disk part way through a page,
     and the recording does not fit."""
     c = Checks("history: a row and a recording cut short by a full disk")
-    keep_tmp_off_disk(rig)
     seed_history(rig, 120)
     rig.start()
     rig.fill()
@@ -470,7 +460,6 @@ def scenario_history(rig):
 def scenario_checkpoint(rig):
     """(c) The disk is full as a take starts, space comes back, Bolo is killed."""
     c = Checks("checkpoint: space comes back mid-take, then a crash")
-    keep_tmp_off_disk(rig)
     rig.start()
     rig.fill()
     rig.say("Words of a take cut short by a crash.")
