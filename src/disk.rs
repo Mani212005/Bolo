@@ -86,14 +86,15 @@ pub fn unsaved_message(
     unsaved_text(what, recording, history, delivered, false)
 }
 
-/// [`unsaved_message`]; `disk_named`: the words next to it already say the
-/// disk is full.
+/// [`unsaved_message`]; `later`: told after the dictation (on the
+/// dashboard), when the disk may have room again, so it says what was so
+/// then, not what is so now.
 fn unsaved_text(
     what: &str,
     recording: Option<&io::Error>,
     history: Option<&io::Error>,
     delivered: bool,
-    disk_named: bool,
+    later: bool,
 ) -> Option<String> {
     let lost = match (recording.is_some(), history.is_some()) {
         (false, false) => return None,
@@ -103,18 +104,17 @@ fn unsaved_text(
     };
     let errors: Vec<&io::Error> = recording.into_iter().chain(history).collect();
     let full = errors.iter().any(|e| is_full(e));
-    let mut message = if full && disk_named {
-        let mut chars = lost.chars();
-        let first = chars.next().map(|c| c.to_uppercase().to_string());
-        format!("{}{}.", first.unwrap_or_default(), chars.as_str())
-    } else if full {
-        format!("Your disk is full, so {lost}.")
-    } else {
-        let why: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
-        format!(
-            "Bolo could not save everything: {lost} ({}).",
-            why.join("; ")
-        )
+    let mut message = match (full, later) {
+        (true, false) => format!("Your disk is full, so {lost}."),
+        (true, true) => format!("Your disk was full when you last dictated, so {lost}."),
+        (false, _) => {
+            let why: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
+            let when = if later { " when you last dictated" } else { "" };
+            format!(
+                "Bolo could not save everything{when}: {lost} ({}).",
+                why.join("; ")
+            )
+        }
     };
     if history.is_some() {
         message.push_str(if delivered {
@@ -122,11 +122,13 @@ fn unsaved_text(
         } else {
             " Alt+I types the text."
         });
-        message.push_str(if full {
-            " It goes to History as soon as you free up some space; until then Bolo keeps it only while it runs."
-        } else {
-            " It goes to History as soon as Bolo can save again; until then Bolo keeps it only while it runs."
+        message.push_str(match (full, later) {
+            (true, false) => " It goes to History as soon as you free up some space; until then Bolo keeps it only while it runs.",
+            (true, true) => " It will be saved to History once there is space; until then Bolo keeps it only while it runs.",
+            (false, _) => " It goes to History as soon as Bolo can save again; until then Bolo keeps it only while it runs.",
         });
+    } else if later {
+        message.push_str(" Your words are in History.");
     } else if full {
         message.push_str(" Free up some space to keep your recordings.");
     }
@@ -178,11 +180,10 @@ pub fn set_last_unsaved(
 /// last dictation could not save while that is still so.
 pub fn notices() -> Vec<String> {
     let mut notices: Vec<String> = low_space_warning().into_iter().collect();
-    let disk_named = notices.iter().any(|n| n.starts_with(FULL_LEAD));
     let mut last = LAST_UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(unsaved) = last.as_mut() {
         let rows_waiting = crate::userdata::unsaved_history_rows();
-        match unsaved.message_now(crate::userdata::recording_exists, rows_waiting, disk_named) {
+        match unsaved.message_now(crate::userdata::recording_exists, rows_waiting) {
             Some(message) => notices.push(message),
             None => *last = None,
         }
@@ -198,7 +199,6 @@ impl Unsaved {
         &mut self,
         recording_saved: impl Fn(&str) -> bool,
         rows_waiting: usize,
-        disk_named: bool,
     ) -> Option<String> {
         if self
             .recording
@@ -211,11 +211,11 @@ impl Unsaved {
             self.history = None;
         }
         unsaved_text(
-            "your last dictation",
+            "that dictation",
             self.recording.as_ref().map(|(_, e)| e),
             self.history.as_ref(),
             self.delivered,
-            disk_named,
+            true,
         )
     }
 }
@@ -290,31 +290,47 @@ mod tests {
     }
 
     #[test]
-    fn the_notice_drops_what_was_saved_after_all() {
+    fn the_dashboard_notice_says_what_was_so_when_you_dictated() {
         let mut unsaved = Unsaved {
             recording: Some(("rec_1".to_string(), full())),
             history: Some(full()),
             delivered: true,
         };
-        let message = unsaved.message_now(|_| false, 1, false).unwrap();
-        assert!(
-            message.contains("no recording, and not in History yet"),
-            "{message}"
+        assert_eq!(
+            unsaved.message_now(|_| false, 1).unwrap(),
+            "Your disk was full when you last dictated, so that dictation was not saved: no recording, and not in History yet. The text was still pasted; Alt+I types it again. It will be saved to History once there is space; until then Bolo keeps it only while it runs."
         );
-        // Next to "Your disk is full." it does not say so again.
-        let message = unsaved.message_now(|_| false, 1, true).unwrap();
-        assert!(
-            message.starts_with("Your last dictation was not saved: no recording"),
-            "{message}"
+        // The row went in once there was space; the recording did not.
+        assert_eq!(
+            unsaved.message_now(|_| false, 0).unwrap(),
+            "Your disk was full when you last dictated, so the recording of that dictation was not saved. Your words are in History."
         );
         // Recovery saved the recording from its checkpoint.
-        let message = unsaved.message_now(|id| id == "rec_1", 1, false).unwrap();
+        assert_eq!(unsaved.message_now(|id| id == "rec_1", 0), None);
+
+        let mut unsaved = Unsaved {
+            recording: Some(("rec_2".to_string(), full())),
+            history: Some(full()),
+            delivered: true,
+        };
+        assert_eq!(
+            unsaved.message_now(|id| id == "rec_2", 1).unwrap(),
+            "Your disk was full when you last dictated, so that dictation is not in History yet. The text was still pasted; Alt+I types it again. It will be saved to History once there is space; until then Bolo keeps it only while it runs."
+        );
+        assert_eq!(unsaved.message_now(|_| true, 0), None);
+
+        let denied = io::Error::from_raw_os_error(libc::EACCES);
+        let mut unsaved = Unsaved {
+            recording: Some(("rec_3".to_string(), denied)),
+            history: None,
+            delivered: true,
+        };
+        let message = unsaved.message_now(|_| false, 0).unwrap();
         assert!(
-            message.starts_with("Your disk is full, so your last dictation is not in History yet."),
+            message.starts_with("Bolo could not save everything when you last dictated: the recording of that dictation was not saved (Permission denied"),
             "{message}"
         );
-        // The row went in with the next write.
-        assert_eq!(unsaved.message_now(|_| false, 0, false), None);
+        assert!(message.ends_with(" Your words are in History."), "{message}");
     }
 
     #[test]

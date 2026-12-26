@@ -572,7 +572,7 @@ def scenario_loop(rig, takes=10, leave=0):
     said.append("Loop dictation once space was back.")
     rig.show("after freeing space and dictating again")
     notices = rig.poll().get("save_notices", [])
-    c.expect(not [n for n in notices if "last dictation" in n],
+    c.expect(not [n for n in notices if "when you last dictated" in n],
              f"the dashboard still says the last dictation was not saved: {notices}")
     rig.quit()
     rig.say("Recovered speech from a checkpoint.")
