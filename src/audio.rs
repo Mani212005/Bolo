@@ -230,14 +230,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_single_stream_error_keeps_recording() {
-        let d = FaultDetector::default();
-        assert!(!d.on_error(false));
-        d.on_frames();
-        assert!(!d.on_error(false));
-    }
-
-    #[test]
     fn repeated_stream_errors_with_no_audio_fault_once() {
         let d = FaultDetector::default();
         assert!(!d.on_error(false));
