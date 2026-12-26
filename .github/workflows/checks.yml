@@ -45,7 +45,7 @@ jobs:
             while IFS= read -r f; do
               [ -n "$f" ] || continue
               case "$f" in
-                Cargo.toml|Cargo.lock|config.toml|assets/sounds/*|.github/workflows/checks.yml)
+                Cargo.toml|Cargo.lock|config.toml|assets/sounds/*|scripts/focus-e2e/*|scripts/live-e2e/*|.github/workflows/checks.yml)
                   rust=true ;;
                 src/ui/BoloPill.swift|src/ui/BoloApp.swift)
                   ;;
