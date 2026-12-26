@@ -808,15 +808,6 @@ mod tests {
                 .collect()
         };
         let (a, b) = (words(a), words(b));
-        let mut row: Vec<usize> = (0..=b.len()).collect();
-        for (i, x) in a.iter().enumerate() {
-            let mut diagonal = std::mem::replace(&mut row[0], i + 1);
-            for (j, y) in b.iter().enumerate() {
-                let change = diagonal + usize::from(x != y);
-                diagonal = row[j + 1];
-                row[j + 1] = change.min(row[j] + 1).min(diagonal + 1);
-            }
-        }
-        row[b.len()] as f64 / a.len().max(b.len()).max(1) as f64
+        crate::library::search::edit_distance(&a, &b) as f64 / a.len().max(b.len()).max(1) as f64
     }
 }

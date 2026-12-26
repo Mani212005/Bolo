@@ -29,7 +29,7 @@ mod owner;
 mod prd;
 mod registry;
 mod schedule;
-mod search;
+pub(crate) mod search;
 mod server;
 mod store;
 mod story;
