@@ -202,6 +202,11 @@ class Daemon:
     def saw(self, **want):
         return any(want.items() <= event.items() for event in self.events)
 
+    def stop(self):
+        """Presses until Bolo says that it counted: within 0.8 s of the start it
+        ignores a press, as a double tap, and says nothing."""
+        self.wait(lambda: self.command("toggle") in ("ok stopping", "ok finishing"), 10, "Bolo to take the press")
+
     def dictate(self, text, while_transcribing=lambda: None, while_pasting=None):
         """One dictation. Returns (outcome event, number of stubbed Cmd+V presses)."""
         with open(os.path.join(self.home, "stt-next.txt"), "w") as f:
@@ -215,7 +220,7 @@ class Daemon:
         # Without any sound in it, the recording ends as "no speech".
         heard = self.heard
         self.wait(lambda: self.heard > heard + 20, 10, "the test sound")
-        self.command("toggle")
+        self.stop()
         self.wait(lambda: self.saw(phase="processing"), 10, "the recording to stop")
         time.sleep(0.2)
         while_transcribing()

@@ -211,9 +211,6 @@ class Bolo(Daemon):
         self.command("toggle")
         self.wait(lambda: self.heard > heard + 5, 10, "the test sound")
 
-    def stop(self):
-        self.command("toggle")
-
     def finish(self):
         self.wait(lambda: self.saw(type="outcome"), 40, "an outcome")
         time.sleep(0.8)
