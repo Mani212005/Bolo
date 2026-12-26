@@ -158,9 +158,7 @@ pub fn table_region(
 /// A wide, short element under the pointer that [`super::shot::choose_region`]
 /// would skip as too small.
 fn is_short_row(row: &Rect, pointer: (f64, f64)) -> bool {
-    row.w > 0.0
-        && row.h > 0.0
-        && row.contains(pointer)
+    row.contains(pointer)
         && row.w >= MIN_ROW_ASPECT * row.h
         && row.h + 2.0 * ELEMENT_PADDING < MIN_ELEMENT.1
 }

@@ -1044,8 +1044,8 @@ mod tests {
         assert_eq!(out.thaws, 1, "the plain move after the hold thaws");
         assert_eq!(out.moves.last(), Some(&PointerMove::Pass));
         // And the next press freezes again.
-        let mut again = events.clone();
         let offset = events.last().unwrap().0 + 100;
+        let mut again = events;
         again.extend(
             recorded_circle()
                 .into_iter()

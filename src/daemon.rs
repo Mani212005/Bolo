@@ -34,7 +34,7 @@ impl Injectors {
     fn new(cfg: &Config) -> Self {
         Self {
             portal: PortalInjector::new(cfg.inject.type_delay_ms),
-            clipboard: ClipboardInjector::new(&cfg.inject),
+            clipboard: ClipboardInjector,
         }
     }
 

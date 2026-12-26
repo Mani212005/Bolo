@@ -4,12 +4,12 @@
 use crate::config::Config;
 use std::time::{Duration, Instant};
 
-pub fn run(cfg: &Config, seconds: u64) -> anyhow::Result<(String, String)> {
+pub fn run(cfg: &Config) -> anyhow::Result<(String, String)> {
     let (audio_tx, audio_rx) = crate::audio::capture_channel();
     let (stream, info) = crate::audio::start_capture(audio_tx)?;
     let mut resampler = crate::resample::StreamResampler::new(info.sample_rate)?;
     let mut samples: Vec<i16> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if let Ok(chunk) = audio_rx.recv_timeout(Duration::from_millis(100)) {
             let resampled = resampler.process(&chunk)?;

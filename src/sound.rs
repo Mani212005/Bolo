@@ -97,14 +97,10 @@ struct Timing {
     output: Duration,
 }
 
-/// The cues converted to the open stream's rate and channel count.
-struct Rendered {
-    cues: [Arc<[f32]>; 2],
-}
-
 struct Engine {
     voices: Mutex<Vec<Voice>>,
-    rendered: Mutex<Option<Rendered>>,
+    /// The cues converted to the open stream's rate and channel count.
+    rendered: Mutex<Option<[Arc<[f32]>; 2]>>,
     /// Set by the stream's error callback; the watcher then reopens it.
     broken: AtomicBool,
 }
@@ -145,7 +141,7 @@ pub fn play_since(cue: Cue, trigger: Instant) {
     }
     let engine = engine();
     let samples = match engine.rendered.lock() {
-        Ok(rendered) => rendered.as_ref().map(|r| Arc::clone(&r.cues[cue.index()])),
+        Ok(rendered) => rendered.as_ref().map(|r| Arc::clone(&r[cue.index()])),
         Err(_) => None,
     };
     let Some(samples) = samples else {
@@ -249,16 +245,14 @@ fn build_stream(
             config.buffer_size = cpal::BufferSize::Fixed(BUFFER_FRAMES);
         }
     }
-    let rendered = Rendered {
-        cues: Cue::ALL.map(|cue| {
-            Arc::from(render_for(
-                &decoded[cue.index()],
-                SOURCE_RATE,
-                key.rate,
-                key.channels as usize,
-            ))
-        }),
-    };
+    let rendered = Cue::ALL.map(|cue| {
+        Arc::from(render_for(
+            &decoded[cue.index()],
+            SOURCE_RATE,
+            key.rate,
+            key.channels as usize,
+        ))
+    });
     let stream = match supported.sample_format() {
         SampleFormat::F32 => output_stream::<f32>(&device, &config, engine, timing_tx)?,
         SampleFormat::I16 => output_stream::<i16>(&device, &config, engine, timing_tx)?,

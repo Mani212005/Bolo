@@ -170,11 +170,7 @@ fn capture_rect(rect: Rect, on_captured: &dyn Fn()) -> Result<image::RgbImage> {
     Ok(decoded?)
 }
 
-/// Pays CoreGraphics' one-time start-up cost (about 50 ms on the first grab of
-/// a process) before anyone is waiting for a screenshot: a throwaway 8x8 grab.
-pub fn prewarm() {
-    ffi::prewarm();
-}
+pub use ffi::prewarm;
 
 /// RGB from a BGRA frame whose rows are `stride` bytes apart; `None` when
 /// `bytes` is too short for `width` x `height`.
@@ -339,6 +335,8 @@ mod ffi {
         (!symbol.is_null()).then(|| unsafe { std::mem::transmute(symbol) })
     }
 
+    /// Pays CoreGraphics' one-time start-up cost (about 50 ms on the first grab of
+    /// a process) before anyone is waiting for a screenshot: a throwaway 8x8 grab.
     pub fn prewarm() {
         unsafe {
             if !screen_recording_allowed() {
