@@ -85,10 +85,4 @@ mod tests {
         let failed = Pending::<u8>::start(|| None);
         assert_eq!(failed.wait_within(Duration::from_secs(5)), None);
     }
-
-    #[test]
-    fn a_failed_grab_gives_nothing() {
-        let pending = Pending::<u8>::start(|| None);
-        assert_eq!(pending.wait_within(Duration::from_secs(5)), None);
-    }
 }

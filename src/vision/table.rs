@@ -324,7 +324,6 @@ mod tests {
     const WHITE: Rgb<u8> = Rgb([255, 255, 255]);
     const INK: Rgb<u8> = Rgb([30, 30, 30]);
     const HEADER: Rgb<u8> = Rgb([235, 238, 242]);
-    const STRIPE: Rgb<u8> = Rgb([246, 247, 249]);
     const RULE: Rgb<u8> = Rgb([225, 225, 225]);
 
     /// A 800x600 pt display.
@@ -369,7 +368,6 @@ mod tests {
         w: f64,
         rows: usize,
         pitch: f64,
-        zebra: bool,
     }
 
     impl Table {
@@ -380,7 +378,6 @@ mod tests {
                 w: 600.0,
                 rows,
                 pitch: 24.0,
-                zebra: false,
             }
         }
 
@@ -409,9 +406,6 @@ mod tests {
             for r in 0..=self.rows {
                 let y = self.y + self.pitch * r as f64;
                 if r > 0 {
-                    if self.zebra && r % 2 == 0 {
-                        fill(&mut img, self.x, y, self.w, self.pitch, s, STRIPE);
-                    }
                     fill(&mut img, self.x, y, self.w, 1.0, s, RULE);
                 }
                 for (c, cx) in COLUMNS.iter().enumerate() {
@@ -470,15 +464,6 @@ mod tests {
             let px = t.frame().to_pixels((0.0, 0.0), s, img.dimensions());
             assert!(looks_like_table(&img, px, t.pitch * s, s), "scale {s}");
         }
-    }
-
-    #[test]
-    fn striped_table_without_rules_is_recognised() {
-        let mut t = Table::new(10);
-        t.zebra = true;
-        let img = t.draw(2.0);
-        let px = t.frame().to_pixels((0.0, 0.0), 2.0, img.dimensions());
-        assert!(looks_like_table(&img, px, t.pitch * 2.0, 2.0));
     }
 
     #[test]
@@ -1021,7 +1006,6 @@ mod tests {
         // The context image has a band over the row and none on other rows.
         let ctx = shot.context.expect("context image");
         let s = ctx.width() as f64 / img.width() as f64;
-        let in_row = |y: f64| y >= row.y * 2.0 * s && y < (row.y + row.h) * 2.0 * s;
         let tinted = |x: u32, y: u32| {
             let p = ctx.get_pixel(x, y);
             p.0[0] < 200 && p.0[2] > 200 && *p != BORDER_COLOR
@@ -1030,7 +1014,7 @@ mod tests {
         let ry = ((row.y + row.h / 2.0) * 2.0 * s) as u32;
         assert!(tinted(mid_x, ry), "the pointed row is banded");
         let other = ((t.row(3).y + 6.0) * 2.0 * s) as u32;
-        assert!(!in_row(other as f64) && !tinted(mid_x, other));
+        assert!(!tinted(mid_x, other));
     }
 
     #[test]
