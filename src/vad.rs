@@ -531,13 +531,17 @@ mod tests {
         let mut alone = |context| {
             let mut listener = Listener::new(context);
             floats
-                .chunks_exact(VAD_CHUNK_SIZE)
+                .as_chunks::<VAD_CHUNK_SIZE>()
+                .0
+                .iter()
                 .map(|chunk| listener.hear(&mut detector.model, chunk).unwrap())
                 .fold(0.0, f32::max)
         };
         let (without, with) = (alone(0), alone(CONTEXT));
         let either = samples
-            .chunks_exact(VAD_CHUNK_SIZE)
+            .as_chunks::<VAD_CHUNK_SIZE>()
+            .0
+            .iter()
             .map(|chunk| detector.predict(chunk, true).unwrap())
             .fold(0.0, f32::max);
         (without, with, either)
