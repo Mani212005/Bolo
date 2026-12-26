@@ -491,15 +491,26 @@ fn is_disk_full(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ENOSPC) | Some(libc::EDQUOT))
 }
 
-/// What to say when a full disk kept part of a dictation from being saved.
-/// `history_tried`: the dictation had text to save.
-fn disk_full_message(in_history: bool, history_tried: bool) -> &'static str {
-    if in_history {
-        "Your disk was full, so the recording of this dictation was not saved. Your words are in History."
-    } else if history_tried {
-        "Your disk was full, so this dictation was not saved to History. Alt+I types its text again."
+/// What to say once a dictation is done when a full disk got in its way.
+/// `recording_lost`: a recording did not fit. `history_lost`: its History row
+/// did not fit. `failed`: the session failed on a full disk before its words
+/// were saved, so it is left for recovery.
+fn disk_full_message(
+    recording_lost: bool,
+    history_lost: bool,
+    failed: bool,
+    in_history: bool,
+) -> Option<&'static str> {
+    if history_lost {
+        Some("Your disk was full, so this dictation was not saved to History. Alt+I types its text again.")
+    } else if failed {
+        Some("Your disk was full, so this dictation is kept and goes to History when Bolo next starts.")
+    } else if !recording_lost {
+        None
+    } else if in_history {
+        Some("Your disk was full, so the recording of this dictation was not saved. Your words are in History.")
     } else {
-        "Your disk was full, so the recording of this dictation was not saved."
+        Some("Your disk was full, so the recording of this dictation was not saved.")
     }
 }
 
@@ -1418,8 +1429,9 @@ fn finalize(
     // Set once the dictation is in the history.
     let mut saved: Option<Result<(), String>> = None;
     let mut recording_failures: Vec<String> = Vec::new();
-    // A save failed because the disk is full.
-    let mut disk_full = false;
+    // A recording, or the History row, did not fit on a full disk.
+    let mut recording_lost = false;
+    let mut history_lost = false;
     // Taken first so they are awaited even when a transcription fails.
     let save_handles: Vec<_> = session
         .pieces
@@ -1494,7 +1506,7 @@ fn finalize(
             match save_handle.await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
-                    disk_full |= is_disk_full(&e);
+                    recording_lost |= is_disk_full(&e);
                     recording_failures.push(e.to_string());
                 }
                 Err(e) => recording_failures.push(format!("save task failed: {e}")),
@@ -1582,7 +1594,7 @@ fn finalize(
         });
         if let Err(e) = &history {
             eprintln!("[history] save failed: {e}");
-            disk_full |= is_disk_full(e);
+            history_lost = is_disk_full(e);
         }
         saved = Some(history.map_err(|e| e.to_string()));
         if only_notes {
@@ -1617,13 +1629,7 @@ fn finalize(
         Ok(Ending::Delivered(Transcribed { injected, text }))
     });
     let closing = finalize_outcome(&outcome, capped);
-    if let Err(e) = &outcome {
-        disk_full |= e
-            .chain()
-            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
-            .any(is_disk_full);
-    }
-    if !recording_failures.is_empty() && !disk_full {
+    if !recording_failures.is_empty() && !recording_lost {
         notify(
             cfg,
             &format!(
@@ -1633,7 +1639,21 @@ fn finalize(
         );
     }
     let in_history = matches!(saved, Some(Ok(())));
-    if let (Some(Err(e)), false) = (&saved, disk_full) {
+    let failed = outcome.is_err() && !in_history;
+    let failed_on_full_disk = failed
+        && (recording_lost
+            || outcome.as_ref().err().is_some_and(|e| {
+                e.chain()
+                    .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                    .any(is_disk_full)
+            }));
+    let disk_full_note = disk_full_message(
+        recording_lost,
+        history_lost,
+        failed_on_full_disk,
+        in_history,
+    );
+    if let (Some(Err(e)), false) = (&saved, history_lost) {
         notify(
             cfg,
             &format!(
@@ -1667,17 +1687,15 @@ fn finalize(
         }
         Err(e) => {
             eprintln!("[daemon] session failed: {e:#}");
-            let what = if disk_full {
-                disk_full_message(false, saved.is_some())
-            } else {
-                "The recording is kept and goes to History when Bolo next starts or after the next failed dictation"
-            };
+            let what = disk_full_note.unwrap_or(
+                "The recording is kept and goes to History when Bolo next starts or after the next failed dictation",
+            );
             notify(cfg, &format!("Error: {e}. {what}"));
         }
     }
-    if disk_full && (in_history || outcome.is_ok()) {
+    if let (Some(note), false) = (disk_full_note, failed) {
         // Said after the result, so it is the banner on top.
-        notify(cfg, disk_full_message(in_history, saved.is_some()));
+        notify(cfg, note);
     }
     // The draft goes once its words are in the history, or when there were
     // none to keep; otherwise recovery picks it up.
@@ -2422,10 +2440,31 @@ mod tests {
         assert!(!is_disk_full(&std::io::Error::from_raw_os_error(
             libc::EACCES
         )));
-        for (in_history, tried) in [(true, true), (false, true), (false, false)] {
-            let message = disk_full_message(in_history, tried);
-            assert!(message.starts_with("Your disk was full, so "), "{message}");
-            assert_eq!(message.contains("History"), tried, "{message}");
+        let says = |recording_lost, history_lost, failed, in_history| {
+            disk_full_message(recording_lost, history_lost, failed, in_history)
+        };
+        // Every recording saved and the words are in History: nothing was lost.
+        assert_eq!(says(false, false, false, true), None);
+        assert_eq!(says(false, false, false, false), None);
+        assert_eq!(
+            says(true, false, false, true),
+            Some("Your disk was full, so the recording of this dictation was not saved. Your words are in History.")
+        );
+        assert_eq!(
+            says(true, false, false, false),
+            Some("Your disk was full, so the recording of this dictation was not saved.")
+        );
+        assert_eq!(
+            says(true, true, false, false),
+            Some("Your disk was full, so this dictation was not saved to History. Alt+I types its text again.")
+        );
+        // A session that failed on a full disk is kept for recovery, whether
+        // or not its recording fit.
+        for recording_lost in [false, true] {
+            assert_eq!(
+                says(recording_lost, false, true, false),
+                Some("Your disk was full, so this dictation is kept and goes to History when Bolo next starts.")
+            );
         }
     }
 
