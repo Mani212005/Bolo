@@ -108,9 +108,16 @@ pub struct Cursor {
 struct State {
     /// The words are, or were a moment ago, at the cursor.
     at_cursor: AtomicBool,
-    /// Low bit permits a paste. Higher bits identify the last invalidation.
+    /// `JOINS` and `OVER`. The bits above them count the invalidations.
     paste: AtomicU64,
 }
+
+/// What the user pastes now belongs among the words.
+const JOINS: u64 = 1;
+/// The recording is over: until the next one no look may set `JOINS`, though
+/// the words stay at the cursor and the looks go on.
+const OVER: u64 = 2;
+const INVALIDATION: u64 = 4;
 
 impl State {
     fn snapshot(&self) -> u64 {
@@ -120,15 +127,27 @@ impl State {
     fn invalidate(&self) {
         self.paste
             .update(Ordering::SeqCst, Ordering::SeqCst, |old| {
-                (old & !1).wrapping_add(2)
+                (old & !JOINS).wrapping_add(INVALIDATION)
             });
+    }
+
+    fn recording(&self, on: bool) {
+        if on {
+            self.paste.fetch_and(!OVER, Ordering::SeqCst);
+        } else {
+            self.paste
+                .update(Ordering::SeqCst, Ordering::SeqCst, |old| {
+                    (old & !JOINS).wrapping_add(INVALIDATION) | OVER
+                });
+        }
     }
 
     fn publish(&self, before: u64, joins: bool) {
         // An invalidated answer must never become visible, even briefly.
+        let joins = joins && before & OVER == 0;
         let _ = self.paste.compare_exchange(
             before,
-            (before & !1) | u64::from(joins),
+            (before & !JOINS) | if joins { JOINS } else { 0 },
             Ordering::SeqCst,
             Ordering::SeqCst,
         );
@@ -181,9 +200,8 @@ impl Cursor {
     }
 
     pub fn phase(&self, phase: Phase) {
-        if !matches!(phase, Phase::Recording | Phase::Paused) {
-            self.state.invalidate();
-        }
+        self.state
+            .recording(matches!(phase, Phase::Recording | Phase::Paused));
         if phase == Phase::Idle {
             self.send(Msg::End);
         }
@@ -201,7 +219,7 @@ impl Cursor {
     /// Whether what the user pastes now belongs among the words: they are at
     /// the cursor, in the field the dictation began in.
     pub fn takes_paste(&self) -> bool {
-        self.state.snapshot() & 1 != 0
+        self.state.snapshot() & JOINS != 0
     }
 
     /// The final text is about to be pasted. True when the words were at the

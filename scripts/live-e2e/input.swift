@@ -1,6 +1,7 @@
 // Real input and window facts for cursor_e2e.py.
 //
 //   input paste | undo | escape      press Cmd+V, Cmd+Z or Escape
+//   input key-paste                  press X, and Cmd+V right after it
 //   input zoom | unzoom              press Cmd+= or Cmd+0
 //   input click <x> <y>              click there and put the pointer back
 //   input scroll <x> <y> <lines>     scroll there and put the pointer back
@@ -65,6 +66,9 @@ func windows(_ pids: [Int32]) -> [(id: CGWindowID, frame: CGRect, level: Int)] {
 
 switch a[1] {
 case "paste": press(9, .maskCommand)
+case "key-paste":
+    press(7, [])
+    press(9, .maskCommand)
 case "undo": press(6, .maskCommand)
 case "zoom": press(24, .maskCommand)
 case "unzoom": press(29, .maskCommand)

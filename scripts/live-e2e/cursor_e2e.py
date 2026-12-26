@@ -68,10 +68,11 @@ STT_STUB = """#!/usr/bin/python3
 import json, os, sys, time
 path = os.path.expanduser("~/final.json")
 for line in sys.stdin:
-    texts = json.load(open(path))
-    time.sleep(0.8)
+    final = json.load(open(path))
+    texts = final["texts"]
+    time.sleep(final["takes"])
     print(json.dumps({"text": texts[0] if texts else "", "latency_ms": 1}), flush=True)
-    json.dump(texts[1:], open(path, "w"))
+    json.dump({**final, "texts": texts[1:]}, open(path, "w"))
 """
 
 
@@ -200,9 +201,10 @@ class Bolo(Daemon):
             f.write(text)
         os.replace(path + ".new", path)
 
-    def start(self, *final):
+    def start(self, *final, takes=0.8):
+        """Starts a dictation. The final text takes the engine `takes` seconds."""
         with open(os.path.join(self.home, "final.json"), "w") as f:
-            json.dump(final, f)
+            json.dump({"takes": takes, "texts": final}, f)
         self.say("")
         self.events.clear()
         heard = self.heard
@@ -387,6 +389,36 @@ def cases(lab):
         # The stand-in engine answers the parts in the order it gets them.
         outcome = finish(bolo, checks, f"Hi team, Please look at {LINK} and tell me what you think.", undo="Hi team,")
         checks["the clipboard is as before the paste"] = app("clip")["clip"] == LINK
+        return outcome, checks
+
+    def key_then_paste(bolo, app):
+        checks = {}
+        page.type("Hi team, ")
+        bolo.start(FINAL)
+        speak(bolo, checks)
+        subprocess.run(["pbcopy"], input=LINK, text=True, check=True)
+        do("key-paste")
+        time.sleep(0.9)
+        checks["the page has the key and the link"] = page.text() == f"Hi team, x{LINK}"
+        checks["the link is not among the words"] = LINK not in bolo.shown()
+        checks["the clipboard is as before the paste"] = app("clip")["clip"] == LINK
+        return leave(), checks
+
+    def paste_while_processing(bolo, app):
+        checks = {}
+        page.type("Hi team, ")
+        bolo.start(FINAL, takes=3)
+        speak(bolo, checks)
+        subprocess.run(["pbcopy"], input=LINK + " ", text=True, check=True)
+        bolo.stop()
+        time.sleep(1.2)  # Bolo looks for the cursor every 0.4 s
+        checks["the words are still at the cursor"] = bolo.place()["at"] == "cursor"
+        do("paste")
+        time.sleep(0.4)
+        checks["Bolo is still processing"] = bolo.command("status") == "processing"
+        checks["the page has the link at once"] = page.text() == f"Hi team, {LINK}"
+        outcome = finish(bolo, checks, f"Hi team, {LINK} {FINAL}")
+        checks["the clipboard is as before the paste"] = app("clip")["clip"] == LINK + " "
         return outcome, checks
 
     def text_after(bolo, app):
@@ -606,6 +638,8 @@ def cases(lab):
         "an empty field": (empty, {}),
         "after a link": (after_link, {}),
         "a link pasted while speaking": (link_while_speaking, {"keys": True}),
+        "a key and then a paste": (key_then_paste, {"keys": True}),
+        "a paste while Bolo is processing": (paste_while_processing, {"keys": True}),
         "text after the cursor": (text_after, {}),
         "a selection": (selection, {}),
         "more words than fit": (long_and_wrapped, {}),
@@ -697,7 +731,7 @@ def main():
     failures = 0
     lab = Lab(args)
     keeper = None
-    ours = {FINAL, LINK, f"Hi team, Please look at {LINK} and tell me what you think."}
+    ours = {FINAL, LINK, LINK + " ", f"Hi team, Please look at {LINK} and tell me what you think."}
     try:
         wait_for_quiet(args.quiet, timeout=12 * 3600)
         if args.guards:
