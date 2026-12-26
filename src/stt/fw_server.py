@@ -1,10 +1,12 @@
 """Bolo faster-whisper sidecar: JSON lines over stdin/stdout.
 
-Request:  {"wav": "/path/to/16k-mono.wav", "initial_prompt": "..." | null}
+Request:  {"wav": "<a 16k mono WAV file in base64>", "initial_prompt": "..." | null}
 Reply:    {"text": "...", "latency_ms": 123}  or  {"error": "..."}
 The model loads once at startup; "ready" is printed on stderr when done.
 "downloading" is printed on stderr first when the model is not cached yet.
 """
+import base64
+import io
 import json
 import os
 import sys
@@ -41,7 +43,7 @@ for line in sys.stdin:
         req = json.loads(line)
         t0 = time.monotonic()
         segments, _info = model.transcribe(
-            req["wav"],
+            io.BytesIO(base64.b64decode(req["wav"])),
             language="en",
             beam_size=1,
             initial_prompt=req.get("initial_prompt"),
