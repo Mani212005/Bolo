@@ -131,6 +131,13 @@ impl State {
             });
     }
 
+    /// The words are no longer at the cursor. True when they were. Says nothing
+    /// about the recording: the follower can be late, and the next one running.
+    fn clear(&self) -> bool {
+        self.invalidate();
+        self.at_cursor.swap(false, Ordering::SeqCst)
+    }
+
     fn recording(&self, on: bool) {
         if on {
             self.paste.fetch_and(!OVER, Ordering::SeqCst);
@@ -225,10 +232,12 @@ impl Cursor {
     /// The final text is about to be pasted. True when the words were at the
     /// cursor and have to make way.
     pub fn end(&self) -> bool {
+        // Before the follower hears of it: it clears the state as well, and
+        // the answer would be that there were no words.
+        self.state.recording(false);
+        let there = self.state.clear();
         self.send(Msg::End);
-        // Not left to the follower: it says so only after the words are gone.
-        self.state.invalidate();
-        self.state.at_cursor.swap(false, Ordering::SeqCst)
+        there
     }
 }
 
@@ -245,8 +254,7 @@ impl<E: Eyes> Follower<E> {
                 Ok(Msg::Begin) => {
                     self.eyes.begin();
                     self.follow(rx);
-                    self.state.invalidate();
-                    self.state.at_cursor.store(false, Ordering::SeqCst);
+                    self.state.clear();
                 }
                 Ok(Msg::Quit(done)) => self.leave(&done),
                 Ok(_) => {}
@@ -304,7 +312,9 @@ impl<E: Eyes> Follower<E> {
                     }
                     Ok(Msg::Quit(done)) => return self.leave(&done),
                     Ok(Msg::End) | Err(RecvTimeoutError::Disconnected) => {
-                        return self.show(&mut shown, Place::Pill)
+                        // Not after `show`: who sees the words go may ask.
+                        self.state.clear();
+                        return self.show(&mut shown, Place::Pill);
                     }
                 }
             }
@@ -469,6 +479,23 @@ mod tests {
         assert!(cursor.takes_paste());
         cursor.phase(Phase::Paused);
         assert!(cursor.takes_paste(), "a pause is not the end");
+    }
+
+    #[test]
+    fn the_words_always_make_way() {
+        let (cursor, _, rx) = lab(here(true), Duration::ZERO);
+        for round in 0..500 {
+            cursor.phase(Phase::Recording);
+            cursor.begin();
+            assert_eq!(at(&rx), "moving");
+            cursor.first_words();
+            cursor.phase(Phase::Processing);
+            assert!(cursor.end(), "round {round}: the words would stay");
+            assert!(!cursor.takes_paste());
+            assert_eq!(at(&rx), "pill");
+            assert!(!cursor.end(), "round {round}: they are gone");
+            cursor.phase(Phase::Idle);
+        }
     }
 
     #[test]
