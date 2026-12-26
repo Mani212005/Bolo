@@ -607,6 +607,7 @@ mod regression_audit_tests {
                 raw_json: "{}".to_string(),
                 latency_ms: 0,
                 skipped_audio: false,
+                may_lack_words: false,
             })
         }
     }
