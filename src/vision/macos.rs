@@ -193,8 +193,8 @@ fn bgra_to_rgb(
     }
     let mut rgb = Vec::with_capacity(width * height * 3);
     for row in bytes.chunks(stride).take(height) {
-        for px in row[..width * 4].chunks_exact(4) {
-            rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+        for &[b, g, r, _] in row[..width * 4].as_chunks().0 {
+            rgb.extend_from_slice(&[r, g, b]);
         }
     }
     image::RgbImage::from_raw(width as u32, height as u32, rgb)

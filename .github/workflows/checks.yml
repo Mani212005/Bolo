@@ -84,6 +84,8 @@ jobs:
         run: |
           python3 scripts/check_desktop_safety.py
           python3 -m unittest discover -s scripts/pill-e2e
+      - name: Use the dashboard page in a browser
+        run: python3 -m unittest discover -s scripts/page-e2e -v
       - name: Check Rust formatting
         if: needs.changes.outputs.rust == 'true'
         run: cargo fmt --check
@@ -166,6 +168,16 @@ jobs:
           trap 'rm -rf "$scratch"' EXIT
           CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
             HOME="$scratch" TMPDIR="$scratch" cargo test --locked
+      # Most of the macOS code is compiled nowhere else.
+      - name: Look for warnings in the macOS code
+        if: needs.changes.outputs.rust == 'true'
+        run: cargo clippy --locked --all-targets -- -D warnings
+      # Pastes for real into a scratch window. No microphone, no speech engine.
+      - name: Dictate into a scratch window
+        if: needs.changes.outputs.rust == 'true'
+        run: |
+          cargo build --locked
+          python3 scripts/focus-e2e/focus_e2e.py --quiet 1
       - name: Check the macOS recording pill
         if: needs.changes.outputs.pill == 'true'
         shell: bash

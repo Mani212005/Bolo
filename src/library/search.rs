@@ -168,7 +168,7 @@ impl Engine {
         let mut scores: HashMap<(usize, usize), (f32, f32)> = HashMap::new();
         let words = query_words(&q.text);
         if let Some(expr) = match_expr(&q.text) {
-            for (id, _) in store.fts_search(&expr)? {
+            for id in store.fts_search(&expr)? {
                 let Some(pi) = self.prompt_index(&id) else {
                     continue;
                 };
@@ -193,18 +193,13 @@ impl Engine {
             SEMANTIC_FLOOR_HASH
         };
         if qv.iter().any(|x| *x != 0.0) {
-            let mut sem: Vec<((usize, usize), f32)> = Vec::new();
             for (pi, p) in self.corpus.prompts.iter().enumerate() {
                 for (ui, e) in p.emb.iter().enumerate() {
                     let c = dot(&qv, e);
                     if c >= floor {
-                        sem.push(((pi, ui), c));
+                        scores.entry((pi, ui)).or_default().1 = c;
                     }
                 }
-            }
-            sem.sort_by(|a, b| b.1.total_cmp(&a.1));
-            for (k, s) in sem {
-                scores.entry(k).or_default().1 = s;
             }
         }
         // With no text at all, the filters alone select units (newest first).
@@ -315,23 +310,13 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::api::tests::scratch;
     use crate::library::embed::{EmbedKind, Embedder, HashEmbedder};
     use crate::library::engine::{prepare, Engine};
     use crate::library::label::Weights;
     use crate::library::owner::OwnerState;
     use crate::library::registry::{parse_projects_md, OwnerRegistry, Registry};
     use crate::library::store::{NewPrompt, PromptRow, STATE_LIVE};
-
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "bolo-lib-search-{tag}-{}-{nanos}",
-            std::process::id()
-        ))
-    }
 
     fn setup(tag: &str, texts: &[(u64, &str)]) -> (Engine, Store, std::path::PathBuf) {
         let dir = scratch(tag);

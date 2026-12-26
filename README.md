@@ -179,7 +179,7 @@ Bolo configuration files live in `~/.config/bolo/`:
   # api_key = "..."          # optional: config, else TYPESAFE_API_KEY / OPENROUTER_API_KEY from env or ~/.env
   ```
 
-- **`~/.config/bolo/vocabulary.txt`**: Custom word prompts (names, brand terms, acronyms).
+- **`~/.config/bolo/vocabulary.txt`**: Custom word prompts (names, brand terms, acronyms), one per line. If a word still comes out wrong, name what Bolo writes instead: `Groq = Grok, Grock`.
 - **`~/.config/bolo/enhance_prompt.txt`**: Prompt template for AI enhancement.
 - **`~/.env`**: Optional `GROQ_API_KEY=gsk_...` and `TYPESAFE_API_KEY=...` (or `OPENROUTER_API_KEY=sk-or-...`) for cloud transcription, LLaMA enhancement, and Jev formatting decisions.
 

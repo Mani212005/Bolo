@@ -5,8 +5,9 @@
 //                            in front, as Spotlight does
 //
 // Commands: a, b (focus that window), panel (take the keyboard), hide, clear,
-// save, restore (the whole clipboard), clip (print the clipboard text), dump (print the
-// fields). Each answers with one line of JSON. The app exits when stdin closes.
+// save, restore (the whole clipboard), picture (copy a picture), clip (print the
+// clipboard's text and picture), dump (print the fields). Each answers with one line of
+// JSON. The app exits when stdin closes.
 #import <AppKit/AppKit.h>
 
 @interface KeyPanel : NSPanel
@@ -35,6 +36,16 @@ static NSArray *copyPasteboard(void) {
         [items addObject:copy];
     }
     return items;
+}
+
+// A small picture, as a screenshot tool would copy it.
+static NSData *picture(void) {
+    NSBitmapImageRep *pixels = [[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:NULL pixelsWide:32 pixelsHigh:32 bitsPerSample:8
+                 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
+                  colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:32 * 4 bitsPerPixel:32];
+    for (int i = 0; i < 32 * 32 * 4; i++) pixels.bitmapData[i] = i % 4 == 3 ? 255 : i * 7;
+    return [pixels representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
 }
 
 int main(int argc, char **argv) {
@@ -89,8 +100,16 @@ int main(int argc, char **argv) {
                 [clipboard clearContents];
                 if (saved.count) [clipboard writeObjects:saved];
                 saved = nil;
-            } else if ([command isEqual:@"clip"]) {
-                return @{@"clip" : [clipboard stringForType:NSPasteboardTypeString] ?: @""};
+            } else if ([command isEqual:@"picture"]) {
+                [clipboard clearContents];
+                [clipboard setData:picture() forType:NSPasteboardTypePNG];
+            }
+            if ([command isEqual:@"clip"] || [command isEqual:@"picture"]) {
+                NSData *png = [clipboard dataForType:NSPasteboardTypePNG];
+                return @{
+                    @"clip" : [clipboard stringForType:NSPasteboardTypeString] ?: @"",
+                    @"picture" : [png base64EncodedStringWithOptions:0] ?: @"",
+                };
             }
             return @{
                 @"a" : fieldA.string,

@@ -5,15 +5,17 @@ Not run by `cargo test`. It starts a private daemon (its own HOME under /tmp, it
 and socket, hotkeys off, no banners, sounds or pill) and two scratch apps, then dictates into
 scratch window A and moves the keyboard while the speech engine is still working:
 
-  * A keeps the keyboard: the text is pasted into A and the clipboard is given back;
+  * A keeps the keyboard: the text is pasted into A and the clipboard is given back, whether
+    the user had copied text or a picture;
   * window B of the same app, a panel over it (like Spotlight) or another app gets it: nothing
     is pasted anywhere, and the text waits on the clipboard;
   * B gets it between two pieces of a split paste: the rest is not pasted into B;
   * macOS has not granted Accessibility (`no_permission.c`): the daemon says so instead of
     reporting success, and the text waits on the clipboard.
 
-The speech engine is a stand-in that answers with synthetic text after a pause. The daemon
-records about a second from the real microphone into the private HOME, which is deleted.
+No microphone is used: the daemon hears a made-up hum (`test_sound.c`), and the check refuses
+to start a recording without it. The speech engine is a stand-in that answers with synthetic
+text after a pause.
 
 The scratch apps take the keyboard for a few seconds per case, so each case waits until nobody
 has used the Mac for a while and is repeated if someone does. The clipboard is saved first and
@@ -111,6 +113,11 @@ class Daemon:
             env["DYLD_INSERT_LIBRARIES"] = insert_library
 
         extra = self.prepare(bin_dir, venv, env)
+        sound = os.path.join(bin_dir, "test_sound.dylib")
+        subprocess.run(["clang", "-dynamiclib", "-framework", "AudioToolbox", "-framework", "CoreAudio",
+                        "-framework", "CoreFoundation", os.path.join(HERE, "test_sound.c"), "-o", sound],
+                       check=True)
+        env["DYLD_INSERT_LIBRARIES"] = ":".join(filter(None, (env.get("DYLD_INSERT_LIBRARIES"), sound)))
 
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
@@ -143,6 +150,9 @@ class Daemon:
         self.events = []
         self.heard = 0
         self.wait(lambda: self.connects(), 30, "the daemon to start")
+        if "[test-sound]" not in self.log():
+            self.proc.kill()
+            sys.exit("The daemon would use the real microphone; nothing was tested")
         self.stream = self.connect("subscribe")
         threading.Thread(target=self.read_events, daemon=True).start()
 
@@ -198,10 +208,10 @@ class Daemon:
         self.events.clear()
         captures = self.log().count("capture_ms=")
         self.command("toggle")
-        self.wait(lambda: self.log().count("capture_ms=") > captures, 10, "the microphone")
+        self.wait(lambda: self.log().count("capture_ms=") > captures, 10, "the recording to start")
         # Without any sound in it, the recording ends as "no speech".
         heard = self.heard
-        self.wait(lambda: self.heard > heard + 20, 10, "sound from the microphone")
+        self.wait(lambda: self.heard > heard + 20, 10, "the test sound")
         self.command("toggle")
         self.wait(lambda: self.saw(phase="processing"), 10, "the recording to stop")
         time.sleep(0.2)
@@ -283,15 +293,20 @@ def main():
             print(f"        outcome: {show(outcome)}{pressed}", flush=True)
             return
 
-    def stays(daemon, app, other, panel):
+    def stays(daemon, app, other, panel, picture=False):
+        copied = app("picture" if picture else "clip")
         outcome, presses = daemon.dictate(TEXT)
-        fields, clip = app("dump"), app("clip")["clip"]
+        fields, clip = app("dump"), app("clip")
         return outcome, presses, {
             "pasted into A": presses == 1 if args.stub_paste else fields["a"] == TEXT,
             "B is untouched": fields["b"] == "",
             "reported as pasted": outcome["kind"] == "done",
-            "the user's clipboard is back": clip == OWN_CLIP,
+            "something was copied before": bool(copied["picture"] if picture else copied["clip"]),
+            "the user's clipboard is back": clip == copied,
         }
+
+    def stays_with_picture(*scratch):
+        return stays(*scratch, picture=True)
 
     def moves(move):
         def run(daemon, app, other, panel):
@@ -332,6 +347,7 @@ def main():
 
     try:
         case("the window keeps the keyboard", stays)
+        case("the user had copied a picture", stays_with_picture)
         case("another window of the same app", moves(lambda app, other, panel: app("b")))
         case("a panel over the app", moves(lambda app, other, panel: panel("panel")))
         case("another app", moves(lambda app, other, panel: other("a")))

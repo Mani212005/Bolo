@@ -132,15 +132,11 @@ pub fn normalize(v: &mut [f32]) {
 
 pub struct OllamaEmbedder {
     pub base: LoopbackUrl,
-    pub model: String,
 }
 
 impl OllamaEmbedder {
     pub fn new(base: LoopbackUrl) -> Self {
-        OllamaEmbedder {
-            base,
-            model: MODEL_NAME.to_string(),
-        }
+        OllamaEmbedder { base }
     }
 
     /// Whether the server answers and has the model.
@@ -167,7 +163,7 @@ impl OllamaEmbedder {
             Some(body["models"].as_array()?.iter().any(|m| {
                 m["name"]
                     .as_str()
-                    .is_some_and(|n| n.split(':').next() == Some(&self.model))
+                    .is_some_and(|n| n.split(':').next() == Some(MODEL_NAME))
             }))
         })
         .unwrap_or(false)
@@ -176,7 +172,7 @@ impl OllamaEmbedder {
 
 impl Embedder for OllamaEmbedder {
     fn fingerprint(&self) -> String {
-        format!("ollama-{}-v1", self.model)
+        format!("ollama-{MODEL_NAME}-v1")
     }
 
     fn embed(&self, texts: &[String], kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
@@ -186,7 +182,6 @@ impl Embedder for OllamaEmbedder {
         };
         let input: Vec<String> = texts.iter().map(|t| format!("{prefix}{t}")).collect();
         let url = format!("{}/api/embed", self.base.as_str());
-        let model = self.model.clone();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -198,7 +193,7 @@ impl Embedder for OllamaEmbedder {
                 .build()?;
             let resp = client
                 .post(url)
-                .json(&serde_json::json!({ "model": model, "input": input }))
+                .json(&serde_json::json!({ "model": MODEL_NAME, "input": input }))
                 .send()
                 .await?;
             if !resp.status().is_success() {
@@ -297,8 +292,10 @@ pub fn pack_f16(v: &[f32]) -> Vec<u8> {
 }
 
 pub fn unpack_f16(b: &[u8]) -> Vec<f32> {
-    b.chunks_exact(2)
-        .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+    b.as_chunks()
+        .0
+        .iter()
+        .map(|c| f16_to_f32(u16::from_le_bytes(*c)))
         .collect()
 }
 

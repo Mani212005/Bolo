@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,8 +285,6 @@ static SPOKEN_ACRONYMS_MAP: LazyLock<HashMap<&'static str, &'static str>> =
 static DEV_TERMS_RE: LazyLock<regex::Regex> = LazyLock::new(|| compile_term_regex(DEV_TERMS));
 static DEV_TERMS_MAP: LazyLock<HashMap<&'static str, &'static str>> =
     LazyLock::new(|| DEV_TERMS.iter().copied().collect());
-static AMBIGUOUS_SET: LazyLock<HashSet<&'static str>> =
-    LazyLock::new(|| AMBIGUOUS_TERMS.iter().copied().collect());
 
 fn replace_whole_phrase_cow<'a>(source: &str, replacement: &str, text: &'a str) -> Cow<'a, str> {
     if source.is_empty() || text.is_empty() {
@@ -338,27 +336,7 @@ fn replace_whole_phrase_cow<'a>(source: &str, replacement: &str, text: &'a str) 
         return Cow::Borrowed(text);
     };
 
-    let mut result: Option<String> = None;
-    let mut last_end = 0;
-    for mat in re.find_iter(text) {
-        let start = mat.start();
-        let end = mat.end();
-        if !has_word_boundaries(text, start, end) {
-            continue;
-        }
-        let out = result.get_or_insert_with(|| String::with_capacity(text.len()));
-        out.push_str(&text[last_end..start]);
-        out.push_str(replacement);
-        last_end = end;
-    }
-
-    match result {
-        Some(mut out) => {
-            out.push_str(&text[last_end..]);
-            Cow::Owned(out)
-        }
-        None => Cow::Borrowed(text),
-    }
+    replace_with_compiled(&re, text, |_| Some(replacement))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -366,10 +344,10 @@ pub fn replace_whole_phrase(source: &str, replacement: &str, text: &str) -> Stri
     replace_whole_phrase_cow(source, replacement, text).into_owned()
 }
 
-fn replace_with_compiled<'a>(
+fn replace_with_compiled<'a, 'b>(
     re: &regex::Regex,
     text: &'a str,
-    mut lookup: impl FnMut(&str) -> Option<&'a str>,
+    mut lookup: impl FnMut(&str) -> Option<&'b str>,
 ) -> Cow<'a, str> {
     let mut result: Option<String> = None;
     let mut last_end = 0;
@@ -433,7 +411,7 @@ pub fn clean_text(text: &str, app: Option<&ActiveApp>, user_terms: &[String]) ->
         let next = replace_with_compiled(&DEV_TERMS_RE, &current, |matched| {
             let lower = matched.to_ascii_lowercase();
             let (&source, &replacement) = DEV_TERMS_MAP.get_key_value(lower.as_str())?;
-            let is_ambiguous = AMBIGUOUS_SET.contains(source);
+            let is_ambiguous = AMBIGUOUS_TERMS.contains(&source);
             let user_entry = user_terms.iter().find(|t| t.eq_ignore_ascii_case(source));
             // Skip ambiguous terms in general profile UNLESS user explicitly entered it in vocabulary.txt
             if !is_dev_app && is_ambiguous && user_entry.is_none() {
@@ -529,7 +507,6 @@ pub fn detect_code_language(text: &str) -> Option<&'static str> {
     }
 
     if text.contains("fn ")
-        || text.contains("pub fn ")
         || text.contains("impl ")
         || text.contains("let mut ")
         || text.contains("println!")
@@ -596,7 +573,7 @@ pub fn detect_code_language(text: &str) -> Option<&'static str> {
     let trimmed = text.trim();
     if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
         || (trimmed.starts_with('[') && trimmed.ends_with(']')))
-        && (trimmed.contains("\":") || trimmed.contains("\": "))
+        && trimmed.contains("\":")
     {
         return Some("json");
     }

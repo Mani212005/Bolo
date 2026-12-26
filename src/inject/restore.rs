@@ -69,15 +69,10 @@ impl ClipboardStateMachine {
         match self.state {
             RestoreState::Pasted {
                 expected_change_count,
-            } => {
-                if self.snapshot.is_none() {
-                    return false;
-                }
-                match (expected_change_count, current_change_count) {
-                    (Some(exp), Some(curr)) => exp == curr,
-                    _ => true,
-                }
-            }
+            } => match (expected_change_count, current_change_count) {
+                (Some(exp), Some(curr)) => exp == curr,
+                _ => true,
+            },
             _ => false,
         }
     }
@@ -275,14 +270,18 @@ pub mod macos_pasteboard {
         }
     }
 
-    unsafe fn set_string_on(pb: Id, text: &str) -> bool {
-        if pb.is_null() {
-            return false;
-        }
+    unsafe fn clear(pb: Id) {
         let sel_clear = sel_registerName(c"clearContents".as_ptr());
         let msg_send_int: unsafe extern "C" fn(Id, Sel) -> isize =
             transmute(objc_msgSend as unsafe extern "C" fn());
         msg_send_int(pb, sel_clear);
+    }
+
+    unsafe fn set_string_on(pb: Id, text: &str) -> bool {
+        if pb.is_null() {
+            return false;
+        }
+        clear(pb);
 
         let type_ns = new_nsstring("public.utf8-plain-text");
         let val_ns = new_nsstring(text);
@@ -314,10 +313,7 @@ pub mod macos_pasteboard {
         if pb.is_null() {
             return false;
         }
-        let sel_clear = sel_registerName(c"clearContents".as_ptr());
-        let msg_send_int: unsafe extern "C" fn(Id, Sel) -> isize =
-            transmute(objc_msgSend as unsafe extern "C" fn());
-        msg_send_int(pb, sel_clear);
+        clear(pb);
 
         let type_ns = new_nsstring(uti);
         if type_ns.is_null() {
@@ -410,248 +406,290 @@ pub mod macos_pasteboard {
 
     pub fn get_change_count() -> Option<i64> {
         let _pool = AutoreleasePool::new();
-        unsafe {
-            let pb = general_pasteboard();
-            if pb.is_null() {
-                return None;
-            }
-            let sel_cc = sel_registerName(c"changeCount".as_ptr());
-            let msg_send_int: unsafe extern "C" fn(Id, Sel) -> isize =
-                transmute(objc_msgSend as unsafe extern "C" fn());
-            let cc: isize = msg_send_int(pb, sel_cc);
-            Some(cc as i64)
+        unsafe { change_count_of(general_pasteboard()) }
+    }
+
+    unsafe fn change_count_of(pb: Id) -> Option<i64> {
+        if pb.is_null() {
+            return None;
         }
+        let msg_send_int: unsafe extern "C" fn(Id, Sel) -> isize =
+            transmute(objc_msgSend as unsafe extern "C" fn());
+        Some(msg_send_int(pb, sel_registerName(c"changeCount".as_ptr())) as i64)
     }
 
     pub fn snapshot() -> Option<ClipboardSnapshot> {
         let _pool = AutoreleasePool::new();
-        unsafe {
-            let pb = general_pasteboard();
-            if pb.is_null() {
-                return None;
+        unsafe { snapshot_of(general_pasteboard()) }
+    }
+
+    unsafe fn snapshot_of(pb: Id) -> Option<ClipboardSnapshot> {
+        if pb.is_null() {
+            return None;
+        }
+
+        let change_count = change_count_of(pb);
+
+        let msg_send_id: unsafe extern "C" fn(Id, Sel) -> Id =
+            transmute(objc_msgSend as unsafe extern "C" fn());
+        let sel_items = sel_registerName(c"pasteboardItems".as_ptr());
+        let items_arr: Id = msg_send_id(pb, sel_items);
+        if items_arr.is_null() {
+            return None;
+        }
+
+        let sel_count = sel_registerName(c"count".as_ptr());
+        let msg_send_uint: unsafe extern "C" fn(Id, Sel) -> usize =
+            transmute(objc_msgSend as unsafe extern "C" fn());
+        let count: usize = msg_send_uint(items_arr, sel_count);
+        if count == 0 {
+            return None;
+        }
+
+        let sel_obj_at = sel_registerName(c"objectAtIndex:".as_ptr());
+        let sel_types = sel_registerName(c"types".as_ptr());
+        let sel_data_for_type = sel_registerName(c"dataForType:".as_ptr());
+        let sel_length = sel_registerName(c"length".as_ptr());
+        let sel_bytes = sel_registerName(c"bytes".as_ptr());
+
+        let msg_send_obj_at: unsafe extern "C" fn(Id, Sel, usize) -> Id =
+            transmute(objc_msgSend as unsafe extern "C" fn());
+        let msg_send_id_arg: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+            transmute(objc_msgSend as unsafe extern "C" fn());
+        let msg_send_bytes: unsafe extern "C" fn(Id, Sel) -> *const u8 =
+            transmute(objc_msgSend as unsafe extern "C" fn());
+
+        let mut captured_items = Vec::new();
+
+        for i in 0..count {
+            let item: Id = msg_send_obj_at(items_arr, sel_obj_at, i);
+            if item.is_null() {
+                continue;
             }
 
-            let change_count = get_change_count();
-
-            let msg_send_id: unsafe extern "C" fn(Id, Sel) -> Id =
-                transmute(objc_msgSend as unsafe extern "C" fn());
-            let sel_items = sel_registerName(c"pasteboardItems".as_ptr());
-            let items_arr: Id = msg_send_id(pb, sel_items);
-            if items_arr.is_null() {
-                return None;
+            let types_arr: Id = msg_send_id(item, sel_types);
+            if types_arr.is_null() {
+                continue;
             }
 
-            let sel_count = sel_registerName(c"count".as_ptr());
-            let msg_send_uint: unsafe extern "C" fn(Id, Sel) -> usize =
-                transmute(objc_msgSend as unsafe extern "C" fn());
-            let count: usize = msg_send_uint(items_arr, sel_count);
-            if count == 0 {
-                return None;
-            }
+            let types_count: usize = msg_send_uint(types_arr, sel_count);
 
-            let sel_obj_at = sel_registerName(c"objectAtIndex:".as_ptr());
-            let sel_types = sel_registerName(c"types".as_ptr());
-            let sel_utf8 = sel_registerName(c"UTF8String".as_ptr());
-            let sel_data_for_type = sel_registerName(c"dataForType:".as_ptr());
-            let sel_length = sel_registerName(c"length".as_ptr());
-            let sel_bytes = sel_registerName(c"bytes".as_ptr());
+            for j in 0..types_count {
+                let type_obj: Id = msg_send_obj_at(types_arr, sel_obj_at, j);
+                let Some(mime_type) = nsstring_to_rust(type_obj) else {
+                    continue;
+                };
 
-            let msg_send_obj_at: unsafe extern "C" fn(Id, Sel, usize) -> Id =
-                transmute(objc_msgSend as unsafe extern "C" fn());
-            let msg_send_cstr: unsafe extern "C" fn(Id, Sel) -> *const i8 =
-                transmute(objc_msgSend as unsafe extern "C" fn());
-            let msg_send_id_arg: unsafe extern "C" fn(Id, Sel, Id) -> Id =
-                transmute(objc_msgSend as unsafe extern "C" fn());
-            let msg_send_bytes: unsafe extern "C" fn(Id, Sel) -> *const u8 =
-                transmute(objc_msgSend as unsafe extern "C" fn());
-
-            let mut captured_items = Vec::new();
-
-            for i in 0..count {
-                let item: Id = msg_send_obj_at(items_arr, sel_obj_at, i);
-                if item.is_null() {
+                let data_obj: Id = msg_send_id_arg(item, sel_data_for_type, type_obj);
+                if data_obj.is_null() {
                     continue;
                 }
 
-                let types_arr: Id = msg_send_id(item, sel_types);
-                if types_arr.is_null() {
+                let len: usize = msg_send_uint(data_obj, sel_length);
+                if len == 0 {
                     continue;
                 }
 
-                let types_count: usize = msg_send_uint(types_arr, sel_count);
-
-                for j in 0..types_count {
-                    let type_obj: Id = msg_send_obj_at(types_arr, sel_obj_at, j);
-                    if type_obj.is_null() {
-                        continue;
-                    }
-
-                    let type_str_ptr: *const i8 = msg_send_cstr(type_obj, sel_utf8);
-                    if type_str_ptr.is_null() {
-                        continue;
-                    }
-
-                    let mime_type = CStr::from_ptr(type_str_ptr).to_string_lossy().to_string();
-
-                    let data_obj: Id = msg_send_id_arg(item, sel_data_for_type, type_obj);
-                    if data_obj.is_null() {
-                        continue;
-                    }
-
-                    let len: usize = msg_send_uint(data_obj, sel_length);
-                    if len == 0 {
-                        continue;
-                    }
-
-                    let bytes_ptr: *const u8 = msg_send_bytes(data_obj, sel_bytes);
-                    if bytes_ptr.is_null() {
-                        continue;
-                    }
-
-                    let data = std::slice::from_raw_parts(bytes_ptr, len).to_vec();
-                    captured_items.push(ClipboardItem { mime_type, data });
+                let bytes_ptr: *const u8 = msg_send_bytes(data_obj, sel_bytes);
+                if bytes_ptr.is_null() {
+                    continue;
                 }
-            }
 
-            if captured_items.is_empty() {
-                None
-            } else {
-                Some(ClipboardSnapshot {
-                    items: captured_items,
-                    change_count,
-                })
+                let data = std::slice::from_raw_parts(bytes_ptr, len).to_vec();
+                captured_items.push(ClipboardItem { mime_type, data });
             }
+        }
+
+        if captured_items.is_empty() {
+            None
+        } else {
+            Some(ClipboardSnapshot {
+                items: captured_items,
+                change_count,
+            })
         }
     }
 
     pub fn restore(snapshot: &ClipboardSnapshot) -> bool {
         let _pool = AutoreleasePool::new();
-        unsafe {
-            let pb = general_pasteboard();
-            if pb.is_null() {
-                return false;
-            }
+        unsafe { restore_to(general_pasteboard(), snapshot) }
+    }
 
-            let msg_send_id: unsafe extern "C" fn(Id, Sel) -> Id =
-                transmute(objc_msgSend as unsafe extern "C" fn());
-            let sel_clear = sel_registerName(c"clearContents".as_ptr());
-            let msg_send_int: unsafe extern "C" fn(Id, Sel) -> isize =
-                transmute(objc_msgSend as unsafe extern "C" fn());
-            msg_send_int(pb, sel_clear);
-
-            let cls_item = objc_getClass(c"NSPasteboardItem".as_ptr());
-            let cls_nsstr = objc_getClass(c"NSString".as_ptr());
-            let cls_nsdata = objc_getClass(c"NSData".as_ptr());
-
-            let sel_alloc = sel_registerName(c"alloc".as_ptr());
-            let sel_init = sel_registerName(c"init".as_ptr());
-            let sel_str_utf8 = sel_registerName(c"stringWithUTF8String:".as_ptr());
-            let sel_data_bytes = sel_registerName(c"dataWithBytes:length:".as_ptr());
-            let sel_set_data = sel_registerName(c"setData:forType:".as_ptr());
-
-            let item_alloc = msg_send_id(cls_item, sel_alloc);
-            let pb_item: Id = msg_send_id(item_alloc, sel_init);
-
-            let msg_send_str: unsafe extern "C" fn(Id, Sel, *const i8) -> Id =
-                transmute(objc_msgSend as unsafe extern "C" fn());
-            let msg_send_data: unsafe extern "C" fn(Id, Sel, *const u8, usize) -> Id =
-                transmute(objc_msgSend as unsafe extern "C" fn());
-            let msg_send_set_data: unsafe extern "C" fn(Id, Sel, Id, Id) -> bool =
-                transmute(objc_msgSend as unsafe extern "C" fn());
-
-            for item in &snapshot.items {
-                let Ok(type_c_str) = std::ffi::CString::new(item.mime_type.as_str()) else {
-                    continue;
-                };
-                let type_nsstr: Id = msg_send_str(cls_nsstr, sel_str_utf8, type_c_str.as_ptr());
-
-                let data_ns: Id = msg_send_data(
-                    cls_nsdata,
-                    sel_data_bytes,
-                    item.data.as_ptr(),
-                    item.data.len(),
-                );
-
-                msg_send_set_data(pb_item, sel_set_data, data_ns, type_nsstr);
-            }
-
-            let cls_arr = objc_getClass(c"NSMutableArray".as_ptr());
-            let sel_arr = sel_registerName(c"array".as_ptr());
-            let arr: Id = msg_send_id(cls_arr, sel_arr);
-
-            let sel_add = sel_registerName(c"addObject:".as_ptr());
-            let msg_send_add: unsafe extern "C" fn(Id, Sel, Id) =
-                transmute(objc_msgSend as unsafe extern "C" fn());
-            msg_send_add(arr, sel_add, pb_item);
-
-            let sel_write = sel_registerName(c"writeObjects:".as_ptr());
-            let msg_send_write: unsafe extern "C" fn(Id, Sel, Id) -> bool =
-                transmute(objc_msgSend as unsafe extern "C" fn());
-            let ok: bool = msg_send_write(pb, sel_write, arr);
-            release_obj(pb_item);
-
-            ok
+    unsafe fn restore_to(pb: Id, snapshot: &ClipboardSnapshot) -> bool {
+        if pb.is_null() {
+            return false;
         }
+
+        let msg_send_id: unsafe extern "C" fn(Id, Sel) -> Id =
+            transmute(objc_msgSend as unsafe extern "C" fn());
+        clear(pb);
+
+        let cls_item = objc_getClass(c"NSPasteboardItem".as_ptr());
+        let cls_nsdata = objc_getClass(c"NSData".as_ptr());
+
+        let sel_alloc = sel_registerName(c"alloc".as_ptr());
+        let sel_init = sel_registerName(c"init".as_ptr());
+        let sel_data_bytes = sel_registerName(c"dataWithBytes:length:".as_ptr());
+        let sel_set_data = sel_registerName(c"setData:forType:".as_ptr());
+
+        let item_alloc = msg_send_id(cls_item, sel_alloc);
+        let pb_item: Id = msg_send_id(item_alloc, sel_init);
+
+        let msg_send_data: unsafe extern "C" fn(Id, Sel, *const u8, usize) -> Id =
+            transmute(objc_msgSend as unsafe extern "C" fn());
+        let msg_send_set_data: unsafe extern "C" fn(Id, Sel, Id, Id) -> bool =
+            transmute(objc_msgSend as unsafe extern "C" fn());
+
+        for item in &snapshot.items {
+            let type_nsstr = new_nsstring(&item.mime_type);
+            if type_nsstr.is_null() {
+                continue;
+            }
+
+            let data_ns: Id = msg_send_data(
+                cls_nsdata,
+                sel_data_bytes,
+                item.data.as_ptr(),
+                item.data.len(),
+            );
+
+            msg_send_set_data(pb_item, sel_set_data, data_ns, type_nsstr);
+            release_obj(type_nsstr);
+        }
+
+        let cls_arr = objc_getClass(c"NSMutableArray".as_ptr());
+        let sel_arr = sel_registerName(c"array".as_ptr());
+        let arr: Id = msg_send_id(cls_arr, sel_arr);
+
+        let sel_add = sel_registerName(c"addObject:".as_ptr());
+        let msg_send_add: unsafe extern "C" fn(Id, Sel, Id) =
+            transmute(objc_msgSend as unsafe extern "C" fn());
+        msg_send_add(arr, sel_add, pb_item);
+
+        let sel_write = sel_registerName(c"writeObjects:".as_ptr());
+        let msg_send_write: unsafe extern "C" fn(Id, Sel, Id) -> bool =
+            transmute(objc_msgSend as unsafe extern "C" fn());
+        let ok: bool = msg_send_write(pb, sel_write, arr);
+        release_obj(pb_item);
+
+        ok
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::process::Command;
 
-        #[test]
-        fn unique_pasteboard_round_trips_utf8_and_png_without_touching_system_clipboard() {
-            let _pool = AutoreleasePool::new();
-            unsafe {
-                let cls_pb = objc_getClass(c"NSPasteboard".as_ptr());
-                let msg_send_id: unsafe extern "C" fn(Id, Sel) -> Id =
-                    transmute(objc_msgSend as unsafe extern "C" fn());
-                let pb = msg_send_id(
-                    cls_pb,
-                    sel_registerName(c"pasteboardWithUniqueName".as_ptr()),
-                );
-                assert!(!pb.is_null());
+        /// A pasteboard of its own, so no test touches the user's clipboard.
+        struct Scratch(Id);
 
-                let sample = "Hello café 🙂\nline 2";
-                assert!(set_string_on(pb, sample));
-                assert_eq!(get_string_from(pb).as_deref(), Some(sample));
-
-                let png = b"\x89PNG\r\n\x1a\nfake";
-                assert!(set_data_on(pb, "public.png", png));
-                let type_ns = new_nsstring("public.png");
-                let msg_send_id_arg: unsafe extern "C" fn(Id, Sel, Id) -> Id =
-                    transmute(objc_msgSend as unsafe extern "C" fn());
-                let data_ns =
-                    msg_send_id_arg(pb, sel_registerName(c"dataForType:".as_ptr()), type_ns);
-                release_obj(type_ns);
-                assert!(!data_ns.is_null());
-                let msg_send_uint: unsafe extern "C" fn(Id, Sel) -> usize =
-                    transmute(objc_msgSend as unsafe extern "C" fn());
-                let msg_send_bytes: unsafe extern "C" fn(Id, Sel) -> *const u8 =
-                    transmute(objc_msgSend as unsafe extern "C" fn());
-                let len = msg_send_uint(data_ns, sel_registerName(c"length".as_ptr()));
-                let ptr = msg_send_bytes(data_ns, sel_registerName(c"bytes".as_ptr()));
-                assert_eq!(std::slice::from_raw_parts(ptr, len), png);
-
-                let msg_send_void: unsafe extern "C" fn(Id, Sel) =
-                    transmute(objc_msgSend as unsafe extern "C" fn());
-                msg_send_void(pb, sel_registerName(c"releaseGlobally".as_ptr()));
+        impl Scratch {
+            fn new() -> Self {
+                unsafe {
+                    let msg_send_id: unsafe extern "C" fn(Id, Sel) -> Id =
+                        transmute(objc_msgSend as unsafe extern "C" fn());
+                    let pb = msg_send_id(
+                        objc_getClass(c"NSPasteboard".as_ptr()),
+                        sel_registerName(c"pasteboardWithUniqueName".as_ptr()),
+                    );
+                    assert!(!pb.is_null());
+                    Self(pb)
+                }
             }
         }
 
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                unsafe {
+                    let msg_send_void: unsafe extern "C" fn(Id, Sel) =
+                        transmute(objc_msgSend as unsafe extern "C" fn());
+                    msg_send_void(self.0, sel_registerName(c"releaseGlobally".as_ptr()));
+                }
+            }
+        }
+
+        /// The data of type `uti`, if the snapshot has it.
+        fn data<'a>(snapshot: &'a ClipboardSnapshot, uti: &str) -> Option<&'a [u8]> {
+            let item = snapshot.items.iter().find(|item| item.mime_type == uti);
+            item.map(|item| &item.data[..])
+        }
+
         #[test]
-        fn frontmost_app_returns_without_spawning() {
-            let (bundle_id, name, pid) = frontmost_app();
-            // On macOS desktop there is always a frontmost app with a positive PID;
-            // in headless CI environments it may be None, so just verify consistency.
-            if let Some(p) = pid {
-                assert!(p > 0);
+        fn the_clipboard_comes_back_after_a_paste() {
+            const TEXT: &str = "public.utf8-plain-text";
+            let _pool = AutoreleasePool::new();
+            let pb = Scratch::new();
+            let text = "Hello caf\u{e9} \u{1f642}\nline 2";
+            let png = b"\x89PNG\r\n\x1a\nfake\0data";
+            unsafe {
+                assert!(set_string_on(pb.0, text));
+                let copied = snapshot_of(pb.0).unwrap();
+                assert_eq!(data(&copied, TEXT), Some(text.as_bytes()));
+                assert!(set_string_on(pb.0, "dictated"));
+                assert_ne!(change_count_of(pb.0), copied.change_count);
+                assert_eq!(get_string_from(pb.0).as_deref(), Some("dictated"));
+                assert!(restore_to(pb.0, &copied));
+                assert_eq!(get_string_from(pb.0).as_deref(), Some(text));
+                assert!(is_text_on(pb.0));
+
+                assert!(set_data_on(pb.0, "public.png", png));
+                let copied = snapshot_of(pb.0).unwrap();
+                assert_eq!(data(&copied, "public.png"), Some(&png[..]));
+                assert!(set_string_on(pb.0, "dictated"));
+                assert!(restore_to(pb.0, &copied));
+                let restored = snapshot_of(pb.0).unwrap();
+                assert_eq!(data(&restored, "public.png"), Some(&png[..]));
+                assert_eq!(get_string_from(pb.0), None);
+                assert!(!is_text_on(pb.0));
             }
-            if let Some(id) = bundle_id {
-                assert!(!id.is_empty());
-            }
-            if let Some(n) = name {
-                assert!(!n.is_empty());
-            }
+        }
+
+        /// The frontmost app as macOS's own `lsappinfo` tells it.
+        fn front_from_lsappinfo() -> (Option<String>, Option<String>, Option<i32>) {
+            let ask = |args: &[&str]| {
+                let out = Command::new("/usr/bin/lsappinfo").args(args).output();
+                String::from_utf8(out.unwrap().stdout).unwrap()
+            };
+            let front = ask(&["front"]);
+            let told = ask(&["info", "-only", "bundleid,name,pid", front.trim()]);
+            // macOS 15 answers `"CFBundleIdentifier"="com.apple.finder"`,
+            // `"LSDisplayName"="Finder"` and `"pid"=339`. macOS 27 answers
+            // `"Finder" ASN:0x0-0x25025:`, `bundleID="com.apple.finder"` and
+            // `pid = 817`.
+            let quoted = |before: &str| {
+                let text = told.split_once(before)?.1.strip_prefix('"')?;
+                Some(text.split_once('"')?.0.to_string())
+            };
+            let pid = ["\"pid\"=", "pid = "].iter().find_map(|before| {
+                let digits = told.split_once(before)?.1;
+                digits
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse()
+                    .ok()
+            });
+            (
+                quoted("\"CFBundleIdentifier\"=").or_else(|| quoted("bundleID=")),
+                quoted("\"LSDisplayName\"=").or_else(|| quoted("")),
+                pid,
+            )
+        }
+
+        #[test]
+        fn frontmost_app_is_the_one_macos_names() {
+            // Asked on both sides, because somebody may be switching apps.
+            let (ours, theirs) = (0..20)
+                .find_map(|_| {
+                    let before = front_from_lsappinfo();
+                    let ours = frontmost_app();
+                    (front_from_lsappinfo() == before).then_some((ours, before))
+                })
+                .expect("the frontmost app kept changing");
+            assert!(
+                theirs.2.is_some(),
+                "no app is in front, so this proves nothing"
+            );
+            assert_eq!(ours, theirs);
         }
     }
 }
@@ -712,6 +750,7 @@ pub mod linux_clipboard {
     }
 
     pub fn restore(snapshot: &ClipboardSnapshot) -> bool {
+        let mut restored = false;
         for item in &snapshot.items {
             let wl_res = Command::new("timeout")
                 .arg("3")
@@ -729,6 +768,7 @@ pub mod linux_clipboard {
 
             if let Ok(status) = wl_res {
                 if status.success() {
+                    restored = true;
                     continue;
                 }
             }
@@ -755,11 +795,12 @@ pub mod linux_clipboard {
 
             if let Ok(status) = x_res {
                 if status.success() {
+                    restored = true;
                     continue;
                 }
             }
         }
-        true
+        restored
     }
 }
 

@@ -2,8 +2,9 @@ use crate::config::{VadConfig, PIPELINE_SAMPLE_RATE, VAD_CHUNK_SIZE};
 use crate::resample::StreamResampler;
 use anyhow::Context;
 use crossbeam_channel::Receiver;
+use ort::session::{builder::GraphOptimizationLevel, Session};
+use ort::value::Tensor;
 use std::time::Duration;
-use voice_activity_detector::VoiceActivityDetector;
 
 /// Milliseconds represented by one VAD chunk (512 samples @ 16kHz = 32ms).
 const CHUNK_MS: u64 = (VAD_CHUNK_SIZE as u64 * 1000) / PIPELINE_SAMPLE_RATE as u64;
@@ -77,21 +78,93 @@ impl State {
     }
 }
 
+/// Silero VAD v5, <https://github.com/snakers4/silero-vad>.
+const MODEL: &[u8] = include_bytes!("../assets/vad/silero_vad.onnx");
+/// The model reads each chunk together with this many samples from before it.
+const CONTEXT: usize = 64;
+
+/// One listener: what the model remembers, and the last samples it was given.
+struct Listener {
+    context: Vec<f32>,
+    memory: Vec<f32>,
+}
+
+impl Listener {
+    fn new(context: usize) -> Self {
+        Self {
+            context: vec![0.0; context],
+            memory: vec![0.0; 2 * 128],
+        }
+    }
+
+    /// How likely it is that there is speech in `chunk`.
+    fn hear(&mut self, model: &mut Session, chunk: &[f32]) -> anyhow::Result<f32> {
+        let mut input = std::mem::take(&mut self.context);
+        let context = input.len();
+        input.extend_from_slice(chunk);
+        self.context = input[input.len() - context..].to_vec();
+        let memory = std::mem::take(&mut self.memory);
+        let outputs = model.run(ort::inputs![
+            "input" => Tensor::from_array(([1, input.len()], input))?,
+            "state" => Tensor::from_array(([2, 1, 128], memory))?,
+            "sr" => Tensor::from_array(([1], vec![PIPELINE_SAMPLE_RATE as i64]))?,
+        ])?;
+        self.memory = outputs["stateN"].try_extract_tensor::<f32>()?.1.to_vec();
+        Ok(outputs["output"].try_extract_tensor::<f32>()?.1[0])
+    }
+}
+
+struct Detector {
+    model: Session,
+    listener: Listener,
+    /// Listens without the context. It misses most quiet speech, but hears a
+    /// few short words in noise that the other one misses.
+    second: Listener,
+}
+
+impl Detector {
+    fn new() -> anyhow::Result<Self> {
+        let model = Session::builder()?
+            .with_optimization_level(GraphOptimizationLevel::Level3)?
+            .with_intra_threads(1)?
+            .with_inter_threads(1)?
+            .commit_from_memory(MODEL)?;
+        Ok(Self {
+            model,
+            listener: Listener::new(CONTEXT),
+            second: Listener::new(0),
+        })
+    }
+
+    fn reset(&mut self) {
+        self.listener = Listener::new(CONTEXT);
+        self.second = Listener::new(0);
+    }
+
+    /// How likely it is that there is speech in `chunk`. Until there was any,
+    /// `waiting`, the second listener has a say too: a recording without
+    /// speech is dropped, so one of them hearing it is enough to keep it.
+    fn predict(&mut self, chunk: &[i16], waiting: bool) -> anyhow::Result<f32> {
+        let chunk: Vec<f32> = chunk.iter().map(|&s| f32::from(s) / 32768.0).collect();
+        let heard = self.listener.hear(&mut self.model, &chunk)?;
+        if !waiting {
+            return Ok(heard);
+        }
+        Ok(heard.max(self.second.hear(&mut self.model, &chunk)?))
+    }
+}
+
 /// Reusable VAD + resampler state held by the daemon's audio thread so
 /// starting a recording never pays ONNX session init or sinc-table setup.
 pub struct EndpointerResources {
-    vad: VoiceActivityDetector,
+    vad: Detector,
     resampler: Option<(u32, StreamResampler)>,
     resampled_buf: Vec<f32>,
 }
 
 impl EndpointerResources {
     pub fn new() -> anyhow::Result<Self> {
-        let vad = VoiceActivityDetector::builder()
-            .sample_rate(PIPELINE_SAMPLE_RATE as i64)
-            .chunk_size(VAD_CHUNK_SIZE)
-            .build()
-            .context("failed to build Silero VAD")?;
+        let vad = Detector::new().context("failed to build Silero VAD")?;
         Ok(Self {
             vad,
             resampler: None,
@@ -103,9 +176,16 @@ impl EndpointerResources {
     #[cfg(test)]
     pub fn speech_chunks(&mut self, samples: &[i16]) -> Vec<bool> {
         self.vad.reset();
+        let mut waiting = true;
         samples
-            .chunks_exact(VAD_CHUNK_SIZE)
-            .map(|chunk| self.vad.predict(chunk.iter().copied()) > 0.5)
+            .as_chunks::<VAD_CHUNK_SIZE>()
+            .0
+            .iter()
+            .map(|chunk| {
+                let speech = self.vad.predict(chunk, waiting).unwrap() > 0.5;
+                waiting &= !speech;
+                speech
+            })
             .collect()
     }
 
@@ -298,7 +378,7 @@ fn endpoint(
                 while chunk_buf.len() - chunk_pos >= VAD_CHUNK_SIZE {
                     let chunk = &chunk_buf[chunk_pos..chunk_pos + VAD_CHUNK_SIZE];
                     chunk_pos += VAD_CHUNK_SIZE;
-                    let prob = vad.predict(chunk.iter().copied());
+                    let prob = vad.predict(chunk, state == State::WaitingForSpeech)?;
                     let is_speech = prob > config.speech_threshold;
                     on_chunk(chunk, is_speech);
                     chunks += 1;
@@ -436,6 +516,48 @@ mod tests {
         // message can have ended the utterance.
         drop(audio_tx);
         (utt, seen, t0.elapsed())
+    }
+
+    /// The most likely speech in a made-up clip, for each listener alone and
+    /// for the detector.
+    fn heard(wav: &[u8]) -> (f32, f32, f32) {
+        let samples: Vec<i16> = hound::WavReader::new(wav)
+            .unwrap()
+            .into_samples()
+            .map(Result::unwrap)
+            .collect();
+        let floats: Vec<f32> = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
+        let mut detector = Detector::new().unwrap();
+        let mut alone = |context| {
+            let mut listener = Listener::new(context);
+            floats
+                .as_chunks::<VAD_CHUNK_SIZE>()
+                .0
+                .iter()
+                .map(|chunk| listener.hear(&mut detector.model, chunk).unwrap())
+                .fold(0.0, f32::max)
+        };
+        let (without, with) = (alone(0), alone(CONTEXT));
+        let either = samples
+            .as_chunks::<VAD_CHUNK_SIZE>()
+            .0
+            .iter()
+            .map(|chunk| detector.predict(chunk, true).unwrap())
+            .fold(0.0, f32::max);
+        (without, with, either)
+    }
+
+    #[test]
+    fn speech_that_only_one_listener_hears_is_heard() {
+        let (without, with, either) =
+            heard(include_bytes!("../assets/vad/missed-without-context.wav"));
+        assert!(without < 0.5 && with > 0.5, "{without} {with}");
+        assert_eq!(either, with);
+
+        let (without, with, either) =
+            heard(include_bytes!("../assets/vad/missed-with-context.wav"));
+        assert!(without > 0.5 && with < 0.5, "{without} {with}");
+        assert_eq!(either, without);
     }
 
     #[test]

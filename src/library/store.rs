@@ -170,6 +170,17 @@ fn private_dir(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Held while a sync runs, see [`Store::sync_lock`].
+pub struct SyncLock(File);
+
+impl Drop for SyncLock {
+    fn drop(&mut self) {
+        // Closing the file is not enough: a program that another thread is
+        // just starting has a copy of it, which would keep the lock.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 impl Store {
     pub fn db_path(dir: &Path) -> PathBuf {
         dir.join("library.sqlite")
@@ -229,8 +240,8 @@ impl Store {
     }
 
     /// Serialize scans across standalone CLI processes and the dashboard helper.
-    /// Closing the file releases the lock, including on process exit.
-    pub fn sync_lock(dir: &Path, nonblocking: bool) -> anyhow::Result<Option<File>> {
+    /// The lock ends with the returned guard, and with the process.
+    pub fn sync_lock(dir: &Path, nonblocking: bool) -> anyhow::Result<Option<SyncLock>> {
         let lock = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -241,7 +252,7 @@ impl Store {
         loop {
             // The lock file remains open while the returned guard is held.
             if unsafe { libc::flock(lock.as_raw_fd(), flags) } == 0 {
-                return Ok(Some(lock));
+                return Ok(Some(SyncLock(lock)));
             }
             let error = std::io::Error::last_os_error();
             match error.kind() {
@@ -433,20 +444,17 @@ impl Store {
 
     // ---- full-text search ----
 
-    /// Prompts matching an FTS5 trigram `MATCH` expression, best first.
-    pub fn fts_search(&self, match_expr: &str) -> anyhow::Result<Vec<(PromptId, f64)>> {
+    /// Prompts matching an FTS5 trigram `MATCH` expression.
+    pub fn fts_search(&self, match_expr: &str) -> anyhow::Result<Vec<PromptId>> {
         let mut stmt = self.conn.prepare(
-            "SELECT p.id, bm25(prompt_fts) FROM prompt_fts
+            "SELECT p.id FROM prompt_fts
              JOIN prompt p ON p.rowid = prompt_fts.rowid
-             WHERE prompt_fts MATCH ?1 AND p.state = 0
-             ORDER BY bm25(prompt_fts)",
+             WHERE prompt_fts MATCH ?1 AND p.state = 0",
         )?;
         let rows = stmt
-            .query_map(params![match_expr], |r| {
-                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, f64>(1)?))
-            })?
+            .query_map(params![match_expr], |r| r.get::<_, Vec<u8>>(0))?
             .filter_map(|r| r.ok())
-            .filter_map(|(b, s)| PromptId::from_bytes(&b).map(|id| (id, s)))
+            .filter_map(|b| PromptId::from_bytes(&b))
             .collect();
         Ok(rows)
     }
@@ -543,21 +551,6 @@ impl Store {
     }
 
     // ---- owner actions (append-only) ----
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn append_action(
-        &mut self,
-        ts: u64,
-        origin: &str,
-        kind: &str,
-        body: &serde_json::Value,
-    ) -> anyhow::Result<i64> {
-        self.conn.execute(
-            "INSERT INTO owner_action(ts, origin, kind, body) VALUES(?1, ?2, ?3, ?4)",
-            params![ts as i64, origin, kind, body.to_string()],
-        )?;
-        Ok(self.conn.last_insert_rowid())
-    }
 
     /// Appends several actions atomically (a cluster assignment is one decision).
     pub fn append_actions(
@@ -757,6 +750,20 @@ mod tests {
         std::fs::metadata(p).unwrap().permissions().mode() & 0o777
     }
 
+    #[test]
+    fn the_sync_lock_is_free_again_while_a_copy_of_its_file_is_open() {
+        let dir = scratch("sync-lock");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = Store::sync_lock(&dir, true).unwrap().unwrap();
+        // A program that another thread is starting holds such a copy.
+        let copy = lock.0.try_clone().unwrap();
+        assert!(Store::sync_lock(&dir, true).unwrap().is_none());
+        drop(lock);
+        assert!(Store::sync_lock(&dir, true).unwrap().is_some());
+        drop(copy);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn new_prompt<'a>(ts: u64, text: &'a str) -> NewPrompt<'a> {
         NewPrompt {
             id: PromptId::derive("mac", ts, text),
@@ -777,7 +784,7 @@ mod tests {
         let mut store = Store::open(&dir).unwrap();
         store.insert_prompt(&new_prompt(1, "hello world")).unwrap();
         store
-            .append_action(1, "cli", "assign", &serde_json::json!({}))
+            .append_actions(1, "cli", &[("assign".into(), serde_json::json!({}))])
             .unwrap();
         store.tighten_permissions().unwrap();
         assert_eq!(mode(&dir), 0o700);
@@ -823,8 +830,12 @@ mod tests {
         let dir = scratch("append-only");
         let mut store = Store::open(&dir).unwrap();
         let id = store
-            .append_action(5, "inbox", "assign", &serde_json::json!({"a": 1}))
-            .unwrap();
+            .append_actions(
+                5,
+                "inbox",
+                &[("assign".into(), serde_json::json!({"a": 1}))],
+            )
+            .unwrap()[0];
         let err = store
             .conn
             .execute("UPDATE owner_action SET kind = 'x' WHERE id = ?1", [id])
@@ -879,7 +890,7 @@ mod tests {
     }
 
     #[test]
-    fn fts_finds_substrings_and_ranks_the_closer_match_first() {
+    fn fts_finds_substrings() {
         let dir = scratch("fts");
         let mut store = Store::open(&dir).unwrap();
         store

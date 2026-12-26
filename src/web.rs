@@ -8,6 +8,7 @@
 use crate::config::{Config, PillConfig, PillStyle};
 use crate::config_edit::{ConfigDoc, MODELS};
 use crate::daemon::{Phase, PipelineMsg, Shared, Toggle};
+use crate::saving::Saved;
 use crate::stt::SttProvider;
 use anyhow::Context;
 use crossbeam_channel::Sender;
@@ -47,6 +48,8 @@ pub enum WebResponse {
     /// The library process's own JSON answer, passed through with its status.
     Library(u16, Vec<u8>),
     Json(Value),
+    /// Not saved: the text was changed since the page has read it (409).
+    Changed(crate::saving::Shown),
     Text(String),
     Audio(Vec<u8>),
     Image(Vec<u8>),
@@ -62,7 +65,7 @@ struct Slot(&'static AtomicUsize);
 impl Slot {
     fn take(counter: &'static AtomicUsize, limit: usize) -> Option<Self> {
         counter
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < limit).then_some(n + 1)
             })
             .ok()
@@ -359,16 +362,15 @@ fn build_response(
                 )
                 .unwrap(),
             ),
-        Ok(WebResponse::Json(v)) => tiny_http::Response::from_string(v.to_string())
-            .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap())
-            .with_header(
-                tiny_http::Header::from_bytes(
-                    "Cache-Control",
-                    "no-store, no-cache, must-revalidate",
-                )
-                .unwrap(),
-            )
-            .with_header(tiny_http::Header::from_bytes("Pragma", "no-cache").unwrap()),
+        Ok(WebResponse::Json(v)) => json_response(200, &v),
+        Ok(WebResponse::Changed(now)) => json_response(
+            409,
+            &json!({
+                "error": "changed in another window",
+                "text": now.text,
+                "version": now.version,
+            }),
+        ),
         Ok(WebResponse::Text(t)) => tiny_http::Response::from_string(t)
             .with_header(
                 tiny_http::Header::from_bytes("Content-Type", "text/plain; charset=utf-8").unwrap(),
@@ -425,6 +427,17 @@ fn build_response(
         .with_header(
             tiny_http::Header::from_bytes("Content-Security-Policy", frame_ancestors).unwrap(),
         )
+}
+
+fn json_response(status: u16, value: &Value) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+    tiny_http::Response::from_string(value.to_string())
+        .with_status_code(status)
+        .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap())
+        .with_header(
+            tiny_http::Header::from_bytes("Cache-Control", "no-store, no-cache, must-revalidate")
+                .unwrap(),
+        )
+        .with_header(tiny_http::Header::from_bytes("Pragma", "no-cache").unwrap())
 }
 
 fn refusal(status: u16, why: &str) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
@@ -607,7 +620,16 @@ pub(crate) fn route(
             show_when_idle: changes["pill_show_when_idle"].as_bool(),
             live_words: changes["pill_live_words"].as_bool(),
         };
+        for name in ["model", "enhance_model"] {
+            anyhow::ensure!(
+                changes[name].as_str() != Some(""),
+                "no {} was chosen",
+                name.replace('_', " ")
+            );
+        }
+        let saving = crate::saving::lock();
         let mut doc = ConfigDoc::load(config_path)?;
+        let mut openrouter_key = None;
         if let Some(v) = changes["provider"].as_str() {
             doc.set(&["stt", "provider"], v.into());
         }
@@ -631,12 +653,6 @@ pub(crate) fn route(
         }
         if let Some(v) = changes["enhance_model"].as_str() {
             doc.set(&["enhance", "model"], v.into());
-        }
-        if let Some(v) = changes["groq_api_key"].as_str() {
-            let key = v.trim();
-            if !key.is_empty() {
-                let _ = crate::userdata::save_groq_api_key(key);
-            }
         }
         if let Some(v) = changes["smart_code"].as_bool() {
             doc.set(&["formatting", "smart_code"], v.into());
@@ -664,7 +680,7 @@ pub(crate) fn route(
             if !key.is_empty() {
                 let provider = crate::jev::JevProvider::for_key(key);
                 if provider == crate::jev::JevProvider::OpenRouter {
-                    let _ = crate::userdata::save_openrouter_api_key(key);
+                    openrouter_key = Some(key);
                 }
                 let provider_name = match provider {
                     crate::jev::JevProvider::TypeSafe => "typesafe",
@@ -674,7 +690,19 @@ pub(crate) fn route(
                 doc.set(&["formatting", "jev", "api_key"], key.into());
             }
         }
+        // The keys have their own files: written only once the rest is sure to
+        // be accepted.
+        doc.check()?;
+        let groq_key = changes["groq_api_key"].as_str().map(str::trim);
+        if let Some(key) = groq_key.filter(|key| !key.is_empty()) {
+            crate::userdata::save_groq_api_key(key).context("cannot save the Groq key")?;
+        }
+        if let Some(key) = openrouter_key {
+            crate::userdata::save_openrouter_api_key(key)
+                .context("cannot save the OpenRouter key")?;
+        }
         doc.save()?;
+        drop(saving);
         // The pill applies live (the supervisor and the helper follow the event
         // stream), so it is saved after the rest and needs no restart.
         if pill.style.is_some() || pill.show_when_idle.is_some() || pill.live_words.is_some() {
@@ -714,23 +742,29 @@ pub(crate) fn route(
         });
         return Ok(WebResponse::Json(json!({ "ok": true })));
     }
-    if method == "GET" && clean_path == "/api/vocab" {
-        return Ok(WebResponse::Text(vocab_terms().join("\n")));
-    }
-    if method == "PUT" && clean_path == "/api/vocab" {
-        crate::userdata::write_keeping_comments("vocabulary.txt", body)?;
-        return Ok(WebResponse::Json(json!({ "ok": true })));
-    }
-    if method == "PUT" && clean_path == "/api/enhance-prompt" {
-        crate::userdata::write_keeping_comments("enhance_prompt.txt", body)?;
-        return Ok(WebResponse::Json(json!({ "ok": true })));
-    }
-    if method == "GET" && clean_path == "/api/scratchpad" {
-        return Ok(WebResponse::Text(crate::userdata::read_scratchpad()));
-    }
-    if method == "PUT" && clean_path == "/api/scratchpad" {
-        crate::userdata::write_scratchpad(body)?;
-        return Ok(WebResponse::Json(json!({ "ok": true })));
+    let document = match clean_path {
+        "/api/vocab" => Some(crate::userdata::vocabulary_file()),
+        "/api/enhance-prompt" => Some(crate::userdata::enhance_prompt_file()),
+        "/api/scratchpad" => Some(crate::userdata::scratchpad()),
+        _ => None,
+    };
+    if let Some(document) = document {
+        return match method {
+            "GET" => Ok(WebResponse::Text(document.read().text)),
+            "PUT" => {
+                let read = query_str
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("version="))
+                    .unwrap_or_default();
+                Ok(match document.save(read, body)? {
+                    Saved::Yes(version) => {
+                        WebResponse::Json(json!({ "ok": true, "version": version }))
+                    }
+                    Saved::Changed(now) => WebResponse::Changed(now),
+                })
+            }
+            _ => Ok(WebResponse::NotFound),
+        };
     }
     if method == "POST" && clean_path == "/api/enhance" {
         anyhow::ensure!(!body.trim().is_empty(), "nothing to enhance");
@@ -864,16 +898,6 @@ fn session_image(sessions_dir: &Path, raw_path: &str) -> Option<PathBuf> {
     (path.starts_with(&root) && path.is_file()).then_some(path)
 }
 
-fn vocab_terms() -> Vec<String> {
-    let text = std::fs::read_to_string(crate::userdata::config_dir().join("vocabulary.txt"))
-        .unwrap_or_default();
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(String::from)
-        .collect()
-}
-
 /// scripts/ lives next to the repo the binary was built in (target/release/..).
 fn script_path(name: &str) -> anyhow::Result<PathBuf> {
     let exe = std::env::current_exe()?;
@@ -917,8 +941,13 @@ fn read_hotkeys() -> Value {
     Value::Object(out)
 }
 
-/// What the open dashboard asks for every second: status, the pill settings
-/// the pill's own menu can change, and history only when it changed.
+fn permission_problems(doc: &ConfigDoc) -> Vec<String> {
+    crate::hotkey::permission_problems(doc.bool_at(&["vision", "enabled"], true))
+}
+
+/// What the open dashboard asks for every second: status, what other windows,
+/// the pill's own menu and System Settings can change, and history only when
+/// it changed.
 fn poll(
     config_path: &Path,
     shared: &Arc<Mutex<Shared>>,
@@ -931,6 +960,9 @@ fn poll(
         "status": status,
         "pill_style": doc.str_at(&["pill", "style"], PillConfig::default().style.as_str()),
         "pill_show_when_idle": doc.bool_at(&["pill", "show_when_idle"], true),
+        "pill_live_words": doc.bool_at(&["pill", "live_words"], true),
+        "permission_problems": permission_problems(&doc),
+        "scratchpad_version": crate::userdata::scratchpad().read().version,
         "history_rev": history_rev,
     });
     if let Some(history) = history {
@@ -944,7 +976,9 @@ fn state(config_path: &Path, shared: &Arc<Mutex<Shared>>) -> anyhow::Result<Valu
     let history_rev = crate::userdata::history_rev();
     let doc = ConfigDoc::load(config_path)?;
     let status = shared.lock().unwrap().phase.as_str().to_string();
-    let enhance_prompt = crate::userdata::enhance_prompt().unwrap_or_default();
+    let vocab = crate::userdata::vocabulary_file().read();
+    let enhance_prompt = crate::userdata::enhance_prompt_file().read();
+    let scratchpad = crate::userdata::scratchpad().read();
     let st = crate::format::stats();
     let jev_stats = json!({
         "dictations": st.dictations,
@@ -966,8 +1000,14 @@ fn state(config_path: &Path, shared: &Arc<Mutex<Shared>>) -> anyhow::Result<Valu
         "method": doc.str_at(&["inject", "method"], "paste"),
         "max_len": doc.int_at(&["vad", "max_utterance_ms"], 1_800_000),
         "hotkeys": read_hotkeys(),
-        "vocab": vocab_terms(),
-        "enhance_prompt": enhance_prompt,
+        "vocab": vocab.text.lines().collect::<Vec<_>>(),
+        "enhance_prompt": enhance_prompt.text,
+        // A save names the version it read, by the name of its route.
+        "versions": {
+            "vocab": vocab.version,
+            "enhance-prompt": enhance_prompt.version,
+            "scratchpad": scratchpad.version,
+        },
         "enhance_model": doc.str_at(&["enhance", "model"], "llama-3.3-70b-versatile"),
         "has_groq_api_key": crate::enhance::get_groq_api_key().is_ok(),
         "smart_code": doc.bool_at(&["formatting", "smart_code"], true),
@@ -981,7 +1021,7 @@ fn state(config_path: &Path, shared: &Arc<Mutex<Shared>>) -> anyhow::Result<Valu
         "pill_live_words": doc.bool_at(&["pill", "live_words"], true),
         // Only macOS has a pill renderer so far.
         "pill_supported": cfg!(target_os = "macos"),
-        "permission_problems": crate::hotkey::permission_problems(doc.bool_at(&["vision", "enabled"], true)),
+        "permission_problems": permission_problems(&doc),
         "jev_timeout_ms": doc.int_at(
             &["formatting", "jev", "timeout_ms"],
             crate::jev::DEFAULT_TIMEOUT_MS as i64,
@@ -990,7 +1030,7 @@ fn state(config_path: &Path, shared: &Arc<Mutex<Shared>>) -> anyhow::Result<Valu
         "has_jev_api_key": jev_target.is_some(),
         // Kept for older dashboard builds that still read this name.
         "has_openrouter_api_key": jev_target.is_some(),
-        "scratchpad": crate::userdata::read_scratchpad(),
+        "scratchpad": scratchpad.text,
         "history": crate::userdata::read_history(HISTORY_ROWS),
         "history_rev": history_rev,
         "models": MODELS.iter().map(|(m, s)| json!({ "name": m, "speed": s })).collect::<Vec<_>>(),
@@ -1012,6 +1052,7 @@ mod tests {
                 raw_json: "{}".to_string(),
                 latency_ms: 0,
                 skipped_audio: false,
+                may_lack_words: false,
             })
         }
     }
@@ -1552,6 +1593,31 @@ mod tests {
     }
 
     #[test]
+    fn the_poll_carries_what_the_page_reads_from_it() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let answer = poll(Path::new("config.toml"), &shared, "").unwrap();
+        let (_, script) = APP_HTML.split_once("await api(`poll?").unwrap();
+        let (script, _) = script.split_once("catch").unwrap();
+        for name in script.split("data.").skip(1) {
+            let name: String = name
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            assert!(answer.get(&name).is_some(), "the poll has no {name}");
+        }
+    }
+
+    #[test]
+    fn a_save_that_did_not_see_the_last_change_answers_409_with_it() {
+        let now = crate::saving::Shown {
+            text: "a long note".to_string(),
+            version: "1".to_string(),
+        };
+        let answer = build_response(Ok(WebResponse::Changed(now)), "PUT", "/api/scratchpad");
+        assert_eq!(answer.status_code().0, 409);
+    }
+
+    #[test]
     fn test_state_includes_the_pill_settings() {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let s = state(Path::new("config.toml"), &shared).unwrap();
@@ -1667,6 +1733,47 @@ mod tests {
 
         assert!(err.to_string().contains("unknown pill style"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_setting_that_would_stop_the_next_start_is_refused() {
+        let path = scratch_config("refused");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        for change in [
+            r#"{"provider":""}"#,
+            r#"{"provider":"fasterwhisper"}"#,
+            r#"{"model":""}"#,
+            r#"{"method":"telepathy"}"#,
+            r#"{"jev_timeout_ms":-1}"#,
+        ] {
+            // One good setting beside the bad one: neither is saved.
+            let change = change.replace('}', r#","notifications":false}"#);
+            let saved = post_config(&change, &path, &shared);
+            Config::load(&path).unwrap_or_else(|e| panic!("no start after {change}: {e}"));
+            assert!(saved.is_err(), "saved {change}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn bolo_starts_with_every_engine_the_page_offers() {
+        let path = scratch_config("engines");
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let (_, list) = APP_HTML.split_once(r#"id="settingProvider""#).unwrap();
+        let (list, _) = list.split_once("</select>").unwrap();
+        let engines: Vec<&str> = list
+            .split(r#"value=""#)
+            .skip(1)
+            .map(|option| option.split('"').next().unwrap())
+            .collect();
+        assert_eq!(engines.len(), 3, "{engines:?}");
+        for engine in engines {
+            post_config(&json!({ "provider": engine }).to_string(), &path, &shared).unwrap();
+            Config::load(&path).unwrap_or_else(|e| panic!("no start with {engine:?}: {e}"));
+        }
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

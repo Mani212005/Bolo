@@ -1366,7 +1366,8 @@ struct Transcribed {
 
 /// How a dictation ended.
 enum Ending {
-    /// Nothing was said: no speech to transcribe.
+    /// Nothing was said: no speech to transcribe, or only a sound such as
+    /// "[Music]", which is kept in the history but not pasted.
     Silence,
     /// Speech was recorded, but its transcription had no words, not even on
     /// the retry (a lone "," for example). Nothing is pasted; the audio stays
@@ -1513,23 +1514,27 @@ fn finalize(
                 eprintln!("[recovery] draft save failed: {e}");
             }
         }
+        let only_notes = resolved_pieces.iter().all(|piece| {
+            matches!(piece, crate::vocab::TranscriptPiece::Spoken(s) if crate::stt::is_only_notes(s))
+        });
 
         let target = shared.lock().unwrap().paste_target.take();
         let active_app = crate::inject::target_app(target.as_ref());
-        let user_terms = if cfg.vocab.enabled {
-            crate::userdata::read_user_vocabulary_terms()
+        let vocabulary = if cfg.vocab.enabled {
+            crate::userdata::read_user_vocabulary()
         } else {
             Vec::new()
         };
+        let user_terms: Vec<String> = vocabulary.iter().map(|t| t.word.clone()).collect();
 
         let mut pieces: Vec<crate::vocab::TranscriptPiece> = resolved_pieces
             .into_iter()
             .map(|piece| match piece {
                 crate::vocab::TranscriptPiece::Spoken(s) if cfg.vocab.enabled => {
-                    crate::vocab::TranscriptPiece::Spoken(crate::vocab::clean_text(
+                    let s = crate::vocab::clean_text(&s, active_app.as_ref(), &user_terms);
+                    crate::vocab::TranscriptPiece::Spoken(crate::sound_alike::correct(
                         &s,
-                        active_app.as_ref(),
-                        &user_terms,
+                        &vocabulary,
                     ))
                 }
                 other => other,
@@ -1580,6 +1585,9 @@ fn finalize(
             disk_full |= is_disk_full(e);
         }
         saved = Some(history.map_err(|e| e.to_string()));
+        if only_notes {
+            return Ok(Ending::Silence);
+        }
         // Alt+I types it again, even if the paste below fails.
         shared.lock().unwrap().last_text = Some(text.clone());
 
@@ -4052,6 +4060,28 @@ mod tests {
             lab.idle();
             lab.dictate();
             assert_eq!(lab.pastes(), ["First dictation.", "Second dictation."]);
+        }
+
+        #[test]
+        fn a_note_about_a_sound_goes_to_the_history_but_is_not_pasted() {
+            if !in_scratch_home("a_note_about_a_sound_goes_to_the_history_but_is_not_pasted") {
+                return;
+            }
+            let heard = ["[Music]", "[Silence] Send it.", "(knocking)"];
+            let lab = Lab::start(vec![Mic::Opens, Mic::Opens, Mic::Opens], &heard);
+            for _ in heard {
+                lab.dictate();
+            }
+            assert_eq!(lab.pastes(), ["[Silence] Send it."]);
+            let home = std::env::var_os("HOME").unwrap();
+            let history = Path::new(&home).join(".local/share/bolo/history.jsonl");
+            let kept: Vec<String> = std::fs::read_to_string(history)
+                .unwrap()
+                .lines()
+                .map(|row| serde_json::from_str::<serde_json::Value>(row).unwrap())
+                .map(|row| row["text"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(kept, heard);
         }
 
         #[test]

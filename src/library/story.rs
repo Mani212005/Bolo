@@ -37,7 +37,6 @@ pub struct Bound {
     pub seq: u32,
     /// The last prompt time the chapter covers; `None` while it is still open.
     pub end_ts: Option<u64>,
-    pub sealed: bool,
     /// Closed by the rule just now and not yet stored.
     pub newly_closed: bool,
 }
@@ -50,7 +49,6 @@ pub fn bound_chapters(thread: &[u64], seals: &[Seal], rule: ChapterRule, now: u6
         .map(|s| Bound {
             seq: s.seq,
             end_ts: Some(s.end_ts),
-            sealed: true,
             newly_closed: false,
         })
         .collect();
@@ -72,7 +70,6 @@ pub fn bound_chapters(thread: &[u64], seals: &[Seal], rule: ChapterRule, now: u6
             out.push(Bound {
                 seq,
                 end_ts: Some(ts),
-                sealed: false,
                 newly_closed: true,
             });
             count = 0;
@@ -83,7 +80,6 @@ pub fn bound_chapters(thread: &[u64], seals: &[Seal], rule: ChapterRule, now: u6
         out.push(Bound {
             seq,
             end_ts: None,
-            sealed: false,
             newly_closed: false,
         });
     }
@@ -131,7 +127,6 @@ pub struct ChapterView {
     pub start_ts: u64,
     pub end_ts: u64,
     pub closed: bool,
-    pub sealed: bool,
     pub prompts: usize,
     pub words: u32,
     pub summary: Vec<Pick>,
@@ -178,9 +173,6 @@ impl Engine {
         let bounds = bound_chapters(&times, &own_seals, rule, now);
         let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); bounds.len()];
         for (ts, pi) in &thread {
-            if bounds.is_empty() {
-                break;
-            }
             buckets[chapter_of(&bounds, *ts)].push(*pi);
         }
         let mut chapters = Vec::new();
@@ -202,7 +194,6 @@ impl Engine {
                 start_ts: entries.first().map_or(0, |e| e.ts),
                 end_ts: entries.last().map_or(0, |e| e.ts),
                 closed: b.end_ts.is_some(),
-                sealed: b.sealed,
                 prompts: members.len(),
                 words,
                 summary: self.extractive_summary(&members, &label),
@@ -440,10 +431,7 @@ mod tests {
         let b = bound_chapters(&t, &[], rule(), 23 * 2 * MIN);
         let ends: Vec<Option<u64>> = b.iter().map(|x| x.end_ts).collect();
         assert_eq!(ends, vec![Some(t[9]), Some(t[19]), None], "{b:?}");
-        assert!(
-            !b[2].newly_closed && !b[2].sealed,
-            "the last one is still open"
-        );
+        assert!(!b[2].newly_closed, "the last one is still open");
     }
 
     #[test]
@@ -470,7 +458,6 @@ mod tests {
             Bound {
                 seq: 1,
                 end_ts: Some(t[9]),
-                sealed: true,
                 newly_closed: false
             }
         );

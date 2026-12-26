@@ -80,10 +80,8 @@ mod tests {
         assert_eq!(pieces.concat(), text, "pieces must rejoin exactly");
         for (k, p) in pieces.iter().enumerate() {
             assert!(!p.is_empty());
-            if budget.max_units > 0 {
-                assert!(units(p) <= budget.max_units, "piece {k} over units: {p:?}");
-            }
-            assert!(p.matches('\n').count() <= budget.max_breaks.max(1));
+            assert!(units(p) <= budget.max_units, "piece {k} over units: {p:?}");
+            assert!(p.matches('\n').count() <= budget.max_breaks);
         }
         pieces
     }

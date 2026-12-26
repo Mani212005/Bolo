@@ -410,8 +410,10 @@ pub struct Recovered {
 /// Raw checkpoint bytes as a WAV.
 fn pcm_to_wav(pcm: &[u8]) -> anyhow::Result<(Vec<u8>, f64)> {
     let samples: Vec<i16> = pcm
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .as_chunks()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b))
         .collect();
     let duration_s = samples.len() as f64 / PIPELINE_SAMPLE_RATE as f64;
     Ok((crate::stt::groq::encode_wav_bytes(&samples)?, duration_s))
@@ -724,8 +726,10 @@ mod tests {
 
     fn wav_samples(path: &Path) -> Vec<i16> {
         fs::read(path).unwrap()[44..]
-            .chunks_exact(2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|b| i16::from_le_bytes(*b))
             .collect()
     }
 

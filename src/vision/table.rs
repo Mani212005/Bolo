@@ -28,19 +28,19 @@ use super::shot::{
 use image::RgbImage;
 
 /// A row is at least this many times wider than tall.
-pub const MIN_ROW_ASPECT: f64 = 6.0;
+const MIN_ROW_ASPECT: f64 = 6.0;
 /// The table holds at least this many rows' height, so a lone wide element
 /// inside a wrapper is not mistaken for a row of a table.
-pub const MIN_TABLE_ROWS: f64 = 4.0;
+const MIN_TABLE_ROWS: f64 = 4.0;
 /// A row spans at least this share of its table's width; a cell does not.
-pub const MIN_ROW_WIDTH_SHARE: f64 = 0.6;
+const MIN_ROW_WIDTH_SHARE: f64 = 0.6;
 /// Rows after the pointed one that stay in the region, in row heights.
-pub const TRAILING_ROWS: f64 = 1.0;
+const TRAILING_ROWS: f64 = 1.0;
 /// Rows before the pointed one kept when the rows above them are left out.
-pub const LEADING_ROWS: f64 = 2.0;
+const LEADING_ROWS: f64 = 2.0;
 /// The pointed row keeps at least this many output pixels per point; a
 /// taller band leaves out the rows between the header and the pointed row.
-pub const MIN_ROW_SCALE: f64 = 1.0;
+const MIN_ROW_SCALE: f64 = 1.0;
 /// The share of the display a table crop is reported as covering at most,
 /// just under [`CONTEXT_FRACTION`], so the context image is kept.
 pub const CONTEXT_SHARE: f64 = CONTEXT_FRACTION - 0.01;
@@ -212,7 +212,7 @@ fn stays_legible(region: Rect, scale: f64, budget: Budget) -> bool {
 /// Whether the pixels of `area` look like a table whose rows are `pitch` px
 /// apart at `scale` px per point: the ink repeats at that pitch and at least
 /// [`MIN_GUTTERS`] blank gutters separate columns.
-pub fn looks_like_table(frame: &RgbImage, area: PxRect, pitch: f64, scale: f64) -> bool {
+fn looks_like_table(frame: &RgbImage, area: PxRect, pitch: f64, scale: f64) -> bool {
     let (w, h) = (area.w as usize, area.h as usize);
     if pitch < 2.0 || (h as f64) < MIN_TABLE_ROWS * pitch || w < 2 {
         return false;
