@@ -10,7 +10,7 @@
 mod model;
 
 use crate::config::PIPELINE_SAMPLE_RATE;
-use crate::sound_alike::Term;
+use crate::sound_alike::{correct_parakeet, Term};
 use crate::stt::{has_words, SttProvider, Transcript};
 use anyhow::Context;
 use crossbeam_channel::Sender;
@@ -451,17 +451,17 @@ impl Heard {
             eprintln!("[parakeet] no words, although somebody spoke; Whisper transcribes");
             return None;
         }
-        Some(answer.into_transcript(waited))
+        Some(answer.into_transcript(waited, &(self.parakeet.shared.vocabulary)()))
     }
 }
 
 impl Answer {
     /// The place for what only Parakeet's text needs, with its token times.
-    fn into_transcript(self, latency_ms: u128) -> Transcript {
+    fn into_transcript(self, latency_ms: u128, vocabulary: &[Term]) -> Transcript {
         Transcript {
             raw_json: serde_json::json!({ "model": "parakeet-tdt-0.6b-v3", "heard": self })
                 .to_string(),
-            text: finished(self.text),
+            text: finished(correct_parakeet(&self.text, vocabulary)),
             latency_ms,
             skipped_audio: false,
             may_lack_words: false,
@@ -820,7 +820,7 @@ mod tests {
         let Ok(Line::Heard(answer)) = serde_json::from_str(line) else {
             panic!("not understood");
         };
-        let raw = answer.into_transcript(50).raw_json;
+        let raw = answer.into_transcript(50, &[]).raw_json;
         assert!(raw.contains(r#"[" Hi",0.32,0.4,0.98]"#), "{raw}");
     }
 

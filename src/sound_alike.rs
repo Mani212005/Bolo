@@ -61,6 +61,15 @@ impl Term {
     }
 }
 
+/// Which engine heard the words. Whisper writes a name it does not know nearly
+/// as the user does, because it was told the vocabulary. Parakeet writes it as
+/// it sounds, "Kwendril" for "Quendril", so more is allowed there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ear {
+    Any,
+    Parakeet,
+}
+
 /// How some words are spelled and sound.
 struct Spelling {
     /// "AI-DOs" is "ai dos": what makes two spellings the same words.
@@ -72,7 +81,7 @@ struct Spelling {
 }
 
 impl Spelling {
-    fn new(words: &str) -> Self {
+    fn new(words: &str, ear: Ear) -> Self {
         let lower = words.to_lowercase();
         let english: &[u8] = if lower.is_ascii() {
             lower.as_bytes()
@@ -85,7 +94,7 @@ impl Spelling {
                 .copied()
                 .filter(u8::is_ascii_alphanumeric)
                 .collect(),
-            sounds: sounds(english),
+            sounds: sounds(english, ear),
             plain: lower.replace(['-', '.'], " ").replace('\u{2019}', "'"),
         }
     }
@@ -101,18 +110,20 @@ struct Listed<'a> {
     parts: usize,
     /// Whether an "'s" is part of what was heard, not an ending.
     ends_in_s: bool,
+    ear: Ear,
 }
 
 impl<'a> Listed<'a> {
-    fn new(term: &'a Term) -> Self {
-        let spelling = Spelling::new(&term.word);
-        let sounds = term.sounds.iter().map(|s| Spelling::new(s).plain);
+    fn new(term: &'a Term, ear: Ear) -> Self {
+        let spelling = Spelling::new(&term.word, ear);
+        let sounds = term.sounds.iter().map(|s| Spelling::new(s, ear).plain);
         Self {
             term,
             named: sounds.chain([spelling.plain.clone()]).collect(),
             parts: spelling.plain.split_whitespace().count(),
             ends_in_s: spelling.plain.ends_with('s'),
             spelling,
+            ear,
         }
     }
 
@@ -125,6 +136,9 @@ impl<'a> Listed<'a> {
     fn sounds_like(&self, heard: &Spelling, count: usize) -> bool {
         let (sounds, meant) = (&self.spelling.sounds, &self.spelling.letters);
         let heard_letters = &heard.letters;
+        if self.ear == Ear::Parakeet {
+            return self.is_written_by_ear(heard, count);
+        }
         if !same_sounds(&heard.sounds, sounds)
             || meant.len() < MIN_LETTERS
             || heard_letters.len() < MIN_LETTERS
@@ -146,6 +160,36 @@ impl<'a> Listed<'a> {
                     .iter()
                     .any(|alike| alike.contains(&first) && alike.contains(&first_meant)))
     }
+
+    /// [`Self::sounds_like`] for Parakeet: compares after writing each sound one
+    /// way, so "Kwendril" is "Quendril".
+    fn is_written_by_ear(&self, heard: &Spelling, count: usize) -> bool {
+        let length = self.spelling.letters.len();
+        if length < MIN_LETTERS || heard.letters.len() < MIN_LETTERS {
+            return false;
+        }
+        let (a, b) = (
+            one_spelling(&heard.letters),
+            one_spelling(&self.spelling.letters),
+        );
+        let far = half_letters(&a, &b);
+        if same_sounds(&heard.sounds, &self.spelling.sounds)
+            || without_silent_r(&heard.sounds) == without_silent_r(&self.spelling.sounds)
+        {
+            let allowed = match length {
+                _ if count > self.parts => 2,
+                ..=7 => 3,
+                _ => 4,
+            };
+            return far <= allowed && (a[0] == b[0] || plain_vowel(a[0]) && plain_vowel(b[0]));
+        }
+        // One consonant of a longer name may be missing: "Zutand" for "Zustand".
+        count <= self.parts
+            && length >= 7
+            && far <= 2
+            && a.first() == b.first()
+            && a.last() == b.last()
+    }
 }
 
 /// One to three words as they were heard, and what they are without an "'s".
@@ -155,13 +199,13 @@ struct Phrase<'t> {
 }
 
 impl<'t> Phrase<'t> {
-    fn new(text: &'t str) -> Self {
+    fn new(text: &'t str, ear: Ear) -> Self {
         let stem = ["'s", "\u{2019}s"].iter().find_map(|ending| {
             let stem = text.strip_suffix(ending)?;
-            Some((Spelling::new(stem), &text[stem.len()..]))
+            Some((Spelling::new(stem, ear), &text[stem.len()..]))
         });
         Self {
-            whole: Spelling::new(text),
+            whole: Spelling::new(text, ear),
             stem,
         }
     }
@@ -192,12 +236,29 @@ impl<'t> Phrase<'t> {
 
 /// `text` with every sound-alike of a term replaced by the term.
 pub fn correct(text: &str, terms: &[Term]) -> String {
-    let terms: Vec<_> = terms.iter().map(Listed::new).collect();
+    replace(text, terms, Ear::Any)
+}
+
+/// [`correct`] for text that Parakeet wrote, with more tolerance.
+pub fn correct_parakeet(text: &str, terms: &[Term]) -> String {
+    // Nobody says it as it is spelled.
+    const NGINX: [&str; 4] = ["Ginks", "Unjinx", "Anjinx", "engine x"];
+    let mut terms = terms.to_vec();
+    for term in &mut terms {
+        if term.word.eq_ignore_ascii_case("nginx") {
+            term.sounds.extend(NGINX.map(String::from));
+        }
+    }
+    replace(text, &terms, Ear::Parakeet)
+}
+
+fn replace(text: &str, terms: &[Term], ear: Ear) -> String {
+    let terms: Vec<_> = terms.iter().map(|term| Listed::new(term, ear)).collect();
     let words = words(text);
     let mut out = String::with_capacity(text.len());
     let (mut done, mut i) = (0, 0);
     while i < words.len() {
-        let found = find(text, &words[i..], &terms)
+        let found = find(text, &words[i..], &terms, ear)
             .filter(|&(_, count, _)| !in_address(text, words[i].start, words[i + count - 1].end));
         let Some((term, count, ending)) = found else {
             i += 1;
@@ -236,12 +297,13 @@ fn find<'a, 't>(
     text: &'t str,
     words: &[Range<usize>],
     terms: &[Listed<'a>],
+    ear: Ear,
 ) -> Option<(&'a Term, usize, &'t str)> {
     let phrases: Vec<Phrase> = (1..=words.len().min(MAX_WORDS))
         .take_while(|&n| {
             n == 1 || matches!(&text[words[n - 2].end..words[n - 1].start], " " | "-" | ".")
         })
-        .map(|n| Phrase::new(&text[words[0].start..words[n - 1].end]))
+        .map(|n| Phrase::new(&text[words[0].start..words[n - 1].end], ear))
         .collect();
     for (n, phrase) in phrases.iter().enumerate().rev() {
         if let Some((term, ending)) = phrase.named(terms) {
@@ -262,7 +324,7 @@ fn find<'a, 't>(
                 || listed.sounds_like(stem, n + 1)
                     && !parts().all(real)
                     // "a aideos" is not one word, whatever it sounds like.
-                    && (n == 0 || !parts().any(|part| Phrase::new(part).named(terms).is_some()));
+                    && (n == 0 || !parts().any(|part| Phrase::new(part, ear).named(terms).is_some()));
             if close {
                 return Some((listed.term, n + 1, ending));
             }
@@ -281,13 +343,29 @@ fn vowel(letter: u8) -> bool {
 /// The sounds of a word, roughly: consonants that are easily mistaken for each
 /// other are one, and so are all the vowels between two consonants. An e at
 /// the end is silent.
-fn sounds(text: &[u8]) -> Vec<u8> {
+fn sounds(text: &[u8], ear: Ear) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(text.len());
     for (i, &letter) in text.iter().enumerate() {
         let next = text.get(i + 1);
+        let before = i.checked_sub(1).map(|i| text[i]);
+        if ear == Ear::Parakeet {
+            match (before, letter) {
+                // "Bright" sounds as "Brite".
+                (Some(b'i' | b'u'), b'g') if next == Some(&b'h') => continue,
+                (Some(_), b'x') => {
+                    for sound in [b'k', b's'] {
+                        if out.last() != Some(&sound) {
+                            out.push(sound);
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
         let sound = match letter {
             _ if !letter.is_ascii_alphanumeric() => continue,
-            b'e' if next.is_none() && i > 0 && !vowel(text[i - 1]) => continue,
+            b'e' if next.is_none() && before.is_some_and(|b| !vowel(b)) => continue,
             _ if vowel(letter) => b'a',
             b'p' if next == Some(&b'h') => b'f',
             b'c' if matches!(next, Some(b'e' | b'i' | b'y')) => b's',
@@ -323,6 +401,81 @@ fn same_sounds(heard: &[u8], meant: &[u8]) -> bool {
         let meant = consonants(meant);
         meant.len() >= 4 && consonants(heard) == meant
     }
+}
+
+/// Sounds without an r that has no vowel behind it, which many people do not say.
+fn without_silent_r(sounds: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(sounds.len());
+    for (i, &sound) in sounds.iter().enumerate() {
+        let silent = sound == b'r' && sounds.get(i + 1) != Some(&b'a');
+        if !silent && !(sound == b'a' && out.last() == Some(&b'a')) {
+            out.push(sound);
+        }
+    }
+    out
+}
+
+fn plain_vowel(letter: u8) -> bool {
+    matches!(letter, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
+}
+
+/// The letters with each sound written one way: "brightmoss" is "britmos",
+/// "quendril" is "kwendril".
+fn one_spelling(letters: &[u8]) -> Vec<u8> {
+    let word = String::from_utf8_lossy(letters).replace("igh", "i");
+    let (first, rest) = word.split_at(1);
+    let word = format!("{first}{}", rest.replace('x', "ks"))
+        .replace("ph", "f")
+        .replace("ck", "k")
+        .replace("qu", "kw");
+    let word = word.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(word.len());
+    for (i, &letter) in word.iter().enumerate() {
+        let letter = match letter {
+            b'c' if matches!(word.get(i + 1), Some(b'e' | b'i' | b'y')) => b's',
+            b'c' | b'q' => b'k',
+            b'x' | b'z' => b's',
+            other => other,
+        };
+        if out.last() != Some(&letter) || letter.is_ascii_digit() {
+            out.push(letter);
+        }
+    }
+    out
+}
+
+/// [`distance`] in half letters: a wrong, extra or missing vowel is only half,
+/// and so is an r without a vowel behind it.
+fn half_letters(a: &[u8], b: &[u8]) -> usize {
+    let weight = |word: &[u8], i: usize| {
+        let silent_r = word[i] == b'r' && !word.get(i + 1).copied().is_some_and(plain_vowel);
+        if plain_vowel(word[i]) || silent_r {
+            1
+        } else {
+            2
+        }
+    };
+    let mut row = vec![0];
+    for j in 0..b.len() {
+        row.push(row[j] + weight(b, j));
+    }
+    for (i, &x) in a.iter().enumerate() {
+        let mut corner = row[0];
+        row[0] += weight(a, i);
+        for (j, &y) in b.iter().enumerate() {
+            let above = row[j + 1];
+            let change = match (x, y) {
+                _ if x == y => 0,
+                _ if plain_vowel(x) && plain_vowel(y) => 1,
+                _ => 2,
+            };
+            row[j + 1] = (corner + change)
+                .min(above + weight(a, i))
+                .min(row[j] + weight(b, j));
+            corner = above;
+        }
+    }
+    row[b.len()]
 }
 
 /// How many letters to add, drop or change to turn `a` into `b`.
@@ -491,6 +644,51 @@ mod tests {
             correct("use Superbase", &[Term::parse("Supabase")]),
             "use Supabase"
         );
+    }
+
+    #[test]
+    fn parakeet_writes_names_as_they_sound() {
+        let terms = [
+            "Quendril",
+            "Brightmoss",
+            "Zustand",
+            "Nubrixa",
+            "Korvela",
+            "Nginx",
+        ]
+        .map(Term::parse);
+        for (heard, written) in [
+            ("open Kwendrill", "open Quendril"),
+            ("Britemoss paid", "Brightmoss paid"),
+            ("keep it in Zutand", "keep it in Zustand"),
+            ("we compared Newbricksa", "we compared Nubrixa"),
+            ("the Corvella team", "the Korvela team"),
+            ("restart Engine X now", "restart Nginx now"),
+            // Real words stay here too.
+            ("the custard and the engine", "the custard and the engine"),
+        ] {
+            assert_eq!(correct_parakeet(heard, &terms), written);
+        }
+        // Whisper's text is corrected as before.
+        for heard in ["keep it in Zutand", "restart Engine X now"] {
+            assert_eq!(correct(heard, &terms), heard);
+        }
+    }
+
+    #[test]
+    fn each_sound_is_written_one_way() {
+        for (word, one) in [
+            ("brightmoss", "britmos"),
+            ("quendril", "kwendril"),
+            ("xiaoming", "siaoming"),
+            ("nubrixa", "nubriksa"),
+            ("celery", "selery"),
+        ] {
+            assert_eq!(one_spelling(word.as_bytes()), one.as_bytes());
+        }
+        assert_eq!(half_letters(b"kat", b"kit"), 1);
+        assert_eq!(half_letters(b"kat", b"kart"), 1);
+        assert_eq!(half_letters(b"kat", b"kas"), 2);
     }
 
     #[test]
