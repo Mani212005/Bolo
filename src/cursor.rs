@@ -419,6 +419,35 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_goes_to_the_app_until_the_next_recording() {
+        let (cursor, _, rx) = lab(here(true), Duration::ZERO);
+        cursor.phase(Phase::Recording);
+        cursor.begin();
+        assert_eq!(at(&rx), "moving");
+        cursor.first_words();
+        assert!(cursor.takes_paste());
+        // The words stay at the cursor meanwhile, so the looks go on.
+        cursor.phase(Phase::Processing);
+        std::thread::sleep(EVERY * 3);
+        assert!(!cursor.takes_paste(), "a later look brought it back");
+        // Nor does a dictation that ended before its live words were ready.
+        cursor.begin();
+        std::thread::sleep(EVERY * 3);
+        assert!(!cursor.takes_paste(), "a late start brought it back");
+        assert!(cursor.end(), "the words have to make way for the paste");
+        cursor.phase(Phase::Idle);
+        assert_eq!(at(&rx), "pill");
+
+        cursor.phase(Phase::Recording);
+        cursor.begin();
+        assert_eq!(at(&rx), "moving");
+        std::thread::sleep(EVERY * 3);
+        assert!(cursor.takes_paste());
+        cursor.phase(Phase::Paused);
+        assert!(cursor.takes_paste(), "a pause is not the end");
+    }
+
+    #[test]
     fn movement_after_the_queue_check_rejects_the_old_answer() {
         let (tx, rx) = crossbeam_channel::unbounded();
         let cursor = Cursor {
