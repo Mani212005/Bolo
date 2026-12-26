@@ -429,16 +429,35 @@ def cases(lab):
         checks["the clipboard is as before the paste"] = app("clip")["clip"] == LINK + " "
         return outcome, checks
 
+    def work_at_paste():
+        """Cmd+V finds the page at work: it reads the clipboard only two seconds later."""
+        page.js("document.addEventListener('keydown', function busy(e) { if (e.key != 'v') return;"
+                " document.removeEventListener('keydown', busy, true);"
+                " for (const t = performance.now(); performance.now() - t < 2000;); }, true)")
+
+    def ends_during_a_paste(end):
+        def run(bolo, app):
+            checks = {}
+            subprocess.run(["pbcopy"], input=LINK, text=True, check=True)
+            bolo.start(FINAL)
+            speak(bolo, checks)
+            work_at_paste()
+            bolo.stop()
+            bolo.wait(lambda: bolo.saw(type="outcome"), 40, "an outcome")
+            checks["the words wait on the clipboard"] = app("clip")["clip"] == FINAL
+            end(bolo)
+            bolo.proc.wait(5)
+            checks["the clipboard is as before the dictation"] = app("clip")["clip"] == LINK
+            return next(e for e in bolo.events if e["type"] == "outcome"), checks
+        return run
+
     def busy_page(bolo, app):
         checks = {}
         page.type("Hi team, ")
         subprocess.run(["pbcopy"], input=LINK, text=True, check=True)
         bolo.start(FINAL)
         speak(bolo, checks)
-        # Cmd+V finds the page at work: it reads the clipboard only two seconds later.
-        page.js("document.addEventListener('keydown', function busy(e) { if (e.key != 'v') return;"
-                " document.removeEventListener('keydown', busy, true);"
-                " for (const t = performance.now(); performance.now() - t < 2000;); }, true)")
+        work_at_paste()
         outcome = finish(bolo, checks, f"Hi team, {FINAL}", undo="Hi team,")
         checks["it is not called pasted before it is"] = outcome.get("detail") == "sent"
         checks["the clipboard is as before the dictation"] = arrives(lambda: app("clip")["clip"] == LINK)
@@ -664,6 +683,8 @@ def cases(lab):
         "a key and then a paste": (key_then_paste, {"keys": True}),
         "a paste while Bolo is processing": (paste_while_processing, {"keys": True}),
         "a paste into a busy page": (busy_page, {}),
+        "a quit during a paste": (ends_during_a_paste(lambda bolo: bolo.command("quit")), {}),
+        "a SIGTERM during a paste": (ends_during_a_paste(lambda bolo: bolo.proc.terminate()), {}),
         "text after the cursor": (text_after, {}),
         "a selection": (selection, {}),
         "more words than fit": (long_and_wrapped, {}),

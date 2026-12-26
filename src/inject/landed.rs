@@ -7,6 +7,7 @@
 use super::caret::{ask, attribute, element_ref, is_text, number, range, range_of, string};
 use super::focus::{self, element_attribute, keyboard_pid, AxElement, Cf, CfRef};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long a paste waits to learn what the field holds before it.
@@ -39,7 +40,7 @@ struct Field {
 
 /// One paste on its way into the field that has the keyboard.
 pub struct Landing {
-    field: Option<(AxElement, Field)>,
+    field: Option<Arc<Mutex<(AxElement, Field)>>>,
     tail: String,
 }
 
@@ -59,30 +60,48 @@ impl Landing {
             focus::answer(&asked, Instant::now() + ANSWER)
         });
         Self {
-            field: field.flatten(),
+            field: field.flatten().map(|field| Arc::new(Mutex::new(field))),
             tail,
         }
     }
 
     pub fn look(&self) -> Arrival {
         match &self.field {
-            Some((element, then)) => judge(then, read(element).as_ref(), &self.tail),
+            Some(field) => look_at(field, &self.tail),
             None => Arrival::Unknown,
         }
     }
 
-    /// Looks until the words are there, but no longer than `limit`, and not at
-    /// all when the app does not say.
-    pub fn wait(&self, limit: Duration) -> Arrival {
-        let started = Instant::now();
-        loop {
-            let arrival = self.look();
-            if arrival == Arrival::Seen || self.field.is_none() || started.elapsed() >= limit {
-                return arrival;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    /// Whether the words are there within `limit`. Says no at once when the app
+    /// does not describe its field.
+    pub fn wait(&self, limit: Duration) -> bool {
+        let Some(field) = self.field.clone() else {
+            return false;
+        };
+        let tail = self.tail.clone();
+        seen_within(limit, move || look_at(&field, &tail))
     }
+}
+
+/// Looks on its own thread: one look at an app that hangs takes seconds, and
+/// the next dictation waits for this.
+fn seen_within(limit: Duration, look: impl Fn() -> Arrival + Send + 'static) -> bool {
+    let end = Instant::now() + limit;
+    let seen = focus::ask(move || loop {
+        if look() == Arrival::Seen {
+            return Some(());
+        }
+        if Instant::now() >= end {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    });
+    focus::answer(&seen, end).is_some()
+}
+
+fn look_at(field: &Mutex<(AxElement, Field)>, tail: &str) -> Arrival {
+    let field = field.lock().unwrap();
+    judge(&field.1, read(&field.0).as_ref(), tail)
 }
 
 fn judge(then: &Field, now: Option<&Field>, tail: &str) -> Arrival {
@@ -169,6 +188,18 @@ mod tests {
         assert_eq!(look(words, words), Arrival::Missing);
         assert_eq!(look(words, &words.repeat(2)), Arrival::Seen);
         assert_eq!(judge(&field(""), None, &tail(words)), Arrival::Unknown);
+    }
+
+    #[test]
+    fn an_app_that_hangs_does_not_hold_up_the_next_dictation() {
+        let limit = Duration::from_millis(300);
+        let started = Instant::now();
+        assert!(!seen_within(limit, || {
+            std::thread::sleep(Duration::from_secs(3));
+            Arrival::Seen
+        }));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(seen_within(limit, || Arrival::Seen));
     }
 
     #[test]

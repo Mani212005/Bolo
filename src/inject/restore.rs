@@ -103,12 +103,12 @@ impl Waiting {
     /// What the user copied last. A dictation right after another finds the
     /// first one's words on the clipboard; those are not the user's.
     pub fn users(
-        waiting: &mut Option<Self>,
+        waiting: &Option<Self>,
         count: Option<i64>,
         snapshot: impl FnOnce() -> Option<ClipboardSnapshot>,
     ) -> Option<ClipboardSnapshot> {
-        match waiting.take() {
-            Some(it) if count.is_some() && it.words == count => Some(it.original),
+        match waiting {
+            Some(it) if it.is_covered(count) => Some(it.original.clone()),
             _ => snapshot(),
         }
     }
@@ -121,15 +121,27 @@ impl Waiting {
         count: Option<i64>,
     ) -> Option<ClipboardSnapshot> {
         let ours = waiting.take_if(|it| it.words == words)?;
-        (count.is_some() && words == count).then_some(ours.original)
+        ours.is_covered(count).then_some(ours.original)
     }
 
-    /// The text the user copied, if it is waiting.
-    pub fn text(&self, count: Option<i64>) -> Option<String> {
-        let ours = count.is_some() && self.words == count;
+    /// The text the user copied last; `None` when that was a picture or a file.
+    /// `clipboard` reads the clipboard itself, unless Bolo's words are on it.
+    pub fn text(
+        waiting: &Option<Self>,
+        count: Option<i64>,
+        clipboard: impl FnOnce() -> Option<String>,
+    ) -> Option<String> {
+        let Some(it) = waiting.as_ref().filter(|it| it.is_covered(count)) else {
+            return clipboard();
+        };
         let text = |item: &&ClipboardItem| item.mime_type == "public.utf8-plain-text";
-        let item = self.original.items.iter().find(text).filter(|_| ours)?;
+        let item = it.original.items.iter().find(text)?;
         String::from_utf8(item.data.clone()).ok()
+    }
+
+    /// Whether Bolo's words are still on the clipboard.
+    fn is_covered(&self, count: Option<i64>) -> bool {
+        count.is_some() && self.words == count
     }
 }
 
@@ -853,6 +865,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn words_on_their_way_are_never_taken_for_the_users_copy() {
+        let words = || Some("the last dictation".to_string());
+        let waiting = |mime_type: &str| {
+            Some(Waiting {
+                original: ClipboardSnapshot {
+                    items: vec![ClipboardItem {
+                        mime_type: mime_type.into(),
+                        data: b"mine".to_vec(),
+                    }],
+                    change_count: None,
+                },
+                words: Some(5),
+            })
+        };
+        let text = waiting("public.utf8-plain-text");
+        assert_eq!(Waiting::text(&text, Some(5), words).unwrap(), "mine");
+        let picture = waiting("public.png");
+        assert_eq!(Waiting::text(&picture, Some(5), words), None);
+        // The user copied something since, or nothing is waiting.
+        let new = || Some("new".to_string());
+        assert_eq!(Waiting::text(&picture, Some(6), new).unwrap(), "new");
+        assert_eq!(Waiting::text(&None, Some(6), new).unwrap(), "new");
+    }
+
+    #[test]
     fn a_dictation_right_after_another_gives_back_the_users_own_copy() {
         let copy = |text: &str| ClipboardSnapshot {
             items: vec![ClipboardItem {
@@ -869,7 +906,7 @@ mod tests {
 
         // The second dictation comes before the first has given it back.
         let mut waiting = Some(pasted(5));
-        let original = Waiting::users(&mut waiting, Some(5), unasked).unwrap();
+        let original = Waiting::users(&waiting, Some(5), unasked).unwrap();
         assert_eq!(original, copy("mine"));
         waiting = Some(Waiting {
             original,
@@ -885,12 +922,10 @@ mod tests {
         // The user copies something meanwhile: that stays, and is the one to
         // give back after the next dictation.
         let mut waiting = Some(pasted(5));
-        assert_eq!(waiting.as_ref().unwrap().text(Some(5)).unwrap(), "mine");
-        assert_eq!(waiting.as_ref().unwrap().text(Some(7)), None);
         assert_eq!(Waiting::finish(&mut waiting, Some(5), Some(7)), None);
         assert!(waiting.is_none());
-        let mut waiting = Some(pasted(5));
-        let new = Waiting::users(&mut waiting, Some(7), || Some(copy("new")));
+        let waiting = Some(pasted(5));
+        let new = Waiting::users(&waiting, Some(7), || Some(copy("new")));
         assert_eq!(new, Some(copy("new")));
     }
 

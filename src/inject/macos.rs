@@ -655,18 +655,38 @@ const NOT_YET: Duration = Duration::from_secs(10);
 /// The user's clipboard, while a dictation is on it.
 static WAITING: Mutex<Option<restore::Waiting>> = Mutex::new(None);
 
-/// The text the user copied last, if Bolo's words are on the clipboard now.
-pub fn waiting_text() -> Option<String> {
-    let waiting = WAITING.lock().unwrap();
-    waiting
-        .as_ref()?
-        .text(restore::get_clipboard_change_count())
+/// The text the user copied last, also while Bolo's words are on the clipboard.
+pub fn users_text() -> Option<String> {
+    restore::Waiting::text(
+        &WAITING.lock().unwrap(),
+        restore::get_clipboard_change_count(),
+        restore::macos_pasteboard::get_string,
+    )
+}
+
+/// Bolo is about to end: nobody is left to give the user's clipboard back later.
+pub fn give_clipboard_back() {
+    let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(words) = waiting.as_ref().map(|it| it.words) {
+        give_back(&mut waiting, words);
+    }
+}
+
+/// Gives the user's clipboard back if the words with this change count are
+/// still on it.
+fn give_back(waiting: &mut Option<restore::Waiting>, words: Option<i64>) {
+    let count = restore::get_clipboard_change_count();
+    if let Some(original) = restore::Waiting::finish(waiting, words, count) {
+        restore::restore_clipboard(&original);
+    }
 }
 
 struct Mac {
     target: Option<Focus>,
     settle: Duration,
     is_terminal: bool,
+    /// The user's clipboard, when it is to be given back.
+    original: Option<restore::ClipboardSnapshot>,
     /// The last paste, when it is one a field can show.
     landing: Option<Landing>,
 }
@@ -711,7 +731,14 @@ impl Desktop for Mac {
                 );
                 copy_image(path)
             }
+        }?;
+        if let Some(original) = &self.original {
+            *WAITING.lock().unwrap() = Some(restore::Waiting {
+                original: original.clone(),
+                words: restore::get_clipboard_change_count(),
+            });
         }
+        Ok(())
     }
 
     fn press_cmd_v(&mut self) -> anyhow::Result<()> {
@@ -840,9 +867,9 @@ fn inject_macos_blocking_with_app(
 
     let mut sm = restore::ClipboardStateMachine::new();
     if restore_after.is_some() {
-        let mut waiting = WAITING.lock().unwrap();
+        let waiting = WAITING.lock().unwrap();
         sm.record_snapshot(restore::Waiting::users(
-            &mut waiting,
+            &waiting,
             restore::get_clipboard_change_count(),
             restore::snapshot_clipboard,
         ));
@@ -856,6 +883,7 @@ fn inject_macos_blocking_with_app(
         target: focus,
         settle,
         is_terminal,
+        original: sm.snapshot().cloned(),
         landing: None,
     };
     let mut outcome = deliver(
@@ -880,6 +908,7 @@ fn inject_macos_blocking_with_app(
 
     // After an interrupted paste the clipboard holds what the user needs next.
     if outcome != PasteOutcome::Done {
+        *WAITING.lock().unwrap() = None;
         return Ok(outcome);
     }
     let words = match (sm.state(), sm.snapshot()) {
@@ -887,19 +916,13 @@ fn inject_macos_blocking_with_app(
             restore::RestoreState::Pasted {
                 expected_change_count,
             },
-            Some(original),
-        ) => {
-            *WAITING.lock().unwrap() = Some(restore::Waiting {
-                original: original.clone(),
-                words: expected_change_count,
-            });
-            Some(expected_change_count)
-        }
+            Some(_),
+        ) => Some(expected_change_count),
         _ => None,
     };
     let landing = mac.landing;
-    let arrival = landing.as_ref().map_or(Arrival::Unknown, |l| l.wait(SHOWN));
-    if arrival != Arrival::Seen && !*OSASCRIPT_SHIMMED {
+    let seen = landing.as_ref().is_some_and(|it| it.wait(SHOWN));
+    if !seen && !*OSASCRIPT_SHIMMED {
         outcome = PasteOutcome::Sent;
     }
 
@@ -908,7 +931,7 @@ fn inject_macos_blocking_with_app(
     let least = restore_after.unwrap_or_default();
     std::thread::spawn(move || {
         let started = Instant::now();
-        if arrival != Arrival::Seen {
+        if !seen {
             let arrival = landing.map_or(Arrival::Unknown, |landing| loop {
                 let arrival = landing.look();
                 let limit = match arrival {
@@ -935,11 +958,7 @@ fn inject_macos_blocking_with_app(
             std::thread::sleep(limit.saturating_sub(started.elapsed()));
         }
         if let Some(words) = words {
-            let mut waiting = WAITING.lock().unwrap();
-            let count = restore::get_clipboard_change_count();
-            if let Some(original) = restore::Waiting::finish(&mut waiting, words, count) {
-                restore::restore_clipboard(&original);
-            }
+            give_back(&mut WAITING.lock().unwrap(), words);
         }
     });
 

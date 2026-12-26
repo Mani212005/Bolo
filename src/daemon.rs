@@ -586,9 +586,7 @@ fn read_clipboard() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         if !crate::inject::macos::pbpaste_is_shimmed() {
-            return crate::inject::macos::waiting_text()
-                .or_else(crate::inject::restore::macos_pasteboard::get_string)
-                .filter(|s| !s.trim().is_empty());
+            return crate::inject::macos::users_text().filter(|s| !s.trim().is_empty());
         }
         let out = std::process::Command::new("pbpaste").output().ok()?;
         if !out.status.success() {
@@ -693,7 +691,51 @@ pub fn split_voice_clipboard_triggers_with(
 /// clean-up, which aborts while a model is loaded on Metal: macOS then reports
 /// a crash at every quit.
 pub fn end_process() -> ! {
+    #[cfg(target_os = "macos")]
+    crate::inject::macos::give_clipboard_back();
     unsafe { libc::_exit(0) }
+}
+
+/// Gives the user's clipboard back when a signal ends Bolo, and then lets it.
+#[cfg(target_os = "macos")]
+fn give_clipboard_back_on_signals() -> std::io::Result<()> {
+    use std::os::fd::IntoRawFd;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static TOLD: AtomicI32 = AtomicI32::new(-1);
+    extern "C" fn tell(signal: libc::c_int) {
+        // Hardly anything else may run inside a signal handler.
+        let signal = signal as u8;
+        unsafe { libc::write(TOLD.load(Ordering::SeqCst), (&raw const signal).cast(), 1) };
+    }
+
+    let (mut told, teller) = UnixStream::pair()?;
+    TOLD.store(teller.into_raw_fd(), Ordering::SeqCst);
+    std::thread::Builder::new()
+        .name("bolo-signals".into())
+        .spawn(move || {
+            let mut signal = [0];
+            if std::io::Read::read_exact(&mut told, &mut signal).is_ok() {
+                crate::inject::macos::give_clipboard_back();
+                let signal = libc::c_int::from(signal[0]);
+                // SAFETY: ends this process the way it would have ended.
+                unsafe {
+                    libc::signal(signal, libc::SIG_DFL);
+                    libc::kill(libc::getpid(), signal);
+                }
+            }
+        })?;
+    let tell = tell as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: `tell` only writes to a socket that stays open.
+        unsafe {
+            // Ignored by whoever started Bolo, as `nohup` does: it stays so.
+            if libc::signal(signal, tell) == libc::SIG_IGN {
+                libc::signal(signal, libc::SIG_IGN);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
@@ -708,6 +750,10 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
     let listener =
         UnixListener::bind(&path).with_context(|| format!("cannot bind {}", path.display()))?;
     eprintln!("[daemon] listening on {}", path.display());
+    #[cfg(target_os = "macos")]
+    if let Err(e) = give_clipboard_back_on_signals() {
+        eprintln!("[daemon] cannot watch for signals: {e}");
+    }
 
     // Fail fast: missing GROQ_API_KEY (groq) or a first-time model download
     // (whisper) both surface here, before any recording.
