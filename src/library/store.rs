@@ -170,6 +170,17 @@ fn private_dir(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Held while a sync runs, see [`Store::sync_lock`].
+pub struct SyncLock(File);
+
+impl Drop for SyncLock {
+    fn drop(&mut self) {
+        // Closing the file is not enough: a program that another thread is
+        // just starting has a copy of it, which would keep the lock.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 impl Store {
     pub fn db_path(dir: &Path) -> PathBuf {
         dir.join("library.sqlite")
@@ -229,8 +240,8 @@ impl Store {
     }
 
     /// Serialize scans across standalone CLI processes and the dashboard helper.
-    /// Closing the file releases the lock, including on process exit.
-    pub fn sync_lock(dir: &Path, nonblocking: bool) -> anyhow::Result<Option<File>> {
+    /// The lock ends with the returned guard, and with the process.
+    pub fn sync_lock(dir: &Path, nonblocking: bool) -> anyhow::Result<Option<SyncLock>> {
         let lock = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -241,7 +252,7 @@ impl Store {
         loop {
             // The lock file remains open while the returned guard is held.
             if unsafe { libc::flock(lock.as_raw_fd(), flags) } == 0 {
-                return Ok(Some(lock));
+                return Ok(Some(SyncLock(lock)));
             }
             let error = std::io::Error::last_os_error();
             match error.kind() {
@@ -737,6 +748,20 @@ mod tests {
 
     fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn the_sync_lock_is_free_again_while_a_copy_of_its_file_is_open() {
+        let dir = scratch("sync-lock");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = Store::sync_lock(&dir, true).unwrap().unwrap();
+        // A program that another thread is starting holds such a copy.
+        let copy = lock.0.try_clone().unwrap();
+        assert!(Store::sync_lock(&dir, true).unwrap().is_none());
+        drop(lock);
+        assert!(Store::sync_lock(&dir, true).unwrap().is_some());
+        drop(copy);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn new_prompt<'a>(ts: u64, text: &'a str) -> NewPrompt<'a> {
