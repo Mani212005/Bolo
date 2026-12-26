@@ -22,6 +22,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 pub fn dir() -> PathBuf {
     crate::userdata::data_dir().join("recovery")
@@ -95,54 +96,127 @@ fn open_private(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// How long a checkpoint waits before it tries a failed write again: from
+/// the first wait, doubling up to the last. A full disk then costs a few
+/// tries a second at most, and speech goes on disk soon after space is back.
+const RETRY_FIRST: Duration = Duration::from_millis(250);
+const RETRY_LAST: Duration = Duration::from_secs(4);
+
+/// Opens a checkpoint's file for appending.
+type Opener = Box<dyn FnMut(&Path) -> io::Result<Box<dyn Write + Send>> + Send>;
+
+fn open_checkpoint(path: &Path) -> io::Result<Box<dyn Write + Send>> {
+    private_dir()?;
+    Ok(Box::new(open_private(path)?))
+}
+
 /// The speech of the segment being recorded, appended to disk as it is heard
-/// so a crash mid-dictation leaves it behind.
+/// so a crash mid-dictation leaves it behind. Speech a write could not take
+/// (a full disk) waits in memory, in order, and is tried again after a pause,
+/// so the checkpoint catches up once there is space again.
 pub struct Checkpoint {
     audio_id: String,
     path: PathBuf,
-    file: Option<File>,
-    failed: bool,
+    open: Opener,
+    file: Option<Box<dyn Write + Send>>,
+    /// Speech not on disk yet, oldest first.
+    waiting: Vec<u8>,
+    /// While writes fail: when to try again, and the wait after that.
+    retry_at: Option<Instant>,
+    backoff: Duration,
     handed_over: bool,
 }
 
 impl Checkpoint {
     pub fn new(audio_id: String) -> Self {
+        Self::with_opener(audio_id, Box::new(open_checkpoint))
+    }
+
+    fn with_opener(audio_id: String, open: Opener) -> Self {
         let path = checkpoint_path(&audio_id);
         own(path.clone());
         Self {
             audio_id,
             path,
+            open,
             file: None,
-            failed: false,
+            waiting: Vec::new(),
+            retry_at: None,
+            backoff: RETRY_FIRST,
             handed_over: false,
         }
     }
 
-    /// Appends speech samples; the file is created with the first ones. A
-    /// failed write is logged once and ends checkpointing for this segment.
+    /// Appends speech samples; the file is created with the first ones.
     pub fn append(&mut self, samples: &[i16]) {
-        if self.failed || samples.is_empty() {
+        self.append_at(samples, Instant::now());
+    }
+
+    fn append_at(&mut self, samples: &[i16], now: Instant) {
+        if samples.is_empty() {
             return;
         }
-        let written = (|| {
-            if self.file.is_none() {
-                private_dir()?;
-                self.file = Some(open_private(&self.path)?);
+        self.waiting
+            .extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+        if self.retry_at.is_some_and(|at| now < at) {
+            return;
+        }
+        match self.write_waiting() {
+            Ok(()) => {
+                if self.retry_at.take().is_some() {
+                    eprintln!("[recovery] checkpoint resumed audio_id={}", self.audio_id);
+                }
+                self.backoff = RETRY_FIRST;
             }
-            let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
-            self.file.as_mut().expect("opened above").write_all(&bytes)
-        })();
-        if let Err(e) = written {
-            self.failed = true;
+            Err(e) => {
+                if self.retry_at.is_none() {
+                    eprintln!(
+                        "[recovery] checkpoint failed audio_id={}: {e} (trying again)",
+                        self.audio_id
+                    );
+                }
+                self.retry_at = Some(now + self.backoff);
+                self.backoff = (self.backoff * 2).min(RETRY_LAST);
+            }
+        }
+    }
+
+    /// Writes what is waiting. A write cut short keeps the rest waiting.
+    fn write_waiting(&mut self) -> io::Result<()> {
+        if self.waiting.is_empty() {
+            return Ok(());
+        }
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => self.file.insert((self.open)(&self.path)?),
+        };
+        while !self.waiting.is_empty() {
+            match file.write(&self.waiting) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    self.waiting.drain(..n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// One last try for speech still waiting, before the file changes hands.
+    fn write_rest(&mut self) {
+        if let Err(e) = self.write_waiting() {
             eprintln!(
-                "[recovery] checkpoint failed audio_id={}: {e}",
-                self.audio_id
+                "[recovery] checkpoint incomplete audio_id={}: {} bytes not written: {e}",
+                self.audio_id,
+                self.waiting.len()
             );
         }
     }
 
     /// The segment reached the pipeline, whose session now owns the file.
     pub fn hand_over(mut self) -> String {
+        self.write_rest();
         self.handed_over = true;
         std::mem::take(&mut self.audio_id)
     }
@@ -153,6 +227,7 @@ impl Drop for Checkpoint {
         // The segment never reached the pipeline (the endpointer failed):
         // whatever was written is left for recovery.
         if !self.handed_over {
+            self.write_rest();
             disown(&self.path);
         }
     }
@@ -258,15 +333,22 @@ impl Draft {
         let path = self.path();
         let tmp = dir.join(format!("{}.json.tmp", self.id));
         let body = serde_json::to_vec(self)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.write_all(&body)?;
-        file.sync_all()?;
-        fs::rename(&tmp, &path)
+        let saved = (|| {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            file.write_all(&body)?;
+            file.sync_all()?;
+            fs::rename(&tmp, &path)
+        })();
+        if saved.is_err() {
+            // Cut short by a full disk: the space goes back.
+            let _ = fs::remove_file(&tmp);
+        }
+        saved
     }
 
     fn audio_ids(&self) -> impl Iterator<Item = &str> {
@@ -467,6 +549,18 @@ async fn recover_draft(draft: &mut Draft, stt: &dyn SttProvider) -> anyhow::Resu
 async fn recover_checkpoint(audio_id: &str, stt: &dyn SttProvider) -> anyhow::Result<Step> {
     let pcm = fs::read(checkpoint_path(audio_id))?;
     let (wav, duration_s) = pcm_to_wav(&pcm)?;
+    // Known limitation: only the segment whose audio id is the row's id is
+    // recognised, so an earlier segment of a multi-segment dictation whose
+    // draft a full disk kept off disk can still come back as a second row.
+    if crate::userdata::history_has_id(audio_id)? {
+        if !crate::userdata::recordings_dir()
+            .join(format!("{audio_id}.wav"))
+            .is_file()
+        {
+            crate::userdata::save_recording_wav(audio_id, &wav)?;
+        }
+        return Ok(Step::Done { saved: false });
+    }
     crate::userdata::save_recording_wav(audio_id, &wav)?;
     match transcribe(stt, wav).await {
         Ok(Some(text)) if !text.is_empty() => {
@@ -655,6 +749,122 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    /// A disk with `room` bytes left; every write is counted.
+    #[derive(Clone, Default)]
+    struct FakeDisk(std::sync::Arc<Mutex<FakeState>>);
+
+    #[derive(Default)]
+    struct FakeState {
+        data: Vec<u8>,
+        room: usize,
+        tries: usize,
+    }
+
+    impl FakeDisk {
+        fn with_room(room: usize) -> Self {
+            let disk = Self::default();
+            disk.set_room(room);
+            disk
+        }
+        fn set_room(&self, room: usize) {
+            self.0.lock().unwrap().room = room;
+        }
+        fn data(&self) -> Vec<u8> {
+            self.0.lock().unwrap().data.clone()
+        }
+        fn tries(&self) -> usize {
+            self.0.lock().unwrap().tries
+        }
+        fn checkpoint(&self) -> Checkpoint {
+            let disk = self.clone();
+            Checkpoint::with_opener(
+                new_audio_id(),
+                Box::new(move |_| Ok(Box::new(disk.clone()) as Box<dyn Write + Send>)),
+            )
+        }
+    }
+
+    impl Write for FakeDisk {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut state = self.0.lock().unwrap();
+            state.tries += 1;
+            if state.room == 0 {
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            let n = buf.len().min(state.room);
+            state.data.extend_from_slice(&buf[..n]);
+            state.room -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn bytes(samples: &[i16]) -> Vec<u8> {
+        samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn a_checkpoint_catches_up_in_order_once_the_disk_has_room() {
+        let speech = tone();
+        let (a, rest) = speech.split_at(4000);
+        let (b, c) = rest.split_at(4000);
+        // Room for a byte and a half of a sample, then a full disk.
+        let disk = FakeDisk::with_room(3);
+        let mut checkpoint = disk.checkpoint();
+        let t0 = Instant::now();
+        checkpoint.append_at(a, t0);
+        assert_eq!(disk.data().len(), 3);
+
+        disk.set_room(usize::MAX);
+        // Before its retry time the checkpoint only queues.
+        checkpoint.append_at(b, t0 + RETRY_FIRST / 2);
+        assert_eq!(disk.data().len(), 3);
+        checkpoint.append_at(c, t0 + RETRY_FIRST);
+        assert_eq!(disk.data(), bytes(&speech), "every sample, in order");
+    }
+
+    #[test]
+    fn a_full_disk_is_tried_less_often_but_at_least_every_few_seconds() {
+        let disk = FakeDisk::with_room(0);
+        let mut checkpoint = disk.checkpoint();
+        let t0 = Instant::now();
+        let chunk = Duration::from_millis(32);
+        let mut sent = Vec::new();
+        let mut last_try = t0;
+        let mut longest_wait = Duration::ZERO;
+        for i in 0..(60_000 / 32) {
+            let now = t0 + chunk * i;
+            let tries = disk.tries();
+            checkpoint.append_at(&[i as i16; 512], now);
+            sent.extend(bytes(&[i as i16; 512]));
+            if disk.tries() > tries {
+                longest_wait = longest_wait.max(now - last_try);
+                last_try = now;
+            }
+        }
+        assert!(longest_wait <= RETRY_LAST + chunk, "{longest_wait:?}");
+        assert!(disk.tries() <= 25, "{} tries in a minute", disk.tries());
+
+        // Space is back: the next try writes all of it.
+        disk.set_room(usize::MAX);
+        let now = t0 + Duration::from_secs(60) + RETRY_LAST;
+        checkpoint.append_at(&[7; 512], now);
+        sent.extend(bytes(&[7; 512]));
+        assert_eq!(disk.data(), sent);
+    }
+
+    #[test]
+    fn a_handed_over_checkpoint_writes_what_waits_for_a_retry() {
+        let disk = FakeDisk::with_room(0);
+        let mut checkpoint = disk.checkpoint();
+        checkpoint.append_at(&tone(), Instant::now());
+        disk.set_room(usize::MAX);
+        checkpoint.hand_over();
+        assert_eq!(disk.data(), bytes(&tone()));
+    }
+
     #[test]
     fn speech_checkpointed_before_a_crash_is_recovered_after_restart() {
         const TEST: &str = "speech_checkpointed_before_a_crash_is_recovered_after_restart";
@@ -804,6 +1014,53 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(history(&home).len(), 1);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_checkpoint_of_a_dictation_already_in_history_only_restores_its_recording() {
+        const TEST: &str =
+            "a_checkpoint_of_a_dictation_already_in_history_only_restores_its_recording";
+        if std::env::var(CHILD).as_deref() == Ok("run") {
+            // Saved to History, but its draft and recording were not
+            // written: the disk was full.
+            crate::userdata::save_history(crate::userdata::HistoryRecord {
+                id: Some("rec_5000"),
+                kind: "dictation",
+                text: "Saved on a full disk.",
+                audio_id: Some("rec_5000"),
+                duration_s: Some(1.0),
+                images: None,
+                context: crate::userdata::HistoryContext::from_app(None),
+            })
+            .unwrap();
+            let mut checkpoint = Checkpoint::new("rec_5000".to_string());
+            checkpoint.append(&tone());
+            checkpoint.hand_over();
+            disown(&checkpoint_path("rec_5000"));
+            let stt = ScriptedStt::new(vec![transcript("Heard again.")]);
+            let report = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(recover_pending(&stt));
+            assert_eq!(report, Recovered::default());
+            assert!(stt.calls.lock().unwrap().is_empty());
+            return;
+        }
+        let home = scratch_home("checkpoint-in-history");
+        let out = child(TEST, &home, "run");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows = history(&home);
+        assert_eq!(rows.len(), 1, "no second row for the same dictation");
+        assert_eq!(rows[0]["text"], "Saved on a full disk.");
+        let wav = home.join(".local/share/bolo/recordings/rec_5000.wav");
+        assert_eq!(wav_samples(&wav), tone());
+        assert!(!home
+            .join(".local/share/bolo/recovery/rec_5000.pcm")
+            .exists());
         fs::remove_dir_all(home).unwrap();
     }
 

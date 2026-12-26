@@ -312,11 +312,39 @@ impl Drop for Inner {
 
 static REQ_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A fresh path for the audio the sidecar reads, in Bolo's owner-only temp
-/// directory: the shared system temp directory would let other local users
-/// read the dictation.
-pub(crate) fn generate_temp_wav_path() -> PathBuf {
-    temp_wav_path_in(&crate::userdata::private_tmp_dir())
+/// Where the sidecar's audio may go, in order: Bolo's owner-only temp dir,
+/// then an owner-only dir in the user's runtime dir (memory-backed on Linux),
+/// so a full data disk does not stop transcription. Never the shared system
+/// temp dir, where other local users could read the dictation.
+fn temp_wav_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![crate::userdata::private_tmp_dir()];
+    if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        dirs.push(PathBuf::from(run).join("bolo"));
+    }
+    dirs
+}
+
+/// Writes the sidecar's audio to the first of `dirs` that takes all of it. A
+/// write cut short (a full disk) leaves no file behind.
+fn write_temp_wav(dirs: &[PathBuf], wav_bytes: &[u8]) -> anyhow::Result<PathBuf> {
+    let mut failures = Vec::new();
+    let mut first = None;
+    for dir in dirs {
+        let path = temp_wav_path_in(dir);
+        match crate::userdata::write_private_file(&path, wav_bytes) {
+            Ok(()) => return Ok(path),
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                failures.push(format!("cannot write {}: {e}", path.display()));
+                first.get_or_insert(e);
+            }
+        }
+    }
+    let message = failures.join("; ");
+    Err(match first {
+        Some(e) => anyhow::Error::new(e).context(message),
+        None => anyhow!("nowhere to write the sidecar's audio"),
+    })
 }
 
 pub(crate) fn temp_wav_path_in(dir: &std::path::Path) -> PathBuf {
@@ -338,9 +366,7 @@ impl SttProvider for FasterWhisperStt {
     async fn transcribe(&self, wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
         let audio_s = (wav_bytes.len().saturating_sub(44)) as f64
             / (2.0 * crate::config::PIPELINE_SAMPLE_RATE as f64);
-        let wav_path = generate_temp_wav_path();
-        crate::userdata::write_private_file(&wav_path, wav_bytes)
-            .with_context(|| format!("cannot write {}", wav_path.display()))?;
+        let wav_path = write_temp_wav(&temp_wav_dirs(), wav_bytes)?;
         let inner = Arc::clone(&self.inner);
         let t0 = Instant::now();
         let wav_path_str = wav_path.to_string_lossy().to_string();
@@ -582,15 +608,79 @@ mod tests {
         assert_eq!(d.reply(1800.0), Duration::from_secs(3630));
     }
 
+    fn generate_temp_wav_path() -> PathBuf {
+        temp_wav_path_in(&crate::userdata::private_tmp_dir())
+    }
+
     #[test]
     fn sidecar_audio_is_not_in_the_shared_temp_dir() {
-        let path = generate_temp_wav_path();
-        assert!(
-            path.starts_with(crate::userdata::private_tmp_dir()),
-            "sidecar audio goes to {}",
-            path.display()
-        );
+        let dirs = temp_wav_dirs();
+        assert_eq!(dirs[0], crate::userdata::private_tmp_dir());
         assert!(crate::userdata::private_tmp_dir().starts_with(crate::userdata::data_dir()));
+        for dir in &dirs[1..] {
+            let run = std::env::var_os("XDG_RUNTIME_DIR").unwrap();
+            assert!(
+                dir.starts_with(run),
+                "sidecar audio may go to {}",
+                dir.display()
+            );
+        }
+    }
+
+    #[test]
+    fn sidecar_audio_goes_to_the_next_private_dir_when_the_first_is_full() {
+        const CHILD: &str = "BOLO_TEST_FULL_DISK_CHILD";
+        const TEST: &str = "stt::fasterwhisper::tests::sidecar_audio_goes_to_the_next_private_dir_when_the_first_is_full";
+        if std::env::var_os(CHILD).is_none() {
+            // The file size limit below is per process: run in a child.
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&out.stdout).to_string()
+                + &String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("bolo-fw-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (full, roomy) = (root.join("full"), root.join("roomy"));
+        let wav = vec![7u8; 4000];
+
+        // The data disk is full: no file may grow past 1000 bytes, and the
+        // cut-off file is removed.
+        // SAFETY: plain libc calls on a valid, owned rlimit value.
+        let mut limit = unsafe { std::mem::zeroed::<libc::rlimit>() };
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
+            let small = libc::rlimit {
+                rlim_cur: 1000,
+                ..limit
+            };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &small), 0);
+        }
+        let err = write_temp_wav(std::slice::from_ref(&full), &wav).unwrap_err();
+        // SAFETY: as above; the soft limit goes back to what it was.
+        unsafe {
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+        assert!(err.to_string().contains("cannot write"), "{err:#}");
+        assert_eq!(std::fs::read_dir(&full).unwrap().count(), 0);
+
+        // The runtime dir still has room. (A file stands in for the full
+        // dir: no file can be written under it.)
+        std::fs::write(root.join("blocked"), b"").unwrap();
+        let path = write_temp_wav(&[root.join("blocked"), roomy.clone()], &wav).unwrap();
+        assert!(path.starts_with(&roomy));
+        assert_eq!(std::fs::read(&path).unwrap(), wav);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&roomy).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

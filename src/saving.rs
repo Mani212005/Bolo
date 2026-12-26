@@ -20,7 +20,7 @@ pub fn lock() -> MutexGuard<'static, ()> {
 /// Replaces `path` in one step: a full disk or a crash leaves the old text.
 /// A link stays a link, and the file keeps its permissions. A new file is
 /// private.
-pub fn replace(path: &Path, text: &str) -> io::Result<()> {
+pub fn replace(path: &Path, bytes: impl AsRef<[u8]>) -> io::Result<()> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
@@ -40,7 +40,7 @@ pub fn replace(path: &Path, text: &str) -> io::Result<()> {
             .create_new(true)
             .mode(0o600)
             .open(&temp)?;
-        file.write_all(text.as_bytes())?;
+        file.write_all(bytes.as_ref())?;
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.sync_all()?;
         fs::rename(&temp, &path)

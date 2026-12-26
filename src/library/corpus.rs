@@ -304,10 +304,10 @@ fn import_snapshot(path: &Path) -> std::io::Result<Snapshot> {
     if !before.is_file() {
         return Ok(Snapshot::default());
     }
-    let mut content = String::new();
-    file.read_to_string(&mut content)?;
+    let mut content = Vec::new();
+    file.read_to_end(&mut content)?;
     let after = file.metadata()?;
-    let (rows, skipped) = crate::userdata::parse_history_rows(&content);
+    let (rows, skipped) = crate::userdata::parse_history_rows(&String::from_utf8_lossy(&content));
     Ok(Snapshot::new(
         rows,
         skipped,
@@ -721,6 +721,33 @@ mod tests {
             .map(|(ts, t)| format!("{}\n", serde_json::json!({"id": format!("rec_{ts}"), "ts": ts, "kind": "dictation", "text": t})))
             .collect();
         std::fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn a_row_an_older_build_cut_inside_a_character_skips_only_that_row() {
+        let dir = scratch("cut-character");
+        let hist = dir.join("history.jsonl");
+        let row = |ts: u64, text: &str| {
+            serde_json::json!({"id": format!("rec_{ts}"), "ts": ts, "kind": "dictation", "text": text})
+                .to_string()
+                .into_bytes()
+        };
+        let cut = row(1001, "दूसरा वाक्य");
+        let at = cut.windows(3).position(|c| c == "द".as_bytes()).unwrap() + 1;
+        let body = [
+            &row(1000, "पहला वाक्य")[..],
+            b"\n",
+            &cut[..at],
+            b"\n",
+            &row(1002, "तीसरा वाक्य")[..],
+            b"\n",
+        ]
+        .concat();
+        std::fs::write(&hist, body).unwrap();
+        let mut store = Store::open(&dir.join("lib")).unwrap();
+        let report = ingest(&mut store, "mac", &hist, 5000, &[]).unwrap();
+        assert_eq!((report.rows_seen, report.skipped, report.new), (2, 1, 2));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
