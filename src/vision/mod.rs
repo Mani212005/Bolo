@@ -105,9 +105,6 @@ pub fn capture_screen(
     context_policy: shot::ContextPolicy,
     on_captured: &dyn Fn(),
 ) -> Result<Captured> {
-    if let Some(parent) = output_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     #[cfg(target_os = "macos")]
     {
         let frozen = frozen.map(|f| &f.frame);
@@ -310,14 +307,12 @@ pub fn prune_sessions(sessions_dir: &Path, max_age_secs: u64, max_bytes: u64) ->
 
 fn calculate_dir_bytes(dir: &Path) -> Result<u64> {
     let mut total = 0;
-    if dir.is_dir() {
-        for entry in std::fs::read_dir(dir)?.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                total += entry.metadata()?.len();
-            } else if path.is_dir() {
-                total += calculate_dir_bytes(&path)?;
-            }
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            total += entry.metadata()?.len();
+        } else if path.is_dir() {
+            total += calculate_dir_bytes(&path)?;
         }
     }
     Ok(total)
