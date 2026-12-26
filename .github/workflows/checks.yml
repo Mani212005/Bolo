@@ -84,6 +84,8 @@ jobs:
         run: |
           python3 scripts/check_desktop_safety.py
           python3 -m unittest discover -s scripts/pill-e2e
+      - name: Use the dashboard page in a browser
+        run: python3 -m unittest discover -s scripts/page-e2e -v
       - name: Check Rust formatting
         if: needs.changes.outputs.rust == 'true'
         run: cargo fmt --check

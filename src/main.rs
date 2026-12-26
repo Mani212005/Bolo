@@ -17,6 +17,7 @@ mod mictest;
 mod pill;
 mod recovery;
 mod resample;
+mod saving;
 mod sound;
 mod sound_alike;
 mod spoken_list;

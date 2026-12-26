@@ -2,6 +2,7 @@
 //! a real UI exists. Read fresh on every use so edits apply without a
 //! daemon restart.
 
+use crate::saving::Document;
 use crate::sound_alike::Term;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -155,9 +156,7 @@ pub fn read_recording_wav(id: &str) -> Option<Vec<u8>> {
 }
 
 pub fn save_groq_api_key(key: &str) -> std::io::Result<()> {
-    let dir = config_dir();
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("groq_api_key.txt"), key.trim())
+    crate::saving::replace(&config_dir().join("groq_api_key.txt"), key.trim())
 }
 
 pub fn read_saved_groq_api_key() -> Option<String> {
@@ -172,9 +171,7 @@ pub fn read_saved_groq_api_key() -> Option<String> {
 }
 
 pub fn save_openrouter_api_key(key: &str) -> std::io::Result<()> {
-    let dir = config_dir();
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("openrouter_api_key.txt"), key.trim())
+    crate::saving::replace(&config_dir().join("openrouter_api_key.txt"), key.trim())
 }
 
 pub fn read_saved_openrouter_api_key() -> Option<String> {
@@ -565,34 +562,53 @@ fn clear_history_in(dir: &Path) -> io::Result<()> {
 
 // ---- scratchpad ----
 
-fn scratchpad_path() -> PathBuf {
-    data_dir().join("scratchpad.md")
+pub fn scratchpad() -> Document {
+    Document {
+        path: data_dir().join("scratchpad.md"),
+        shown: str::to_string,
+        with_shown: |_, text| text.to_string(),
+    }
 }
 
-pub fn read_scratchpad() -> String {
-    std::fs::read_to_string(scratchpad_path()).unwrap_or_default()
+// ---- texts in the config folder that the page edits ----
+
+pub fn vocabulary_file() -> Document {
+    commented_file("vocabulary.txt")
 }
 
-pub fn write_scratchpad(text: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(data_dir())?;
-    std::fs::write(scratchpad_path(), text)
+pub fn enhance_prompt_file() -> Document {
+    commented_file("enhance_prompt.txt")
 }
 
-/// Rewrite a userdata file's body while keeping its leading # comment header.
-pub fn write_keeping_comments(name: &str, body: &str) -> std::io::Result<()> {
-    let path = config_dir().join(name);
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let header: Vec<&str> = existing
+fn commented_file(name: &str) -> Document {
+    Document {
+        path: config_dir().join(name),
+        shown: uncommented,
+        with_shown: keep_header,
+    }
+}
+
+/// `body` under the leading # comment lines of `file`.
+fn keep_header(file: &str, body: &str) -> String {
+    let mut out = String::new();
+    for line in file
         .lines()
         .take_while(|l| l.trim_start().starts_with('#'))
-        .collect();
-    let mut out = header.join("\n");
-    if !out.is_empty() {
+        .chain([body.trim_end()])
+    {
+        out.push_str(line);
         out.push('\n');
     }
-    out.push_str(body.trim_end());
-    out.push('\n');
-    std::fs::write(&path, out)
+    out
+}
+
+/// The lines of `file` that are neither comments nor empty.
+fn uncommented(file: &str) -> String {
+    file.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 const VOCAB_STARTER: &str = "\
@@ -631,16 +647,7 @@ pub fn ensure_starter_files() {
 
 fn read_uncommented(name: &str) -> Option<String> {
     let text = std::fs::read_to_string(config_dir().join(name)).ok()?;
-    let body: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .collect();
-    if body.is_empty() {
-        None
-    } else {
-        Some(body.join("\n"))
-    }
+    Some(uncommented(&text)).filter(|body| !body.is_empty())
 }
 
 /// Sanitizes a vocabulary term so it does not contain dangling/trailing hyphens or
@@ -699,6 +706,15 @@ pub fn read_user_vocabulary() -> Vec<Term> {
 #[cfg(test)]
 mod vocabulary_tests {
     use super::*;
+
+    #[test]
+    fn a_saved_vocabulary_keeps_its_header() {
+        let file = "# names\n# one per line\nGroq\n\nBolo\n";
+        assert_eq!(uncommented(file), "Groq\nBolo");
+        let saved = keep_header(file, "Groq\nPriya\n");
+        assert_eq!(saved, "# names\n# one per line\nGroq\nPriya\n");
+        assert_eq!(keep_header("", "Groq"), "Groq\n");
+    }
 
     #[test]
     fn test_sanitize_vocabulary_term_trailing_hyphens_and_tokens() {
