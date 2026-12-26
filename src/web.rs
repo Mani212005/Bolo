@@ -9,7 +9,7 @@ use crate::config::{Config, PillConfig, PillStyle};
 use crate::config_edit::{ConfigDoc, MODELS};
 use crate::daemon::{Phase, PipelineMsg, Shared, Toggle};
 use crate::saving::Saved;
-use crate::stt::SttProvider;
+use crate::stt::{parakeet::SUPPORTED as PARAKEET_SUPPORTED, SttProvider};
 use anyhow::Context;
 use crossbeam_channel::Sender;
 use serde_json::{json, Value};
@@ -483,7 +483,7 @@ pub(crate) fn route(
         ));
     }
     if method == "GET" && clean_path == "/api/state" {
-        return Ok(WebResponse::Json(state(config_path, shared)?));
+        return Ok(WebResponse::Json(state(config_path, shared, &**stt)?));
     }
     if method == "GET" && clean_path == "/api/poll" {
         let client_rev = query_str
@@ -493,7 +493,12 @@ pub(crate) fn route(
                 (k == "history_rev").then(|| percent_decode(v))
             })
             .unwrap_or_default();
-        return Ok(WebResponse::Json(poll(config_path, shared, &client_rev)?));
+        return Ok(WebResponse::Json(poll(
+            config_path,
+            shared,
+            &**stt,
+            &client_rev,
+        )?));
     }
     if (method == "GET" || method == "HEAD") && clean_path.starts_with("/api/audio") {
         let id = if !query_str.is_empty() {
@@ -627,6 +632,10 @@ pub(crate) fn route(
                 name.replace('_', " ")
             );
         }
+        anyhow::ensure!(
+            PARAKEET_SUPPORTED || changes["provider"].as_str() != Some("parakeet"),
+            "Parakeet is only for Macs with Apple silicon"
+        );
         let saving = crate::saving::lock();
         let mut doc = ConfigDoc::load(config_path)?;
         let mut openrouter_key = None;
@@ -945,12 +954,18 @@ fn permission_problems(doc: &ConfigDoc) -> Vec<String> {
     crate::hotkey::permission_problems(doc.bool_at(&["vision", "enabled"], true))
 }
 
+/// How far Parakeet is, if it is the engine in use.
+fn engine_note(stt: &dyn SttProvider) -> Value {
+    json!(stt.parakeet().map(|parakeet| parakeet.note()))
+}
+
 /// What the open dashboard asks for every second: status, what other windows,
 /// the pill's own menu and System Settings can change, and history only when
 /// it changed.
 fn poll(
     config_path: &Path,
     shared: &Arc<Mutex<Shared>>,
+    stt: &dyn SttProvider,
     client_rev: &str,
 ) -> anyhow::Result<Value> {
     let doc = ConfigDoc::load(config_path)?;
@@ -958,6 +973,7 @@ fn poll(
     let (history_rev, history) = crate::userdata::history_since(client_rev, HISTORY_ROWS);
     let mut out = json!({
         "status": status,
+        "engine_note": engine_note(stt),
         "pill_style": doc.str_at(&["pill", "style"], PillConfig::default().style.as_str()),
         "pill_show_when_idle": doc.bool_at(&["pill", "show_when_idle"], true),
         "pill_live_words": doc.bool_at(&["pill", "live_words"], true),
@@ -971,7 +987,11 @@ fn poll(
     Ok(out)
 }
 
-fn state(config_path: &Path, shared: &Arc<Mutex<Shared>>) -> anyhow::Result<Value> {
+fn state(
+    config_path: &Path,
+    shared: &Arc<Mutex<Shared>>,
+    stt: &dyn SttProvider,
+) -> anyhow::Result<Value> {
     // Read before the rows, so a write in between shows up on the next poll.
     let history_rev = crate::userdata::history_rev();
     let doc = ConfigDoc::load(config_path)?;
@@ -992,6 +1012,7 @@ fn state(config_path: &Path, shared: &Arc<Mutex<Shared>>) -> anyhow::Result<Valu
         .and_then(|c| c.formatting.jev.resolve());
     Ok(json!({
         "status": status,
+        "engine_note": engine_note(stt),
         "provider": doc.str_at(&["stt", "provider"], "groq"),
         "model": doc.str_at(&["stt", "whisper", "model"], "small.en"),
         "sounds": doc.bool_at(&["daemon", "sounds"], true),
@@ -1019,6 +1040,7 @@ fn state(config_path: &Path, shared: &Arc<Mutex<Shared>>) -> anyhow::Result<Valu
         "pill_style": doc.str_at(&["pill", "style"], PillConfig::default().style.as_str()),
         "pill_show_when_idle": doc.bool_at(&["pill", "show_when_idle"], true),
         "pill_live_words": doc.bool_at(&["pill", "live_words"], true),
+        "parakeet_supported": PARAKEET_SUPPORTED,
         // Only macOS has a pill renderer so far.
         "pill_supported": cfg!(target_os = "macos"),
         "permission_problems": permission_problems(&doc),
@@ -1582,7 +1604,7 @@ mod tests {
     #[test]
     fn test_state_includes_enhance_and_smart_code() {
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let s = state(Path::new("config.toml"), &shared).unwrap();
+        let s = state(Path::new("config.toml"), &shared, &DummyStt).unwrap();
         assert!(s.get("enhance_model").is_some());
         assert!(s.get("has_groq_api_key").is_some());
         assert!(s.get("smart_code").is_some());
@@ -1595,7 +1617,7 @@ mod tests {
     #[test]
     fn the_poll_carries_what_the_page_reads_from_it() {
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let answer = poll(Path::new("config.toml"), &shared, "").unwrap();
+        let answer = poll(Path::new("config.toml"), &shared, &DummyStt, "").unwrap();
         let (_, script) = APP_HTML.split_once("await api(`poll?").unwrap();
         let (script, _) = script.split_once("catch").unwrap();
         for name in script.split("data.").skip(1) {
@@ -1620,7 +1642,7 @@ mod tests {
     #[test]
     fn test_state_includes_the_pill_settings() {
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let s = state(Path::new("config.toml"), &shared).unwrap();
+        let s = state(Path::new("config.toml"), &shared, &DummyStt).unwrap();
         assert_eq!(s["pill_style"], "small");
         assert_eq!(s["pill_show_when_idle"], true);
         assert_eq!(s["pill_live_words"], true);
@@ -1687,7 +1709,7 @@ mod tests {
         assert_eq!(saved.style, PillStyle::Large);
         assert!(!saved.show_when_idle);
         assert!(!saved.live_words);
-        let s = state(&path, &shared).unwrap();
+        let s = state(&path, &shared, &DummyStt).unwrap();
         assert_eq!(s["pill_style"], "large");
         assert_eq!(s["pill_show_when_idle"], false);
 
@@ -1718,7 +1740,7 @@ mod tests {
         let reply = post_config(r#"{"sounds":false}"#, &path, &shared).unwrap();
         assert_eq!(reply["needs_restart"], false);
         assert!(!Config::load(&path).unwrap().daemon.sounds);
-        assert_eq!(state(&path, &shared).unwrap()["sounds"], false);
+        assert_eq!(state(&path, &shared, &DummyStt).unwrap()["sounds"], false);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -1769,9 +1791,14 @@ mod tests {
             .skip(1)
             .map(|option| option.split('"').next().unwrap())
             .collect();
-        assert_eq!(engines.len(), 3, "{engines:?}");
+        assert_eq!(engines.len(), 4, "{engines:?}");
         for engine in engines {
-            post_config(&json!({ "provider": engine }).to_string(), &path, &shared).unwrap();
+            let saved = post_config(&json!({ "provider": engine }).to_string(), &path, &shared);
+            if engine == "parakeet" && !PARAKEET_SUPPORTED {
+                assert!(saved.unwrap_err().to_string().contains("only for Macs"));
+                continue;
+            }
+            saved.unwrap();
             Config::load(&path).unwrap_or_else(|e| panic!("no start with {engine:?}: {e}"));
         }
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

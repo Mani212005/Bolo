@@ -1080,11 +1080,13 @@
           <div class="setting-info">
             <div class="setting-label">STT Provider</div>
             <div class="setting-desc">Groq Cloud (lightning ~250ms) or on-device local Whisper</div>
+            <div class="setting-desc" id="engineNote" role="status" hidden></div>
           </div>
           <select id="settingProvider">
             <option value="groq">Groq Cloud</option>
             <option value="whisper">Whisper (Local)</option>
             <option value="faster-whisper">Faster-Whisper (Local)</option>
+            <option value="parakeet">Parakeet (Local, fastest)</option>
           </select>
         </div>
 
@@ -1611,6 +1613,8 @@
       state.pill_style = data.pill_style;
       state.pill_show_when_idle = data.pill_show_when_idle;
       state.pill_live_words = data.pill_live_words;
+      state.engine_note = data.engine_note;
+      renderEngineNote();
       renderPillCard();
       renderPermissionProblems(data.permission_problems);
       updateStatusUI();
@@ -1673,8 +1677,19 @@
     list.value = value;
   }
 
+  // While Parakeet runs this tells how far it is. When it was just chosen, what comes next.
+  function renderEngineNote() {
+    const chosen = state.provider === "parakeet";
+    const text = !chosen ? "" : state.engine_note ||
+      "Run ./install.sh in the Bolo folder once, then start Bolo again. It downloads the speech model (about 1 GB on disk), and Whisper does the work until it is ready. Parakeet TDT 0.6b v3 by NVIDIA, CC BY 4.0, converted by FluidInference.";
+    if ($("engineNote").textContent !== text) $("engineNote").textContent = text;
+    $("engineNote").hidden = !text;
+  }
+
   function renderSettings() {
+    if (state.parakeet_supported === false) $("settingProvider").querySelector('[value="parakeet"]')?.remove();
     choose("settingProvider", state.provider || "groq");
+    renderEngineNote();
     choose("settingModel", state.model || "small.en");
     choose("settingMaxLen", String(state.max_len || 1800000));
     choose("enhanceModelSelect", state.enhance_model || "llama-3.3-70b-versatile");
@@ -2430,6 +2445,7 @@
     if (Number.isNaN(value)) toast("Not saved: enter a number", 6000);
     else if (await save("Setting saved", "config", "POST", JSON.stringify({ [name]: value }))) {
       state[name === "max_utterance_ms" ? "max_len" : name] = value;
+      renderEngineNote();
       return;
     }
     renderSettings();
