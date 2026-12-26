@@ -553,7 +553,6 @@ pub fn generate(seed: u64, n: usize) -> Synthetic {
             kind: "dictation".to_string(),
             text,
             duration_s: Some(20.0),
-            image_count: 0,
             redacted: false,
         });
     }

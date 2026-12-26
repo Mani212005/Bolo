@@ -57,7 +57,7 @@ pub(crate) mod testkit {
 
 use crate::config::LibraryConfig;
 use anyhow::{bail, Context};
-use embed::{EmbedKind, Embedder, HashEmbedder, OllamaEmbedder};
+use embed::{EmbedKind, HashEmbedder, OllamaEmbedder};
 use engine::{Corpus, Engine};
 use label::Weights;
 use owner::{ActionRequest, Origin, OwnerAction, OwnerState};

@@ -311,7 +311,7 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::library::api::tests::scratch;
-    use crate::library::embed::{EmbedKind, Embedder, HashEmbedder};
+    use crate::library::embed::HashEmbedder;
     use crate::library::engine::{prepare, Engine};
     use crate::library::label::Weights;
     use crate::library::owner::OwnerState;
@@ -356,10 +356,7 @@ mod tests {
     }
 
     fn qv(t: &str) -> Vec<f32> {
-        HashEmbedder::default()
-            .embed(&[t.to_string()], EmbedKind::Query)
-            .unwrap()
-            .remove(0)
+        HashEmbedder::default().vector(t)
     }
 
     const TEXTS: &[(u64, &str)] = &[

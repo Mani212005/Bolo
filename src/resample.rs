@@ -83,7 +83,6 @@ impl StreamResampler {
     }
 
     /// Feed native-rate samples, get whatever 16kHz output is ready.
-    #[allow(dead_code)]
     pub fn process(&mut self, input: &[f32]) -> anyhow::Result<Vec<f32>> {
         let mut out = Vec::new();
         self.process_into(input, &mut out)?;

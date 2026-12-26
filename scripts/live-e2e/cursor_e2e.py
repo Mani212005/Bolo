@@ -336,7 +336,9 @@ def cases(lab):
         checks["they are drawn inside the field"] = len(frames) == 1 and (
             frames[0][0] >= box[0] - 2 and frames[0][1] >= box[1] - 6
             and frames[0][0] + frames[0][2] <= box[2] + 2 and frames[0][1] + frames[0][3] <= box[3] + 6)
-        checks["they are as large as the text"] = abs(bolo.place().get("font_size", 0) - page.font_size()) <= 0.8
+        size, real = bolo.place().get("font_size", 0), page.font_size()
+        checks["they are as large as the text" + (f", not {size:.1f} for {real:.1f}" if abs(size - real) > 0.8 else "")] = (
+            abs(size - real) <= 0.8)
         checks["the page does not have them"] = page.text() == before
         if name:
             lab.snap(bolo, name)
@@ -351,25 +353,28 @@ def cases(lab):
             time.sleep(0.05)
         return ready()
 
-    def finish(bolo, checks, want, undo=None):
+    def finish(bolo, checks, want, undone=None):
         bolo.stop()
         outcome = bolo.finish()
         checks["nothing is drawn any more"] = not lab.overlays(bolo)
         # A busy page takes its time. Words that are missing or doubled never match.
         arrives(lambda: page.text() == want)
         checks[f"the final text is there once{'' if page.text() == want else f', not {page.text()!r}'}"] = page.text() == want
-        if undo is not None:
-            page.key("z", 90, 4, "undo")
-            time.sleep(0.3)
-            checks["one undo takes it back"] = page.text() == undo
+        if undone is not None:
+            undo(checks, undone)
         return outcome
+
+    def undo(checks, want):
+        page.key("z", 90, 4, "undo")
+        time.sleep(0.3)
+        checks["one undo takes it back"] = page.text() == want
 
     def empty(bolo, app):
         checks = {}
         bolo.start(FINAL)
         speak(bolo, checks, name="empty")
         checks["the hint is covered"] = bolo.place().get("hint") is True
-        return finish(bolo, checks, FINAL, undo=""), checks
+        return finish(bolo, checks, FINAL, undone=""), checks
 
     def after_link(bolo, app):
         checks = {}
@@ -395,7 +400,7 @@ def cases(lab):
         checks["words said after it come after it"] = bolo.shown() == f"please look at {LINK} and tell me what you think"
         lab.snap(bolo, "link-while-speaking")
         # The stand-in engine answers the parts in the order it gets them.
-        outcome = finish(bolo, checks, f"Hi team, Please look at {LINK} and tell me what you think.", undo="Hi team,")
+        outcome = finish(bolo, checks, f"Hi team, Please look at {LINK} and tell me what you think.", undone="Hi team,")
         checks["the clipboard is as before the paste"] = app("clip")["clip"] == LINK
         return outcome, checks
 
@@ -458,9 +463,11 @@ def cases(lab):
         bolo.start(FINAL)
         speak(bolo, checks)
         work_at_paste()
-        outcome = finish(bolo, checks, f"Hi team, {FINAL}", undo="Hi team,")
+        outcome = finish(bolo, checks, f"Hi team, {FINAL}")
         checks["it is not called pasted before it is"] = outcome.get("detail") == "sent"
         checks["the clipboard is as before the dictation"] = arrives(lambda: app("clip")["clip"] == LINK)
+        # Only now: to Bolo, words undone before it saw them have not arrived yet.
+        undo(checks, "Hi team,")
         return outcome, checks
 
     def text_after(bolo, app):
@@ -484,7 +491,7 @@ def cases(lab):
         bolo.say(SAID)
         time.sleep(0.6)
         checks["the words are in the pill"] = bolo.place()["at"] == "pill" and not lab.overlays(bolo)
-        return finish(bolo, checks, FINAL, undo="replace me"), checks
+        return finish(bolo, checks, FINAL, undone="replace me"), checks
 
     def long_and_wrapped(bolo, app):
         checks = {}
@@ -659,8 +666,11 @@ def cases(lab):
     def late(bolo, app):
         """The page says where the cursor is only after the first words."""
         checks = {}
-        if lab.args.launch:
-            do("support", lab.pid, 0)  # Bolo turns it back on at once, and the app needs 2 s again
+        # Switched here, not left to how long the app takes to begin: that is 2 s
+        # after Bolo asks, and a busy Mac needs as long to reach this line.
+        switch = "AXManualAccessibility" if lab.args.launch else "AXEnhancedUserInterface"
+        do("support", lab.pid, 0, switch)
+        time.sleep(1)
         bolo.start(FINAL)
         time.sleep(0.15)
         if lab.args.launch and bolo.place()["at"] == "cursor":
@@ -668,8 +678,7 @@ def cases(lab):
             return leave(), checks
         bolo.say("so")
         checks["the words start in the pill"] = not bolo.until("cursor", 0.5)
-        if lab.args.launch:
-            do("support", lab.pid, 1)
+        do("support", lab.pid, 1, switch)
         time.sleep(3)
         bolo.say(SAID)
         time.sleep(0.6)
@@ -699,7 +708,7 @@ def cases(lab):
         "moving and resizing the window": (resized, {}),
         "full screen": (full_screen, {}),
         "a password field": (password, {}),
-        "a cursor found too late": (late, {"cold": True}),
+        "a cursor found too late": (late, {}),
     }
 
 
@@ -797,8 +806,7 @@ def main():
                 lab.to_front()
                 bolo = Bolo(args, lab, app, options.get("keys", False))
                 lab.page.clear()
-                if not options.get("cold"):
-                    time.sleep(3.5)  # the page begins to describe itself
+                time.sleep(3.5)  # the page begins to describe itself
                 lab.to_front()
                 outcome, checks = run(bolo, app)
             except (RuntimeError, OSError) as e:

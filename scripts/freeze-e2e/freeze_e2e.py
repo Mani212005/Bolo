@@ -114,7 +114,6 @@ def check(ok, what):
     print(("  ok    " if ok else "  FAIL  ") + what, flush=True)
     if not ok:
         failures.append(what)
-    return ok
 
 
 class Lab:
@@ -231,7 +230,7 @@ class Lab:
         return stop
 
     def recording(self):
-        return check(self.command("toggle") == "ok recording", "dictation started")
+        check(self.command("toggle") == "ok recording", "dictation started")
 
     def end_recording(self):
         time.sleep(0.9)  # past the toggle debounce
@@ -249,7 +248,7 @@ def undisturbed(seen, start, stop):
     """The test posts only Control-held moves during a hold, so a plain move then is a person
     using the mouse, which (rightly) thaws the hold as a missed Control release."""
     stray = [t for t, ctrl in seen if not ctrl and start <= t <= stop]
-    return check(not stray, "nobody used the mouse during the hold (else rerun while idle)")
+    check(not stray, "nobody used the mouse during the hold (else rerun while idle)")
 
 
 def at_least_half(count, baseline):

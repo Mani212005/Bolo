@@ -1,6 +1,6 @@
 //! Text embeddings and the rules for running model work.
 //!
-//! Two embedders, one trait:
+//! Two embedders:
 //! * `HashEmbedder` is built in. It hashes words, word pairs and character
 //!   trigrams into a fixed vector, so it needs no model, no disk and no network,
 //!   and it tolerates a misspelt word. It is the default.
@@ -53,12 +53,6 @@ pub enum EmbedKind {
     Query,
 }
 
-pub trait Embedder: Send + Sync {
-    /// Names the model and its settings: cached vectors are valid only for it.
-    fn fingerprint(&self) -> String;
-    fn embed(&self, texts: &[String], kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>>;
-}
-
 fn fnv(s: &str) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in s.bytes() {
@@ -107,15 +101,10 @@ impl HashEmbedder {
         normalize(&mut v);
         v
     }
-}
 
-impl Embedder for HashEmbedder {
-    fn fingerprint(&self) -> String {
+    /// Names the model and its settings: cached vectors are valid only for it.
+    pub fn fingerprint(&self) -> String {
         format!("hash-{}-v1", self.dim)
-    }
-
-    fn embed(&self, texts: &[String], _kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
-        Ok(texts.iter().map(|t| self.vector(t)).collect())
     }
 }
 
@@ -181,14 +170,13 @@ impl OllamaEmbedder {
         })
         .unwrap_or(false)
     }
-}
 
-impl Embedder for OllamaEmbedder {
-    fn fingerprint(&self) -> String {
+    /// Names the model and its settings: cached vectors are valid only for it.
+    pub fn fingerprint(&self) -> String {
         format!("ollama-{MODEL_NAME}-v1")
     }
 
-    fn embed(&self, texts: &[String], kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
+    pub fn embed(&self, texts: &[String], kind: EmbedKind) -> anyhow::Result<Vec<Vec<f32>>> {
         let prefix = match kind {
             EmbedKind::Document => "search_document: ",
             EmbedKind::Query => "search_query: ",

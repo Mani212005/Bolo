@@ -1,9 +1,10 @@
 use crate::stt::{SttProvider, Transcript};
 use anyhow::{anyhow, Context};
-use crossbeam_channel::{Receiver, RecvTimeoutError};
+use base64::Engine;
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -58,7 +59,9 @@ impl Deadlines {
 
 struct Sidecar {
     child: Child,
-    stdin: ChildStdin,
+    /// Requests for the sidecar's stdin, written on their own thread: one holds
+    /// a whole recording, and a sidecar that is busy or stuck does not read it.
+    requests: Sender<String>,
     /// Reply lines from the sidecar's stdout, read on their own thread so a
     /// request can give up on a sidecar that never answers.
     replies: Receiver<std::io::Result<String>>,
@@ -77,9 +80,20 @@ impl Sidecar {
             .stderr(Stdio::piped())
             .spawn()
             .context("failed to start faster-whisper sidecar")?;
-        let stdin = child.stdin.take().expect("piped stdin");
+        let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
+        let (requests, rx) = crossbeam_channel::unbounded::<String>();
+        std::thread::Builder::new()
+            .name("bolo-fw-stdin".into())
+            .spawn(move || {
+                for request in rx {
+                    if writeln!(stdin, "{request}").is_err() {
+                        break;
+                    }
+                }
+            })
+            .context("failed to start the sidecar writer")?;
         let (tx, replies) = crossbeam_channel::unbounded();
         std::thread::Builder::new()
             .name("bolo-fw-stdout".into())
@@ -114,7 +128,7 @@ impl Sidecar {
         eprintln!("[fw] sidecar started pid={}", child.id());
         Ok(Self {
             child,
-            stdin,
+            requests,
             replies,
             started: Instant::now(),
             ready,
@@ -135,7 +149,9 @@ impl Sidecar {
         audio_s: f64,
         deadlines: &Deadlines,
     ) -> Result<String, SidecarFault> {
-        writeln!(self.stdin, "{req}").map_err(|_| SidecarFault::Died)?;
+        self.requests
+            .send(req.to_string())
+            .map_err(|_| SidecarFault::Died)?;
         let sent = Instant::now();
         let reply_deadline = deadlines.reply(audio_s);
         loop {
@@ -189,12 +205,21 @@ fn ensure_venv() -> anyhow::Result<PathBuf> {
     Ok(python)
 }
 
+/// Puts the script in place, if it is not there already: writing it again would
+/// leave an empty one on a full disk, and no engine.
+fn place_script(path: &Path, script: &str) -> std::io::Result<()> {
+    if std::fs::read(path).is_ok_and(|there| there == script.as_bytes()) {
+        return Ok(());
+    }
+    std::fs::write(path, script)
+}
+
 /// The real sidecar: fw_server.py in the private venv.
 fn venv_launcher(model: String, threads: usize) -> Launcher {
     Box::new(move || {
         let python = ensure_venv()?;
         let script = crate::userdata::data_dir().join("fw_server.py");
-        std::fs::write(&script, include_str!("fw_server.py"))
+        place_script(&script, include_str!("fw_server.py"))
             .with_context(|| format!("cannot write {}", script.display()))?;
         eprintln!("[fw] starting sidecar model={model} threads={threads}");
         let mut command = Command::new(python);
@@ -245,14 +270,14 @@ impl FasterWhisperStt {
 }
 
 impl Inner {
-    fn request(&self, wav_path: &str, audio_s: f64) -> anyhow::Result<(String, u128)> {
+    fn request(&self, wav: &str, audio_s: f64) -> anyhow::Result<(String, u128)> {
         let mut guard = self.sidecar.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             *guard = Some(Sidecar::spawn(&self.launcher)?);
         }
         let sc = guard.as_mut().expect("sidecar just ensured");
         let req = serde_json::json!({
-            "wav": wav_path,
+            "wav": wav,
             "initial_prompt": crate::userdata::vocabulary_prompt(),
         });
         let reply = match sc.exchange(&req, audio_s, &self.deadlines) {
@@ -310,75 +335,19 @@ impl Drop for Inner {
     }
 }
 
-static REQ_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Where the sidecar's audio may go, in order: Bolo's owner-only temp dir,
-/// then an owner-only dir in the user's runtime dir (memory-backed on Linux),
-/// so a full data disk does not stop transcription. Never the shared system
-/// temp dir, where other local users could read the dictation.
-fn temp_wav_dirs() -> Vec<PathBuf> {
-    let mut dirs = vec![crate::userdata::private_tmp_dir()];
-    if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
-        dirs.push(PathBuf::from(run).join("bolo"));
-    }
-    dirs
-}
-
-/// Writes the sidecar's audio to the first of `dirs` that takes all of it. A
-/// write cut short (a full disk) leaves no file behind.
-fn write_temp_wav(dirs: &[PathBuf], wav_bytes: &[u8]) -> anyhow::Result<PathBuf> {
-    let mut failures = Vec::new();
-    let mut first = None;
-    for dir in dirs {
-        let path = temp_wav_path_in(dir);
-        match crate::userdata::write_private_file(&path, wav_bytes) {
-            Ok(()) => return Ok(path),
-            Err(e) => {
-                let _ = std::fs::remove_file(&path);
-                failures.push(format!("cannot write {}: {e}", path.display()));
-                first.get_or_insert(e);
-            }
-        }
-    }
-    let message = failures.join("; ");
-    Err(match first {
-        Some(e) => anyhow::Error::new(e).context(message),
-        None => anyhow!("nowhere to write the sidecar's audio"),
-    })
-}
-
-pub(crate) fn temp_wav_path_in(dir: &std::path::Path) -> PathBuf {
-    let req_id = REQ_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let now_ns = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    dir.join(format!(
-        "bolo_fw_{}_{}_{}.wav",
-        std::process::id(),
-        now_ns,
-        req_id
-    ))
-}
-
 #[async_trait::async_trait]
 impl SttProvider for FasterWhisperStt {
     async fn transcribe(&self, wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
         let audio_s = (wav_bytes.len().saturating_sub(44)) as f64
             / (2.0 * crate::config::PIPELINE_SAMPLE_RATE as f64);
-        let wav_path = write_temp_wav(&temp_wav_dirs(), wav_bytes)?;
+        // Through the pipe, not a file: a full disk must not cost the words.
+        let wav = base64::engine::general_purpose::STANDARD.encode(wav_bytes);
         let inner = Arc::clone(&self.inner);
         let t0 = Instant::now();
-        let wav_path_str = wav_path.to_string_lossy().to_string();
-        let wav_path_cleanup = wav_path.clone();
         // Blocking pipe I/O behind the Mutex - off the async runtime.
-        let (text, sidecar_ms) = tokio::task::spawn_blocking(move || {
-            let outcome = inner.request(&wav_path_str, audio_s);
-            let _ = std::fs::remove_file(&wav_path_cleanup);
-            outcome
-        })
-        .await
-        .context("faster-whisper task panicked")??;
+        let (text, sidecar_ms) = tokio::task::spawn_blocking(move || inner.request(&wav, audio_s))
+            .await
+            .context("faster-whisper task panicked")??;
         let latency_ms = t0.elapsed().as_millis();
         let raw_json = serde_json::json!({
             "model": self.inner.model, "engine": "faster-whisper", "text": text,
@@ -406,7 +375,6 @@ impl SttProvider for FasterWhisperStt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
 
     /// A stand-in sidecar: a shell script with a private state directory,
     /// counting its starts there.
@@ -608,115 +576,33 @@ mod tests {
         assert_eq!(d.reply(1800.0), Duration::from_secs(3630));
     }
 
-    fn generate_temp_wav_path() -> PathBuf {
-        temp_wav_path_in(&crate::userdata::private_tmp_dir())
-    }
-
     #[test]
-    fn sidecar_audio_is_not_in_the_shared_temp_dir() {
-        let dirs = temp_wav_dirs();
-        assert_eq!(dirs[0], crate::userdata::private_tmp_dir());
-        assert!(crate::userdata::private_tmp_dir().starts_with(crate::userdata::data_dir()));
-        for dir in &dirs[1..] {
-            let run = std::env::var_os("XDG_RUNTIME_DIR").unwrap();
-            assert!(
-                dir.starts_with(run),
-                "sidecar audio may go to {}",
-                dir.display()
-            );
-        }
-    }
-
-    #[test]
-    fn sidecar_audio_goes_to_the_next_private_dir_when_the_first_is_full() {
-        const CHILD: &str = "BOLO_TEST_FULL_DISK_CHILD";
-        const TEST: &str = "stt::fasterwhisper::tests::sidecar_audio_goes_to_the_next_private_dir_when_the_first_is_full";
-        if std::env::var_os(CHILD).is_none() {
-            // The file size limit below is per process: run in a child.
-            let out = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let log = String::from_utf8_lossy(&out.stdout).to_string()
-                + &String::from_utf8_lossy(&out.stderr);
-            assert!(out.status.success() && log.contains("1 passed"), "{log}");
-            return;
-        }
-        let root = std::env::temp_dir().join(format!("bolo-fw-full-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let (full, roomy) = (root.join("full"), root.join("roomy"));
-        let wav = vec![7u8; 4000];
-
-        // The data disk is full: no file may grow past 1000 bytes, and the
-        // cut-off file is removed.
-        // SAFETY: plain libc calls on a valid, owned rlimit value.
-        let mut limit = unsafe { std::mem::zeroed::<libc::rlimit>() };
-        unsafe {
-            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
-            let small = libc::rlimit {
-                rlim_cur: 1000,
-                ..limit
-            };
-            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &small), 0);
-        }
-        let err = write_temp_wav(std::slice::from_ref(&full), &wav).unwrap_err();
-        // SAFETY: as above; the soft limit goes back to what it was.
-        unsafe {
-            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
-        }
-        assert!(err.to_string().contains("cannot write"), "{err:#}");
-        assert_eq!(std::fs::read_dir(&full).unwrap().count(), 0);
-
-        // The runtime dir still has room. (A file stands in for the full
-        // dir: no file can be written under it.)
-        std::fs::write(root.join("blocked"), b"").unwrap();
-        let path = write_temp_wav(&[root.join("blocked"), roomy.clone()], &wav).unwrap();
-        assert!(path.starts_with(&roomy));
-        assert_eq!(std::fs::read(&path).unwrap(), wav);
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&roomy).unwrap().permissions().mode() & 0o777,
-            0o700
+    fn a_stuck_sidecar_that_never_reads_a_long_recording_times_out() {
+        let (fake, launcher) = FakeSidecar::new(
+            "never-reads",
+            &format!("echo ready >&2\n[ \"$n\" = 1 ] && exec sleep 600\nwhile read line; do {REPLY}; done"),
         );
-        std::fs::remove_dir_all(root).unwrap();
+        let stt = FasterWhisperStt::with_launcher("fake", launcher, quick(500, 10_000)).unwrap();
+        wait_for_start(&fake, 1);
+        // Far more than a pipe holds.
+        let t0 = Instant::now();
+        let err = stt.inner.request(&"A".repeat(4_000_000), 1.0).unwrap_err();
+        assert!(err.to_string().contains("did not answer"), "{err:#}");
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        let (text, _) = stt.inner.request("AAAA", 1.0).unwrap();
+        assert_eq!(text, "hello again");
     }
 
     #[test]
-    fn test_unique_temp_wav_paths() {
-        let p1 = generate_temp_wav_path();
-        let p2 = generate_temp_wav_path();
-        assert_ne!(p1, p2, "Consecutive temp WAV paths must be unique");
-    }
-
-    #[test]
-    fn test_concurrent_temp_wav_paths_unique() {
-        let n_threads = 10;
-        let paths_per_thread = 50;
-        let mut handles = Vec::new();
-
-        for _ in 0..n_threads {
-            handles.push(std::thread::spawn(move || {
-                let mut paths = Vec::with_capacity(paths_per_thread);
-                for _ in 0..paths_per_thread {
-                    paths.push(generate_temp_wav_path());
-                }
-                paths
-            }));
-        }
-
-        let mut all_paths = HashSet::new();
-        for handle in handles {
-            let paths = handle.join().unwrap();
-            for p in paths {
-                assert!(
-                    all_paths.insert(p.clone()),
-                    "Found duplicate temp WAV path: {}",
-                    p.display()
-                );
-            }
-        }
-        assert_eq!(all_paths.len(), n_threads * paths_per_thread);
+    fn the_engine_script_is_left_alone_when_it_is_already_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("bolo-fw-script-{}.py", std::process::id()));
+        place_script(&path, "old").unwrap();
+        place_script(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        // Stands in for a full disk: the file cannot be written any more.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        place_script(&path, "new").unwrap();
+        std::fs::remove_file(&path).unwrap();
     }
 }

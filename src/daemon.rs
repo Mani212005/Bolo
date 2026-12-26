@@ -34,7 +34,7 @@ impl Injectors {
     fn new(cfg: &Config) -> Self {
         Self {
             portal: PortalInjector::new(cfg.inject.type_delay_ms),
-            clipboard: ClipboardInjector::new(&cfg.inject),
+            clipboard: ClipboardInjector,
         }
     }
 
@@ -3496,7 +3496,7 @@ mod tests {
             busy: Duration,
             portal: Duration,
         ) -> std::thread::JoinHandle<Vec<u8>> {
-            let mut copier = ClipboardInjector::new(&crate::config::InjectConfig::default());
+            let mut copier = ClipboardInjector;
             let app = Mutex::new(None);
             // The portal returns once the keys are sent; the app reads later.
             let chord = async {
@@ -3602,7 +3602,7 @@ mod tests {
             assert_eq!(first.join().unwrap(), b"First words.");
             failing("wl-copy", true);
             failing("xclip", true);
-            let mut copier = ClipboardInjector::new(&crate::config::InjectConfig::default());
+            let mut copier = ClipboardInjector;
             let chord = std::future::ready(Ok(()));
             let second = runtime.block_on(paste(WORDS, &mut copier, chord, Some(GIVE_BACK)));
             assert!(second.is_err());

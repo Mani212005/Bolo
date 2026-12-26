@@ -575,12 +575,10 @@ mod regression_audit_tests {
     use crate::inject::restore::{
         ClipboardItem, ClipboardSnapshot, ClipboardStateMachine, RestoreState,
     };
-    use crate::stt::fasterwhisper::temp_wav_path_in;
     use crate::stt::{SttProvider, Transcript};
     use crate::vocab::{clean_text, replace_whole_phrase, ActiveApp};
     use crate::web::{route, WebResponse};
     use crossbeam_channel::unbounded;
-    use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
 
     fn get_evidence_dir() -> Option<PathBuf> {
@@ -662,73 +660,6 @@ mod regression_audit_tests {
             });
             let _ = std::fs::write(
                 dir.join("clipboard_lifecycle_simulation.json"),
-                serde_json::to_string_pretty(&evidence).unwrap(),
-            );
-        }
-    }
-
-    #[test]
-    fn test_bug_2_faster_whisper_unique_temp_files() {
-        let n_threads = 20;
-        let paths_per_thread = 50;
-        let total_paths = n_threads * paths_per_thread;
-        let dir = std::env::temp_dir().join(format!("bolo-fw-paths-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut handles = Vec::new();
-
-        for _ in 0..n_threads {
-            let dir = dir.clone();
-            handles.push(std::thread::spawn(move || {
-                let mut paths = Vec::with_capacity(paths_per_thread);
-                for _ in 0..paths_per_thread {
-                    paths.push(temp_wav_path_in(&dir));
-                }
-                paths
-            }));
-        }
-
-        let mut all_paths = HashSet::new();
-        for handle in handles {
-            let paths = handle.join().unwrap();
-            for p in paths {
-                assert!(
-                    all_paths.insert(p.clone()),
-                    "Duplicate path: {}",
-                    p.display()
-                );
-                let p_str = p.to_string_lossy();
-                assert!(
-                    p.starts_with(&dir)
-                        && p.file_name()
-                            .is_some_and(|n| n.to_string_lossy().starts_with("bolo_fw_")),
-                    "Path must match expected prefix: {}",
-                    p_str
-                );
-                assert!(p_str.ends_with(".wav"), "Path must end in .wav: {}", p_str);
-            }
-        }
-        assert_eq!(all_paths.len(), total_paths);
-
-        // Test temporary file write and post-inference cleanup
-        let temp_wav = temp_wav_path_in(&dir);
-        std::fs::write(&temp_wav, b"RIFF....WAVE").unwrap();
-        assert!(temp_wav.exists());
-        let _ = std::fs::remove_file(&temp_wav);
-        assert!(!temp_wav.exists());
-        let _ = std::fs::remove_dir_all(&dir);
-
-        if let Some(dir) = get_evidence_dir() {
-            let evidence = serde_json::json!({
-                "bug_id": 2,
-                "title": "Faster-Whisper temp-file race",
-                "verified": true,
-                "total_generated_paths": total_paths,
-                "unique_paths_count": all_paths.len(),
-                "sample_generated_paths": all_paths.iter().take(5).map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),
-                "cleanup_verified": true
-            });
-            let _ = std::fs::write(
-                dir.join("whisper_temp_concurrency.json"),
                 serde_json::to_string_pretty(&evidence).unwrap(),
             );
         }

@@ -178,12 +178,12 @@ jobs:
         run: |
           cargo build --locked
           python3 scripts/focus-e2e/focus_e2e.py --quiet 1
-      # Cmd+V for real into a page of a scratch Chrome: while speaking, right after a key, while processing.
-      - name: Paste into a scratch page during a dictation
+      # The live words in a page of a scratch Chrome, and Cmd+V for real. Its screen is not a Retina one.
+      - name: Dictate into a scratch page
         if: needs.changes.outputs.rust == 'true'
         run: |
           xcrun swiftc -O src/ui/BoloPill.swift -o target/bolo-pill -framework Cocoa -framework QuartzCore
-          python3 scripts/live-e2e/cursor_e2e.py --only paste --quiet 1
+          python3 scripts/live-e2e/cursor_e2e.py --quiet 1
       - name: Check the macOS recording pill
         if: needs.changes.outputs.pill == 'true'
         shell: bash

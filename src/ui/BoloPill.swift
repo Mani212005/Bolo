@@ -330,7 +330,6 @@ final class PillLayer: CALayer {
     let pauseButton = ButtonLayer()
     let stopButton = ButtonLayer()
     let words = WordsLayer()
-    private(set) var shown: PillState?
     private enum Motion { case none, wave, fade }
     private var motion = Motion.none
 
@@ -393,7 +392,6 @@ final class PillLayer: CALayer {
         let midY = size.height / 2
         let isHandle = a.state == .idle && !a.hover
         let large = a.isLarge
-        shown = a.state
 
         background.frame = bounds
         background.cornerRadius = large ? 18 : size.height / 2
@@ -565,7 +563,7 @@ final class PillLayer: CALayer {
 
     /// Snapshots cannot show running animations; pose the wave at one instant instead.
     /// With Reduce Motion the bars stay level, which is what the slow fade shows.
-    func poseWave(reduceMotion: Bool = false) {
+    func poseWave(reduceMotion: Bool) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (i, bar) in bars.enumerated() {
