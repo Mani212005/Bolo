@@ -1,10 +1,11 @@
 use crate::config::WhisperConfig;
 use crate::stt::{SttProvider, Transcript};
 use anyhow::Context;
+use std::ffi::c_void;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
 };
@@ -18,6 +19,8 @@ pub struct WhisperStt {
     model: String,
     language: String,
     threads: i32,
+    /// How long the encoder took for one window, in the last listen.
+    encoder_time: Arc<Mutex<Duration>>,
 }
 
 pub fn models_dir() -> PathBuf {
@@ -174,6 +177,7 @@ impl WhisperStt {
             model: cfg.model.clone(),
             language: language.to_string(),
             threads,
+            encoder_time: Arc::default(),
         })
     }
 }
@@ -218,6 +222,47 @@ const WINDOW: i64 = 3000;
 /// Nobody says more words than this in a second.
 const FASTEST_SPEECH: f64 = 5.0;
 
+/// How long the user may wait for a second listen, after a first one that took
+/// `first`. Without a graphics chip a listen takes many seconds.
+fn time_for_lost_words(first: Duration) -> Duration {
+    (first * 3 / 10).max(Duration::from_secs(1))
+}
+
+/// Watches the time of one listen. whisper.cpp asks it whether to stop: after
+/// the encoder, which it cannot interrupt, and after each token.
+struct Watch {
+    start: Instant,
+    stop_at: Option<Instant>,
+    /// How long the encoder took for the first window.
+    encoder: OnceLock<Duration>,
+}
+
+impl Watch {
+    fn new(stop_at: Option<Instant>) -> Self {
+        Self {
+            start: Instant::now(),
+            stop_at,
+            encoder: OnceLock::new(),
+        }
+    }
+
+    fn must_stop(&self) -> bool {
+        self.encoder.get_or_init(|| self.start.elapsed());
+        self.is_late(Duration::ZERO)
+    }
+
+    /// Whether something that takes `more` ends too late.
+    fn is_late(&self, more: Duration) -> bool {
+        self.stop_at.is_some_and(|at| Instant::now() + more >= at)
+    }
+
+    /// # Safety
+    /// `watch` points to a [`Watch`] that outlives the listen.
+    unsafe extern "C" fn ask(watch: *mut c_void) -> bool {
+        unsafe { &*watch.cast::<Watch>() }.must_stop()
+    }
+}
+
 /// A stretch of text.
 struct Segment {
     /// In 10 ms units.
@@ -231,13 +276,20 @@ struct Segment {
 }
 
 impl WhisperStt {
-    async fn decode(&self, wav_bytes: &[u8], mode: Decode) -> anyhow::Result<Transcript> {
+    /// Fails if it cannot end by `stop_at`.
+    async fn decode(
+        &self,
+        wav_bytes: &[u8],
+        mode: Decode,
+        stop_at: Option<Instant>,
+    ) -> anyhow::Result<Transcript> {
         let samples = wav_bytes_to_f32(wav_bytes)?;
         let ctx = Arc::clone(&self.ctx);
         let state_slot = Arc::clone(&self.state);
         let model = self.model.clone();
         let language = self.language.clone();
         let threads = self.threads;
+        let encoder_time = Arc::clone(&self.encoder_time);
         // whisper.cpp inference is compute-bound and synchronous.
         tokio::task::spawn_blocking(move || {
             let audio_s = seconds(samples.len());
@@ -274,9 +326,23 @@ impl WhisperStt {
                     guard.insert(created)
                 }
             };
-            state
-                .full(params, &samples)
-                .context("whisper inference failed")?;
+            let watch = Watch::new(stop_at);
+            let windows = samples.len().div_ceil(WINDOW as usize * 160) as u32;
+            let encoder = *encoder_time.lock().unwrap() * windows;
+            anyhow::ensure!(!watch.is_late(encoder), "it would take too long");
+            // SAFETY: `watch` lives until after `full`, the only user of it.
+            unsafe {
+                params.set_abort_callback(Some(Watch::ask));
+                params.set_abort_callback_user_data((&raw const watch).cast_mut().cast());
+            }
+            let listened = state.full(params, &samples);
+            if let Some(&time) = watch.encoder.get() {
+                *encoder_time.lock().unwrap() = time;
+            }
+            if listened.is_err() && watch.is_late(Duration::ZERO) {
+                anyhow::bail!("it took too long");
+            }
+            listened.context("whisper inference failed")?;
             let latency_ms = t0.elapsed().as_millis();
 
             let n = state.full_n_segments();
@@ -343,11 +409,11 @@ impl WhisperStt {
 #[async_trait::async_trait]
 impl SttProvider for WhisperStt {
     async fn transcribe(&self, wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
-        self.decode(wav_bytes, Decode::Timestamped).await
+        self.decode(wav_bytes, Decode::Timestamped, None).await
     }
 
     async fn retranscribe(&self, wav_bytes: &[u8]) -> anyhow::Result<Transcript> {
-        self.decode(wav_bytes, Decode::Plain).await
+        self.decode(wav_bytes, Decode::Plain, None).await
     }
 
     async fn find_lost_words(
@@ -355,11 +421,13 @@ impl SttProvider for WhisperStt {
         wav_bytes: &[u8],
         mut heard: Option<Transcript>,
     ) -> Option<Transcript> {
+        let first = heard.as_ref().map_or(0, |t| t.latency_ms) as u64;
+        let stop_at = Instant::now() + time_for_lost_words(Duration::from_millis(first));
         for mode in [Decode::CarefulPlain, Decode::CarefulUnprimed] {
             if heard.as_ref().is_some_and(|t| !t.may_lack_words) {
                 break;
             }
-            match self.decode(wav_bytes, mode).await {
+            match self.decode(wav_bytes, mode, Some(stop_at)).await {
                 Ok(again) => {
                     let before = heard.as_ref().map_or("", |t| &t.text);
                     let fuller = wav_bytes_to_f32(wav_bytes).is_ok_and(|samples| {
@@ -550,6 +618,25 @@ mod tests {
     }
 
     #[test]
+    fn a_second_listen_has_a_time_limit() {
+        let ms = Duration::from_millis;
+        assert_eq!(time_for_lost_words(ms(0)), ms(1000));
+        assert_eq!(time_for_lost_words(ms(500)), ms(1000));
+        assert_eq!(time_for_lost_words(ms(10_000)), ms(3000));
+
+        let late = Watch::new(Some(Instant::now()));
+        let asked = (&raw const late).cast_mut().cast();
+        assert!(unsafe { Watch::ask(asked) });
+        let soon = Watch::new(Some(Instant::now() + ms(60_000)));
+        assert!(!soon.must_stop() && !soon.is_late(ms(30_000)));
+        // An encoder that takes this long is not even started.
+        assert!(soon.is_late(ms(60_000)));
+        // The first listen takes as long as it needs.
+        assert!(!Watch::new(None).must_stop());
+        assert!(soon.encoder.get().unwrap() < &ms(10_000));
+    }
+
+    #[test]
     fn a_sentence_for_noise_is_made_up() {
         assert!(!made_up(&segs(&[" Remind me to call the bank."])));
         let mut noise = segs(&[" I'm not sure what to do with this."]);
@@ -697,6 +784,7 @@ mod tests {
             .collect();
         files.sort();
         let (mut tries, mut failed_before, mut failed, mut worse) = (0, 0, 0, 0);
+        let mut waits = Vec::new();
         for path in &files {
             let wav = std::fs::read(path).unwrap();
             let said = std::fs::read_to_string(path.with_extension("txt")).unwrap();
@@ -716,7 +804,11 @@ mod tests {
                     ))
                     .unwrap();
                 let text_before = before.as_ref().map_or(String::new(), |t| t.text.clone());
+                let first = before.as_ref().map_or(0, |t| t.latency_ms) as u64;
+                let t0 = Instant::now();
                 let after = runtime.block_on(stt.find_lost_words(&wav, before));
+                let limit = time_for_lost_words(Duration::from_millis(first));
+                waits.push((t0.elapsed().saturating_sub(limit), t0.elapsed()));
                 let text = after.map_or(String::new(), |t| t.text);
                 tries += 1;
                 failed_before += usize::from(fails(&text_before));
@@ -733,6 +825,17 @@ mod tests {
             }
         }
         println!("{tries} tries, failed with one listen {failed_before}, with a second {failed}");
+        let over = waits.iter().max().unwrap().0;
+        waits.sort_by_key(|&(_, wait)| wait);
+        let wait = |share: f64| waits[((waits.len() - 1) as f64 * share) as usize].1;
+        println!(
+            "the second listen took {:?}, one in ten {:?}, at most {:?}; {over:?} over the limit",
+            wait(0.5),
+            wait(0.9),
+            wait(1.0)
+        );
+        // The encoder of a long recording and a token cannot be interrupted.
+        assert!(over < Duration::from_millis(500), "{over:?} over the limit");
         assert!(tries >= 120, "only {tries} tries");
         assert_eq!(worse, 0);
         assert!(
