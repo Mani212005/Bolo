@@ -154,6 +154,27 @@ impl Engine {
             .collect()
     }
 
+    /// A project's thread, its own stored seals and its chapter bounds now. The
+    /// story and the sealing both start here, so stored seals and shown
+    /// chapters always agree.
+    fn chapters_of(
+        &self,
+        project: &str,
+        seals: &[Seal],
+        rule: ChapterRule,
+        now: u64,
+    ) -> (Vec<(u64, usize)>, Vec<Seal>, Vec<Bound>) {
+        let thread = self.thread(&Label::Project(project.to_string()));
+        let own: Vec<Seal> = seals
+            .iter()
+            .filter(|s| s.project == project)
+            .cloned()
+            .collect();
+        let times: Vec<u64> = thread.iter().map(|(t, _)| *t).collect();
+        let bounds = bound_chapters(&times, &own, rule, now);
+        (thread, own, bounds)
+    }
+
     pub fn project_story(
         &self,
         project: &str,
@@ -163,14 +184,7 @@ impl Engine {
     ) -> Option<ProjectStory> {
         let p = self.registry().find(project)?;
         let label = Label::Project(p.id.clone());
-        let thread = self.thread(&label);
-        let own_seals: Vec<Seal> = seals
-            .iter()
-            .filter(|s| s.project == p.id)
-            .cloned()
-            .collect();
-        let times: Vec<u64> = thread.iter().map(|(t, _)| *t).collect();
-        let bounds = bound_chapters(&times, &own_seals, rule, now);
+        let (thread, _, bounds) = self.chapters_of(&p.id, seals, rule, now);
         let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); bounds.len()];
         for (ts, pi) in &thread {
             buckets[chapter_of(&bounds, *ts)].push(*pi);
@@ -336,21 +350,13 @@ impl Engine {
         let seals = store.seals()?;
         let mut sealed = 0;
         for p in &self.registry().projects {
-            let label = Label::Project(p.id.clone());
-            let thread = self.thread(&label);
-            let times: Vec<u64> = thread.iter().map(|(t, _)| *t).collect();
-            let own: Vec<Seal> = seals
-                .iter()
-                .filter(|s| s.project == p.id)
-                .cloned()
-                .collect();
-            let bounds = bound_chapters(&times, &own, rule, now);
+            let (thread, own, bounds) = self.chapters_of(&p.id, &seals, rule, now);
             let mut prev_end = own.last().map_or(0, |s| s.end_ts);
             for b in bounds.iter().filter(|b| b.newly_closed) {
                 let end = b.end_ts.unwrap_or(0);
-                let start = times
+                let start = thread
                     .iter()
-                    .copied()
+                    .map(|(t, _)| *t)
                     .find(|t| *t > prev_end || prev_end == 0)
                     .unwrap_or(end);
                 if store.insert_seal(&Seal {
