@@ -14,7 +14,6 @@ use std::collections::HashMap;
 
 struct Proj {
     name: &'static str,
-    mode: &'static str,
     description: &'static str,
     /// How speech-to-text mishears the name.
     heard: &'static [&'static str],
@@ -25,7 +24,6 @@ struct Proj {
 const PROJECTS: &[Proj] = &[
     Proj {
         name: "Tidepool",
-        mode: "active",
         description: "analytics dashboard for tide tables and harbor depth charts buoy",
         heard: &["Tide Pool", "Tidepoole", "Tied Pool"],
         terms: [
@@ -47,7 +45,6 @@ const PROJECTS: &[Proj] = &[
     },
     Proj {
         name: "Orchard",
-        mode: "active",
         description: "grocery delivery app with produce baskets and checkout courier",
         heard: &["Orchid", "Orchards"],
         terms: [
@@ -69,7 +66,6 @@ const PROJECTS: &[Proj] = &[
     },
     Proj {
         name: "Lumen",
-        mode: "active",
         description: "photo editing studio with filters exports and presets",
         heard: &["Lumin", "Loomen"],
         terms: [
@@ -91,7 +87,6 @@ const PROJECTS: &[Proj] = &[
     },
     Proj {
         name: "Beacon Relay",
-        mode: "active",
         description: "push notification relay for mobile devices tokens and payloads",
         heard: &["Beakon Relay", "Beacon Relays", "beacon relay"],
         terms: [
@@ -113,7 +108,6 @@ const PROJECTS: &[Proj] = &[
     },
     Proj {
         name: "Quarry",
-        mode: "active",
         description: "static site generator for documentation with markdown templates and sidebar",
         heard: &["Quarrie", "Quary"],
         terms: [
@@ -135,7 +129,6 @@ const PROJECTS: &[Proj] = &[
     },
     Proj {
         name: "Compass Ledger",
-        mode: "active",
         description: "personal budgeting ledger with category spending and transactions accounts",
         heard: &["Compass Ledge", "Compas Ledger"],
         terms: [
@@ -157,7 +150,6 @@ const PROJECTS: &[Proj] = &[
     },
     Proj {
         name: "Meridian",
-        mode: "active",
         description: "calendar scheduling assistant with timezone meetings and availability",
         heard: &["Meridien", "Meridian's"],
         terms: [
@@ -179,7 +171,6 @@ const PROJECTS: &[Proj] = &[
     },
     Proj {
         name: "Kiln",
-        mode: "active",
         description: "pottery studio booking with classes payments and firing",
         heard: &["Kill", "Kilns"],
         terms: [
@@ -201,7 +192,6 @@ const PROJECTS: &[Proj] = &[
     },
     Proj {
         name: "Fathom",
-        mode: "active",
         description: "podcast transcription and search tool with episodes speakers captions",
         heard: &["Fathum", "Fathoms"],
         terms: [
@@ -223,7 +213,6 @@ const PROJECTS: &[Proj] = &[
     },
     Proj {
         name: "Northwind Trader",
-        mode: "active",
         description: "inventory and order management for small shops suppliers shipping",
         heard: &["North Wind Trader", "Northwind Traders", "Northwind"],
         terms: [
@@ -245,7 +234,6 @@ const PROJECTS: &[Proj] = &[
     },
     Proj {
         name: "Sundial",
-        mode: "active",
         description: "habit tracker with streaks reminders goals and journal",
         heard: &["Sun Dial", "Sundale"],
         terms: [
@@ -267,7 +255,6 @@ const PROJECTS: &[Proj] = &[
     },
     Proj {
         name: "Halyard",
-        mode: "active",
         description: "sailing logbook with route planning weather and anchorage",
         heard: &["Hallyard", "Halliard"],
         terms: [
@@ -437,8 +424,8 @@ pub fn generate(seed: u64, n: usize) -> Synthetic {
     let mut projects_md = String::from("# Projects\n");
     for p in PROJECTS {
         projects_md.push_str(&format!(
-            "- {} [{}] - {} (added 2026-07-01)\n",
-            p.name, p.mode, p.description
+            "- {} [active] - {} (added 2026-07-01)\n",
+            p.name, p.description
         ));
     }
     projects_md

@@ -17,6 +17,7 @@ mod mictest;
 mod pill;
 mod recovery;
 mod resample;
+mod saving;
 mod sound;
 mod sound_alike;
 mod spoken_list;
@@ -606,6 +607,7 @@ mod regression_audit_tests {
                 raw_json: "{}".to_string(),
                 latency_ms: 0,
                 skipped_audio: false,
+                may_lack_words: false,
             })
         }
     }
@@ -1239,7 +1241,6 @@ mod regression_audit_tests {
 
 #[cfg(test)]
 mod perf_bench {
-    use super::*;
     use std::hint::black_box;
     use std::time::Instant;
 
@@ -1307,32 +1308,20 @@ mod perf_bench {
         }
         let resample_10s_ms = t0.elapsed().as_secs_f64() * 1e3;
 
-        // 4. VoiceActivityDetector build (cold first, then warm)
+        // 4. Voice detector build (cold first, then warm)
         let t0 = Instant::now();
-        let mut vad = voice_activity_detector::VoiceActivityDetector::builder()
-            .sample_rate(PIPELINE_SAMPLE_RATE as i64)
-            .chunk_size(crate::config::VAD_CHUNK_SIZE)
-            .build()
-            .unwrap();
+        let mut vad = crate::vad::EndpointerResources::new().unwrap();
         let vad_cold_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         let t0 = Instant::now();
         for _ in 0..10 {
-            black_box(
-                voice_activity_detector::VoiceActivityDetector::builder()
-                    .sample_rate(PIPELINE_SAMPLE_RATE as i64)
-                    .chunk_size(crate::config::VAD_CHUNK_SIZE)
-                    .build()
-                    .unwrap(),
-            );
+            black_box(crate::vad::EndpointerResources::new().unwrap());
         }
         let vad_warm_ms = t0.elapsed().as_secs_f64() * 1e3 / 10.0;
 
-        let silence_chunk = vec![0i16; crate::config::VAD_CHUNK_SIZE];
+        let silence = vec![0i16; crate::config::VAD_CHUNK_SIZE * 100];
         let t0 = Instant::now();
-        for _ in 0..100 {
-            black_box(vad.predict(silence_chunk.iter().copied()));
-        }
+        black_box(vad.speech_chunks(&silence));
         let vad_chunk_us = t0.elapsed().as_secs_f64() * 1e6 / 100.0;
 
         // 5. WAV encode (10s @ 16kHz)

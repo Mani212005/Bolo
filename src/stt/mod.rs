@@ -18,6 +18,16 @@ pub trait SttProvider: Send + Sync {
         self.transcribe(wav_bytes).await
     }
 
+    /// Listens again if words that were said may be missing from `heard`, and
+    /// returns the fuller transcript. A backend that cannot tell keeps `heard`.
+    async fn find_lost_words(
+        &self,
+        _wav_bytes: &[u8],
+        heard: Option<Transcript>,
+    ) -> Option<Transcript> {
+        heard
+    }
+
     /// Optional background warmup called after the daemon is listening (e.g.
     /// pre-allocating Metal/KV inference state off the first-dictation path).
     fn warmup(&self) {}
@@ -31,6 +41,8 @@ pub struct Transcript {
     /// The decoder skipped a stretch of audio: part of the recording came back
     /// as punctuation only, so its words are missing from `text`.
     pub skipped_audio: bool,
+    /// More was said than is in `text`, as far as the backend can tell.
+    pub may_lack_words: bool,
 }
 
 impl Transcript {
@@ -46,18 +58,44 @@ pub fn has_words(text: &str) -> bool {
     text.chars().any(char::is_alphanumeric)
 }
 
+/// Whether `text` only says what kind of sound there was, as Whisper does for
+/// noise: "[Music]" or "(knocking)". Words beside such a note make it speech.
+pub fn is_only_notes(text: &str) -> bool {
+    let mut closing = None;
+    let mut notes = false;
+    for c in text.chars() {
+        match (closing, c) {
+            (None, '[') => closing = Some(']'),
+            (None, '(') => closing = Some(')'),
+            (None, _) if c.is_alphanumeric() => return false,
+            (Some(end), _) if c == end => {
+                closing = None;
+                notes = true;
+            }
+            _ => {}
+        }
+    }
+    notes && closing.is_none()
+}
+
 /// Transcribes speech, retrying once when the result has no words or skipped
-/// part of the audio. `None` means even the retry heard no words: the caller
-/// says so instead of pasting a stray ",".
+/// part of the audio, and looks for words that are still missing. `None` means
+/// that no words were heard: the caller says so instead of pasting a stray ",".
 pub async fn transcribe_speech(
     stt: &dyn SttProvider,
     wav_bytes: impl AsRef<[u8]>,
 ) -> anyhow::Result<Option<Transcript>> {
     let wav_bytes = wav_bytes.as_ref();
     let first = stt.transcribe(wav_bytes).await?;
-    if first.complete() {
-        return Ok(Some(first));
-    }
+    let heard = if first.complete() {
+        Some(first)
+    } else {
+        retry(stt, wav_bytes, first).await
+    };
+    Ok(stt.find_lost_words(wav_bytes, heard).await)
+}
+
+async fn retry(stt: &dyn SttProvider, wav_bytes: &[u8], first: Transcript) -> Option<Transcript> {
     eprintln!("[stt]     {}", retry_note(&first));
     let second = match stt.retranscribe(wav_bytes).await {
         Ok(t) => Some(t),
@@ -71,7 +109,7 @@ pub async fn transcribe_speech(
         Some(t) => eprintln!("[stt]     retry kept {} chars", t.text.chars().count()),
         None => eprintln!("[stt]     retry heard no words either"),
     }
-    Ok(chosen)
+    chosen
 }
 
 /// Why a transcript is retried, as counts only: the daemon log is a file on
@@ -125,6 +163,7 @@ pub mod tests {
             raw_json: "{}".to_string(),
             latency_ms: 0,
             skipped_audio: false,
+            may_lack_words: false,
         }
     }
 
@@ -181,6 +220,29 @@ pub mod tests {
         assert!(!has_words(""));
         assert!(!has_words(" , . - ... \n"));
         assert!(!has_words("- -"));
+    }
+
+    #[test]
+    fn a_note_about_a_sound_is_not_speech() {
+        for note in [
+            "[Music]",
+            "(knocking)",
+            " [ Silence ] ",
+            "[Music] (door closes).",
+        ] {
+            assert!(is_only_notes(note), "{note}");
+        }
+        for speech in [
+            "[Silence] Send it.",
+            "Send it. (laughs)",
+            "Send it.",
+            "Press [Enter] twice",
+            "(unfinished",
+            "",
+            ",",
+        ] {
+            assert!(!is_only_notes(speech), "{speech}");
+        }
     }
 
     #[test]

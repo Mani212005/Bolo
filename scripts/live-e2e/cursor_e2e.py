@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The live words at the text cursor of a real web page: where they are, and what becomes of them.
 
-A scratch Bolo records with the microphone, but what it "hears" is scripted: a stand-in for the
+A scratch Bolo records a made-up hum, not the microphone, and what it "hears" is scripted: a stand-in for the
 live words helper prints the words this check gives it, and a stand-in speech engine answers with
 the final text. Everything else is real: the page, Accessibility, the window the words are drawn
 in, key presses, clicks, scrolling and Cmd+V.
@@ -209,7 +209,7 @@ class Bolo(Daemon):
         self.events.clear()
         heard = self.heard
         self.command("toggle")
-        self.wait(lambda: self.heard > heard + 5, 10, "sound from the microphone")
+        self.wait(lambda: self.heard > heard + 5, 10, "the test sound")
 
     def stop(self):
         self.command("toggle")

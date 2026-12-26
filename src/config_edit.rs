@@ -64,8 +64,17 @@ impl ConfigDoc {
         item[key] = toml_edit::value(value);
     }
 
+    /// Fails if Bolo could not start with these settings.
+    pub fn check(&self) -> anyhow::Result<()> {
+        toml::from_str::<crate::config::Config>(&self.doc.to_string())
+            .context("Bolo cannot start with these settings")?;
+        Ok(())
+    }
+
+    /// Writes the settings, unless Bolo could not start with them.
     pub fn save(&self) -> anyhow::Result<()> {
-        std::fs::write(&self.path, self.doc.to_string())
+        self.check()?;
+        crate::saving::replace(&self.path, &self.doc.to_string())
             .with_context(|| format!("cannot write {}", self.path.display()))
     }
 }
