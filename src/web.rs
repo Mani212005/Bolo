@@ -728,6 +728,8 @@ pub(crate) fn route(
         let config_path = config_path.to_path_buf();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
+            #[cfg(target_os = "linux")]
+            crate::inject::give_back::give_back_now();
             let managed = std::process::Command::new("systemctl")
                 .args(["--user", "restart", "bolo.service"])
                 .status()
