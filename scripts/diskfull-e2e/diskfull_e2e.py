@@ -278,7 +278,7 @@ class Rig:
             except Exception:  # noqa: BLE001
                 self.proc.kill()
                 self.proc.wait()
-        subprocess.run(["pkill", "-KILL", "-f", os.path.join(self.data, "fw_server.py")])
+        subprocess.run(["pkill", "-KILL", "-f", os.path.join(self.data, "fw-venv", "bin", "python")])
 
     # --- the user -------------------------------------------------------------
     def say(self, text):

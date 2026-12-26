@@ -189,17 +189,17 @@ fn ensure_venv() -> anyhow::Result<PathBuf> {
     Ok(python)
 }
 
-/// The real sidecar: fw_server.py in the private venv.
+/// The real sidecar: fw_server.py in the private venv. Its source is passed
+/// with `-c` rather than written to the data dir first, so Bolo still starts
+/// and transcribes when the disk is full.
 fn venv_launcher(model: String, threads: usize) -> Launcher {
     Box::new(move || {
         let python = ensure_venv()?;
-        let script = crate::userdata::data_dir().join("fw_server.py");
-        std::fs::write(&script, include_str!("fw_server.py"))
-            .with_context(|| format!("cannot write {}", script.display()))?;
         eprintln!("[fw] starting sidecar model={model} threads={threads}");
         let mut command = Command::new(python);
         command
-            .arg(&script)
+            .arg("-c")
+            .arg(include_str!("fw_server.py"))
             .arg(&model)
             .arg(threads.to_string())
             // Keep faster-whisper's own model downloads out of snap-polluted
