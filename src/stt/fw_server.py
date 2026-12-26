@@ -1,15 +1,19 @@
 """Bolo faster-whisper sidecar: JSON lines over stdin/stdout.
 
-Request:  {"wav": "/path/to/16k-mono.wav", "initial_prompt": "..." | null}
+Request:  {"wav": "<sound file in base64>", "initial_prompt": "..." | null}
 Reply:    {"text": "...", "latency_ms": 123}  or  {"error": "..."}
 The model loads once at startup; "ready" is printed on stderr when done.
 "downloading" is printed on stderr first when the model is not cached yet.
 """
+import base64
+import io
 import json
 import os
 import sys
 import time
+import wave
 
+import numpy as np
 from faster_whisper import WhisperModel
 from faster_whisper.utils import download_model
 
@@ -22,6 +26,19 @@ def is_cached(name):
     except Exception:  # noqa: BLE001 - any miss means a download
         return False
     return os.path.isfile(os.path.join(path, "model.bin"))
+
+
+def audio(data):
+    """What faster-whisper gets to read. For Bolo's own recordings that is the samples:
+    its reader needs PyAV, and fails with some versions of it."""
+    try:
+        with wave.open(io.BytesIO(data)) as w:
+            if (w.getnchannels(), w.getsampwidth(), w.getframerate()) == (1, 2, 16000):
+                pcm = w.readframes(w.getnframes())
+                return np.frombuffer(pcm, np.int16).astype(np.float32) / 32768.0
+    except (wave.Error, EOFError):
+        pass
+    return io.BytesIO(data)  # any other sound file, dropped on the settings page
 
 
 model_name = sys.argv[1]
@@ -41,7 +58,7 @@ for line in sys.stdin:
         req = json.loads(line)
         t0 = time.monotonic()
         segments, _info = model.transcribe(
-            req["wav"],
+            audio(base64.b64decode(req["wav"])),
             language="en",
             beam_size=1,
             initial_prompt=req.get("initial_prompt"),

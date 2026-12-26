@@ -42,11 +42,14 @@ LONG = " ".join(f"Synthetic sentence number {n} for the split paste." for n in r
 OWN_CLIP = "what the user had copied"
 
 STT_STUB = """#!/usr/bin/env python3
-import json, os, sys, time
+import base64, json, os, sys, time
 home = os.environ["HOME"]
 for line in sys.stdin:
     time.sleep(1.5)
-    print(json.dumps({"text": open(home + "/stt-next.txt").read(), "latency_ms": 1}), flush=True)
+    request = json.loads(line)
+    sound = base64.b64decode(request["wav"]) if "/" != request["wav"][0] else open(request["wav"], "rb").read()
+    text = open(home + "/stt-next.txt").read() if sound[:4] == b"RIFF" and len(sound) > 8000 else ""
+    print(json.dumps({"text": text, "latency_ms": 1}), flush=True)
 """
 OSASCRIPT_STUB = """#!/bin/sh
 case "$*" in
@@ -236,6 +239,43 @@ class Daemon:
         shutil.rmtree(self.home, ignore_errors=True)
 
 
+class FullDisk(Daemon):
+    """Its data folder is a small disk image, so filling that touches nothing else."""
+
+    def prepare(self, bin_dir, venv, env):
+        self.data = os.path.join(self.home, ".local", "share", "bolo")
+        image = os.path.join(self.home, "disk.dmg")
+        aside = os.path.join(self.home, "aside")
+        shutil.move(self.data, aside)
+        os.makedirs(self.data)
+        subprocess.run(["hdiutil", "create", "-quiet", "-size", "4m", "-fs", "HFS+", "-volname", "bolo-full", image], check=True)
+        subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", self.data, image], check=True)
+        shutil.copytree(aside, self.data, dirs_exist_ok=True)
+        return []
+
+    def fill(self):
+        if not os.path.ismount(self.data):
+            raise RuntimeError("the small disk is not there")
+        self.wait(lambda: "[fw] sidecar started" in self.log(), 30, "the speech engine to start")
+        with open(os.path.join(self.data, "filler"), "wb", buffering=0) as f:
+            for size in (65536, 512):
+                try:
+                    while f.write(b"x" * size):
+                        pass
+                except OSError:
+                    pass
+        return os.statvfs(self.data).f_bavail
+
+    def close(self):
+        try:
+            self.command("quit")
+            self.proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            self.proc.kill()
+        subprocess.run(["hdiutil", "detach", "-quiet", "-force", self.data])
+        super().close()
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bolo", default="target/debug/bolo")
@@ -256,7 +296,7 @@ def main():
     def show(event):
         return " ".join(str(event[k]) for k in ("kind", "detail") if event.get(k))
 
-    def case(name, run, permission=True):
+    def case(name, run, permission=True, kind=Daemon):
         """Runs `run(daemon, app, other, panel)` with A focused; it returns a dict of checks."""
         for attempts_left in reversed(range(5)):
             wait_for_quiet(args.quiet)
@@ -265,7 +305,7 @@ def main():
             touched = False
             try:
                 # Without permission every key press is dropped, so nothing needs a stub.
-                daemon = (Daemon(args.bolo, args.stub_paste) if permission
+                daemon = (kind(args.bolo, args.stub_paste) if permission
                           else Daemon(args.bolo, insert_library=no_permission))
                 app, other, panel = (Scratch(scratch_bin, m) for m in ("windows", "windows", "panel"))
                 app("save")
@@ -345,6 +385,17 @@ def main():
             "the text is on the clipboard": app("clip")["clip"] == TEXT,
         }
 
+    def full_disk(daemon, app, other, panel):
+        room = daemon.fill()
+        outcome, presses = daemon.dictate(TEXT)
+        return outcome, presses, {
+            "no room was left": room == 0,
+            "the words are pasted": presses == 1 if args.stub_paste else app("dump")["a"] == TEXT,
+            "reported as pasted": outcome["kind"] == "done",
+            "no sound is left in a temporary file": not any(
+                name.endswith(".wav") for _, _, names in os.walk(os.path.join(daemon.data, "tmp")) for name in names),
+        }
+
     try:
         case("the window keeps the keyboard", stays)
         case("the user had copied a picture", stays_with_picture)
@@ -352,6 +403,7 @@ def main():
         case("a panel over the app", moves(lambda app, other, panel: panel("panel")))
         case("another app", moves(lambda app, other, panel: other("a")))
         case("another window between two pieces", mid_paste)
+        case("the disk is full", full_disk, kind=FullDisk)
         case("Accessibility not granted", no_accessibility, permission=False)
     finally:
         shutil.rmtree(build, ignore_errors=True)

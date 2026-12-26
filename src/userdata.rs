@@ -33,12 +33,6 @@ pub fn sessions_dir() -> PathBuf {
     data_dir().join("sessions")
 }
 
-/// Audio a local decoder must read from a file while it works. Owner-only,
-/// unlike the shared system temp directory.
-pub fn private_tmp_dir() -> PathBuf {
-    data_dir().join("tmp")
-}
-
 /// Creates `dir` if needed and makes it owner-only (0700), tightening a
 /// directory an older build created with the default mode.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {

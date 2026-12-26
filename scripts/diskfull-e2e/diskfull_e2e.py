@@ -41,12 +41,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 STT_STUB = r"""#!/usr/bin/env python3
 # Stand-in faster-whisper sidecar: answers with $HOME/stt-next.txt, or with no
 # words for a clip with (almost) no audio, as the real engine does.
-import json, os, sys
+import base64, json, os, sys
 home = os.environ["HOME"]
 print("ready", file=sys.stderr, flush=True)
 for line in sys.stdin:
-    wav = json.loads(line).get("wav", "")
-    size = os.path.getsize(wav) if os.path.exists(wav) else -1
+    size = len(base64.b64decode(json.loads(line)["wav"]))
     text = open(os.path.join(home, "stt-next.txt")).read() if size > 44 + 8000 else ""
     print(json.dumps({"text": text, "latency_ms": 1}), flush=True)
 """

@@ -291,6 +291,7 @@ dependencies = [
  "anyhow",
  "ashpd",
  "async-trait",
+ "base64",
  "cpal",
  "crossbeam-channel",
  "dotenvy",
