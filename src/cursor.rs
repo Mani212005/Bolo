@@ -344,12 +344,12 @@ mod tests {
     /// An app whose answer the test sets. `Moving` stands in for a spot, which
     /// only macOS has.
     #[derive(Clone)]
-    struct App(Arc<Mutex<(Answer, Duration)>>);
+    struct App(Arc<Mutex<Answer>>);
     type Answer = Result<(Place, bool), String>;
 
     impl App {
         fn says(&self, answer: Answer) {
-            self.0.lock().unwrap().0 = answer;
+            *self.0.lock().unwrap() = answer;
         }
     }
 
@@ -357,13 +357,11 @@ mod tests {
         fn watch(&mut self, _: bool) {}
         fn begin(&mut self) {}
         fn look(&mut self) -> Answer {
-            let (answer, takes) = self.0.lock().unwrap().clone();
-            std::thread::sleep(takes);
-            answer
+            self.0.lock().unwrap().clone()
         }
     }
 
-    fn lab(answer: Answer, takes: Duration) -> (Cursor, App, Receiver<Value>) {
+    fn lab(answer: Answer) -> (Cursor, App, Receiver<Value>) {
         let hub = EventHub::spawn(PillConfig {
             style: PillStyle::Small,
             show_when_idle: true,
@@ -372,7 +370,7 @@ mod tests {
         let (end, rx) = connection();
         hub.subscribe_pill(end);
         next(&rx);
-        let app = App(Arc::new(Mutex::new((answer, takes))));
+        let app = App(Arc::new(Mutex::new(answer)));
         (Cursor::with(hub, app.clone()), app, rx)
     }
 
@@ -386,7 +384,7 @@ mod tests {
 
     #[test]
     fn a_cursor_known_before_the_first_words_gets_them() {
-        let (cursor, _, rx) = lab(here(true), Duration::ZERO);
+        let (cursor, _, rx) = lab(here(true));
         assert!(!cursor.takes_paste());
         cursor.begin();
         assert_eq!(at(&rx), "moving");
@@ -404,7 +402,7 @@ mod tests {
 
     #[test]
     fn words_that_began_in_the_pill_stay_there() {
-        let (cursor, app, rx) = lab(Err("Field".into()), Duration::ZERO);
+        let (cursor, app, rx) = lab(Err("Field".into()));
         cursor.begin();
         cursor.first_words();
         std::thread::sleep(Duration::from_millis(100));
@@ -419,18 +417,19 @@ mod tests {
 
     #[test]
     fn an_answer_that_comes_after_the_first_words_is_too_late() {
-        let (cursor, _, rx) = lab(here(true), Duration::from_millis(200));
+        let (cursor, app, rx) = lab(here(true));
+        let busy = app.0.lock().unwrap();
         cursor.begin();
-        std::thread::sleep(Duration::from_millis(50));
         cursor.first_words();
-        std::thread::sleep(Duration::from_millis(900));
+        drop(busy);
+        std::thread::sleep(EVERY * 2);
         assert!(rx.try_recv().is_err());
         assert!(!cursor.takes_paste());
     }
 
     #[test]
     fn a_paste_joins_the_words_only_in_the_field_the_user_spoke_into() {
-        let (cursor, app, rx) = lab(here(true), Duration::ZERO);
+        let (cursor, app, rx) = lab(here(true));
         cursor.begin();
         at(&rx);
         cursor.first_words();
@@ -454,7 +453,7 @@ mod tests {
 
     #[test]
     fn a_paste_goes_to_the_app_until_the_next_recording() {
-        let (cursor, _, rx) = lab(here(true), Duration::ZERO);
+        let (cursor, _, rx) = lab(here(true));
         cursor.phase(Phase::Recording);
         cursor.begin();
         assert_eq!(at(&rx), "moving");
@@ -483,7 +482,7 @@ mod tests {
 
     #[test]
     fn the_words_always_make_way() {
-        let (cursor, _, rx) = lab(here(true), Duration::ZERO);
+        let (cursor, _, rx) = lab(here(true));
         for round in 0..500 {
             cursor.phase(Phase::Recording);
             cursor.begin();
