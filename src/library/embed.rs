@@ -128,6 +128,19 @@ pub fn normalize(v: &mut [f32]) {
     }
 }
 
+/// The normalized sum of `vectors`, added in order into `dim` zeros. All zeros
+/// when there are no vectors.
+pub fn centroid<V: AsRef<[f32]>>(dim: usize, vectors: impl IntoIterator<Item = V>) -> Vec<f32> {
+    let mut sum = vec![0f32; dim];
+    for v in vectors {
+        for (s, x) in sum.iter_mut().zip(v.as_ref()) {
+            *s += x;
+        }
+    }
+    normalize(&mut sum);
+    sum
+}
+
 // ---- ollama on this machine ----
 
 pub struct OllamaEmbedder {
@@ -362,6 +375,13 @@ pub fn daemon_phase(daemon_socket: &std::path::Path) -> std::io::Result<Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn centroid_is_the_normalized_sum_and_zeros_without_vectors() {
+        let c = centroid(2, [vec![3.0, 0.0], vec![0.0, 4.0]]);
+        assert_eq!(c, vec![0.6, 0.8]);
+        assert_eq!(centroid(3, Vec::<Vec<f32>>::new()), vec![0.0; 3]);
+    }
 
     #[test]
     fn only_this_machine_is_a_model_host() {
