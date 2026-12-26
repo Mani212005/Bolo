@@ -101,6 +101,8 @@ struct Field {
     /// Which line the cursor is on, from 0.
     line: Option<usize>,
     font_size: Option<f64>,
+    /// Chrome or another browser built on it: they have zoom steps of their own.
+    browser: bool,
     /// How far this app's pages are zoomed, once its text has shown that.
     zoom: Option<f64>,
     ink: Option<[f64; 3]>,
@@ -165,8 +167,7 @@ fn place(field: &Field) -> Result<Spot, No> {
             None if caret.h <= size * SPACED => size,
             None => return Err(No::Unsure),
         },
-        // Its height comes rounded up to whole points: half a point too much.
-        Some(size) if field.web => size * zoom((caret.h - 0.5) / LINE / size),
+        Some(size) if field.web => size * zoom(caret.h, size, field.browser),
         Some(size) if (1.0..=TALL).contains(&(caret.h / size)) => size,
         _ if whole_line => return Err(No::Unsure),
         _ => measured,
@@ -203,7 +204,11 @@ fn place(field: &Field) -> Result<Spot, No> {
     let pitch = one_line
         .map(|b| b.h)
         .or(counted)
-        .unwrap_or(if field.web { caret.h * 1.35 } else { caret.h })
+        .unwrap_or(if field.web {
+            caret.h.min((LINE * font_size).ceil()) * 1.35
+        } else {
+            caret.h
+        })
         .max(caret.h);
 
     let rows = ((bottom - (caret.middle() - pitch / 2.0) + 2.0) / pitch).floor();
@@ -224,20 +229,28 @@ fn place(field: &Field) -> Result<Spot, No> {
     })
 }
 
-/// The zoom of a page whose text is `taller` than it says: the nearest step of
-/// Chrome or of Electron (half powers of 1.2).
-fn zoom(taller: f64) -> f64 {
-    const STEPS: [f64; 19] = [
-        0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.2, 1.25, 1.315, 1.44, 1.5, 1.577, 1.728, 1.75,
-        1.893, 2.0, 2.5, 3.0,
+/// The zoom of a page whose cursor is `height` tall in text of `size`.
+///
+/// Heights come in whole points, from the point a line begins in to the one it
+/// ends in: up to two too many. Where a point is a pixel, that depends on the
+/// line. So a height that fits a page without zoom means just that, and only
+/// for others the nearest step is taken, with half a point off.
+fn zoom(height: f64, size: f64, browser: bool) -> f64 {
+    const BROWSER: [f64; 13] = [
+        0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
     ];
+    /// Half powers of 1.2, as Electron has them.
+    const ELECTRON: [f64; 6] = [1.2, 1.315, 1.44, 1.577, 1.728, 1.893];
+    let line = LINE * size;
     // The edge of a field that scrolls can cut a point off the cursor's height.
-    if (0.92..=1.0).contains(&taller) {
+    if (line * 0.92 + 0.5..line + 2.0).contains(&height) {
         return 1.0;
     }
+    let taller = (height - 0.5) / line;
     let off = |step: &f64| (step - taller).abs();
     let nearest = |a: f64, b: f64| if off(&b) < off(&a) { b } else { a };
-    STEPS.into_iter().fold(1.0, nearest)
+    let electron = ELECTRON.into_iter().filter(|_| !browser);
+    BROWSER.into_iter().chain(electron).fold(1.0, nearest)
 }
 
 /// The cursor when there is text, or in a field that is not a web page's.
@@ -361,6 +374,9 @@ impl Finder {
         }
         let (element, windows) = self.field.as_ref().ok_or(No::Field)?;
         let mut field = read(element, windows);
+        field.browser = SLEEPERS.iter().any(|&(id, switch)| {
+            bundle_id.as_deref() == Some(id) && switch == c"AXEnhancedUserInterface"
+        });
         field.zoom = self.zoom.filter(|z| z.0 == pid).map(|z| z.1);
         let spot = place(&field)?;
         if let (true, Some(size)) = (field.web, field.font_size) {
@@ -488,6 +504,7 @@ fn read(element: &AxElement, windows: &[AxElement]) -> Field {
         child: first_child(element),
         line: number(attribute(of, c"AXInsertionPointLineNumber")),
         font_size,
+        browser: false,
         zoom: None,
         ink,
     }
@@ -1000,15 +1017,33 @@ mod tests {
             (23.0, 1.315),
             (25.0, 1.5),
         ] {
-            let found = zoom((height - 0.5) / LINE / 14.0);
+            let found = zoom(height, 14.0, false);
             assert!(
                 (found - want).abs() <= 0.061,
                 "{height}: {found}, not {want}"
             );
         }
-        // Text as it is without zoom, in fonts a little taller or lower.
-        for taller in [0.97, 1.0, 1.04] {
-            assert_eq!(zoom(taller), 1.0);
+    }
+
+    #[test]
+    fn a_screen_that_is_not_retina_does_not_change_the_size() {
+        // The second line of a page in Chrome, as measured there.
+        let second = Field {
+            browser: true,
+            by_marker: Some(r(323.0, 267.0, 0.0, 18.0)),
+            frame: r(231.0, 233.0, 580.0, 66.0),
+            view: Some(r(200.0, 92.0, 760.0, 820.0)),
+            child: Some((r(241.0, 243.0, 560.0, 46.0), true)),
+            ..t3()
+        };
+        let spot = place(&second).unwrap();
+        assert_eq!(spot.font_size, 14.0);
+        assert!((spot.pitch - 22.75).abs() < 0.5, "{}", spot.pitch);
+        // The heights that text of 14 points has there at the steps of Chrome,
+        // each also a point taller.
+        for (height, want) in [(17.0, 1.0), (19.0, 1.1), (21.0, 1.25), (24.0, 1.5)] {
+            assert_eq!(zoom(height, 14.0, true), want, "{height}");
+            assert_eq!(zoom(height + 1.0, 14.0, true), want, "{height} + 1");
         }
     }
 }
