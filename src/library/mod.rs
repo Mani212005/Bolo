@@ -166,10 +166,7 @@ pub struct Library {
 }
 
 fn unit_key(text: &str) -> [u8; 16] {
-    let d = Sha256::digest(text.as_bytes());
-    let mut k = [0u8; 16];
-    k.copy_from_slice(&d[..16]);
-    k
+    types::first_16_bytes(Sha256::new_with_prefix(text.as_bytes()))
 }
 
 fn weights_from_meta(store: &Store) -> Weights {
@@ -906,6 +903,19 @@ pub fn eval_synthetic(seed: u64) -> eval::Report {
         &gold,
         &Weights::default(),
     ))
+}
+
+#[cfg(test)]
+mod unit_key_tests {
+    /// Embedding cache keys are stored; the value comes from Python's hashlib.
+    #[test]
+    fn unit_key_is_the_first_16_bytes_of_sha256() {
+        let hex: String = super::unit_key("hello")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(hex, "2cf24dba5fb0a30e26e83b2ac5b9e29e");
+    }
 }
 
 #[cfg(test)]

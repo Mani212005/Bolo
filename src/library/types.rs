@@ -8,6 +8,15 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::fmt;
 
+/// The first 16 bytes of the SHA-256 of what `h` was fed: the width of prompt
+/// ids and embedding cache keys. Stored ids depend on it, so it never changes.
+pub fn first_16_bytes(h: Sha256) -> [u8; 16] {
+    let digest = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
 /// Stable identity of a prompt: a hash of its source, Bolo row id when present,
 /// timestamp and text. Legacy rows without ids do not depend on line numbers.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -29,10 +38,7 @@ impl PromptId {
         h.update(ts.to_le_bytes());
         h.update([0u8]);
         h.update(text.as_bytes());
-        let digest = h.finalize();
-        let mut id = [0u8; 16];
-        id.copy_from_slice(&digest[..16]);
-        PromptId(id)
+        PromptId(first_16_bytes(h))
     }
 
     /// The id of the `n`th identical row of a file, for rows that carry no Bolo id.
@@ -43,10 +49,7 @@ impl PromptId {
         let mut h = Sha256::new();
         h.update(self.0);
         h.update(n.to_le_bytes());
-        let digest = h.finalize();
-        let mut id = [0u8; 16];
-        id.copy_from_slice(&digest[..16]);
-        PromptId(id)
+        PromptId(first_16_bytes(h))
     }
 
     pub fn hex(&self) -> String {
@@ -219,6 +222,23 @@ pub fn slugify(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stored prompt ids and cache keys are these exact bytes; the values come
+    /// from Python's hashlib over the same input layout.
+    #[test]
+    fn ids_are_the_first_16_bytes_of_sha256_and_never_change() {
+        let a = PromptId::derive("src", 7, "hello");
+        assert_eq!(a.hex(), "8f7f938c795d902e61fe337e38b8603e");
+        assert_eq!(
+            PromptId::derive_with_row_id("src", Some("rec_1"), 7, "hello").hex(),
+            "9c92f95e02169ae28ff42980fffac1a0"
+        );
+        assert_eq!(a.nth_occurrence(0), a);
+        assert_eq!(
+            a.nth_occurrence(2).hex(),
+            "32aa4906fd41e7a8c1e3634202ec8d85"
+        );
+    }
 
     #[test]
     fn prompt_id_depends_on_source_time_and_text_only() {
