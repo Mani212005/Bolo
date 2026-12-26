@@ -586,7 +586,8 @@ fn read_clipboard() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         if !crate::inject::macos::pbpaste_is_shimmed() {
-            return crate::inject::restore::macos_pasteboard::get_string()
+            return crate::inject::macos::waiting_text()
+                .or_else(crate::inject::restore::macos_pasteboard::get_string)
                 .filter(|s| !s.trim().is_empty());
         }
         let out = std::process::Command::new("pbpaste").output().ok()?;
@@ -1100,7 +1101,7 @@ fn run_pipeline(
                                 reason,
                                 None,
                             ));
-                        } else if !matches!(used, "portal" | "paste" | "macos") {
+                        } else if !matches!(used, "portal" | "paste" | "macos" | "macos-sent") {
                             notify(cfg, "On clipboard - paste with Ctrl+V");
                         }
                     }
@@ -1169,6 +1170,7 @@ impl Injected {
         match self.method {
             "portal" => "typed",
             "clipboard" | "clipboard-fallback" => "copied",
+            "macos-sent" => "sent",
             _ => "pasted",
         }
     }
@@ -1186,19 +1188,26 @@ async fn inject_text(
     #[cfg(target_os = "macos")]
     {
         use crate::inject::macos::PasteOutcome;
+        let told = cfg.clone();
         let outcome = injectors
             .macos
-            .inject_into(text, images, active_app, target)
+            .inject_into(text, images, active_app, target, move || {
+                notify(
+                    &told,
+                    "Bolo could not confirm that your words arrived. If they are missing, Alt+I types them again.",
+                );
+            })
             .await?;
         if let Some(notice) = outcome.notice() {
             notify(cfg, &notice);
         }
-        let interrupted = match outcome {
-            PasteOutcome::Done => None,
-            PasteOutcome::Interrupted { reason, .. } => Some(reason.as_str()),
+        let (method, interrupted) = match outcome {
+            PasteOutcome::Done => ("macos", None),
+            PasteOutcome::Sent => ("macos-sent", None),
+            PasteOutcome::Interrupted { reason, .. } => ("macos", Some(reason.as_str())),
         };
         Ok(Injected {
-            method: "macos",
+            method,
             interrupted,
         })
     }
@@ -1674,6 +1683,7 @@ fn finalize(
                 "macos" if injected.interrupted == Some("clipboard-changed") => "Paste stopped",
                 "macos" if injected.interrupted.is_some() => "Copied - Cmd+V pastes it",
                 "macos" => "Pasted",
+                "macos-sent" => "Sent to the app",
                 _ => "On clipboard - paste with Ctrl+V",
             };
             notify_result(cfg, &format!("{head}\n{text}"));

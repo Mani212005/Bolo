@@ -103,6 +103,7 @@ func outcomeAppearance(kind: String, detail: String) -> (state: PillState, label
         switch detail {
         case "copied": return (.done, "Copied")
         case "typed": return (.done, "Typed")
+        case "sent": return (.done, "Sent")  // the app has not shown the text yet, or cannot
         default: return (.done, "Pasted")
         }
     case "no-speech": return (.error, "No speech")
@@ -1792,6 +1793,7 @@ func runSelfTest() -> Bool {
 
     // Results and the meter.
     expect(outcomeAppearance(kind: "done", detail: "copied").label == "Copied", "copied result says Copied")
+    expect(outcomeAppearance(kind: "done", detail: "sent").label == "Sent", "text nobody saw arrive is not called pasted")
     expect(outcomeAppearance(kind: "no-speech", detail: "").state == .error, "no speech is an error result")
     expect(outcomeAppearance(kind: "not-caught", detail: "") == (.error, "Try again"), "a transcript without words asks to try again")
     for detail in ["focus-changed", "window-unknown", "paste-failed"] {

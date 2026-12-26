@@ -82,10 +82,49 @@ impl ClipboardStateMachine {
             self.state = RestoreState::Restored;
         }
     }
+}
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the macOS paste loop uses it
-    pub fn record_skipped(&mut self) {
-        self.state = RestoreState::Skipped;
+/// The user's clipboard while Bolo's words take its place.
+#[derive(Debug)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only macOS says what changed the clipboard
+pub struct Waiting {
+    pub original: ClipboardSnapshot,
+    /// The change count of Bolo's words.
+    pub words: Option<i64>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl Waiting {
+    /// What the user copied last. A dictation right after another finds the
+    /// first one's words on the clipboard; those are not the user's.
+    pub fn users(
+        waiting: &mut Option<Self>,
+        count: Option<i64>,
+        snapshot: impl FnOnce() -> Option<ClipboardSnapshot>,
+    ) -> Option<ClipboardSnapshot> {
+        match waiting.take() {
+            Some(it) if count.is_some() && it.words == count => Some(it.original),
+            _ => snapshot(),
+        }
+    }
+
+    /// The wait for the words with change count `words` is over: what to put
+    /// back, unless a later dictation or the user has taken the clipboard.
+    pub fn finish(
+        waiting: &mut Option<Self>,
+        words: Option<i64>,
+        count: Option<i64>,
+    ) -> Option<ClipboardSnapshot> {
+        let ours = waiting.take_if(|it| it.words == words)?;
+        (count.is_some() && words == count).then_some(ours.original)
+    }
+
+    /// The text the user copied, if it is waiting.
+    pub fn text(&self, count: Option<i64>) -> Option<String> {
+        let ours = count.is_some() && self.words == count;
+        let text = |item: &&ClipboardItem| item.mime_type == "public.utf8-plain-text";
+        let item = self.original.items.iter().find(text).filter(|_| ours)?;
+        String::from_utf8(item.data.clone()).ok()
     }
 }
 
@@ -807,6 +846,48 @@ pub mod linux_clipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dictation_right_after_another_gives_back_the_users_own_copy() {
+        let copy = |text: &str| ClipboardSnapshot {
+            items: vec![ClipboardItem {
+                mime_type: "public.utf8-plain-text".into(),
+                data: text.into(),
+            }],
+            change_count: None,
+        };
+        let pasted = |words| Waiting {
+            original: copy("mine"),
+            words: Some(words),
+        };
+        let unasked = || panic!("the clipboard holds the first dictation");
+
+        // The second dictation comes before the first has given it back.
+        let mut waiting = Some(pasted(5));
+        let original = Waiting::users(&mut waiting, Some(5), unasked).unwrap();
+        assert_eq!(original, copy("mine"));
+        waiting = Some(Waiting {
+            original,
+            words: Some(6),
+        });
+        assert_eq!(Waiting::finish(&mut waiting, Some(5), Some(6)), None);
+        assert_eq!(
+            Waiting::finish(&mut waiting, Some(6), Some(6)),
+            Some(copy("mine"))
+        );
+        assert!(waiting.is_none());
+
+        // The user copies something meanwhile: that stays, and is the one to
+        // give back after the next dictation.
+        let mut waiting = Some(pasted(5));
+        assert_eq!(waiting.as_ref().unwrap().text(Some(5)).unwrap(), "mine");
+        assert_eq!(waiting.as_ref().unwrap().text(Some(7)), None);
+        assert_eq!(Waiting::finish(&mut waiting, Some(5), Some(7)), None);
+        assert!(waiting.is_none());
+        let mut waiting = Some(pasted(5));
+        let new = Waiting::users(&mut waiting, Some(7), || Some(copy("new")));
+        assert_eq!(new, Some(copy("new")));
+    }
 
     #[test]
     fn test_clipboard_state_machine_flow() {

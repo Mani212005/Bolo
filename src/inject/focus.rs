@@ -212,7 +212,9 @@ fn note(front: i32, asked: Instant) -> Option<Seen<AxElement>> {
 }
 
 /// Asks on its own thread, so an app that is slow to answer holds up nothing.
-fn ask<T: Send + 'static>(question: impl FnOnce() -> Option<T> + Send + 'static) -> Receiver<T> {
+pub(super) fn ask<T: Send + 'static>(
+    question: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Receiver<T> {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
         .name("bolo-focus".into())
@@ -232,7 +234,7 @@ pub(super) fn run_first() {
     unsafe { pthread_set_qos_class_self_np(USER_INTERACTIVE, 0) };
 }
 
-fn answer<T>(rx: &Receiver<T>, deadline: Instant) -> Option<T> {
+pub(super) fn answer<T>(rx: &Receiver<T>, deadline: Instant) -> Option<T> {
     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .ok()
 }
