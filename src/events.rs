@@ -344,7 +344,7 @@ mod tests {
     /// A pill that draws, on every platform (the Linux default is hidden).
     fn pill() -> PillConfig {
         PillConfig {
-            style: crate::config::PillStyle::Small,
+            style: PillStyle::Small,
             show_when_idle: true,
             live_words: true,
         }
@@ -509,7 +509,6 @@ mod tests {
 
     #[test]
     fn config_event_and_hello_follow_the_live_pill_settings() {
-        use crate::config::PillStyle;
         let large = PillConfig {
             style: PillStyle::Large,
             show_when_idle: false,
