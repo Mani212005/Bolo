@@ -451,6 +451,30 @@ mod tests {
     }
 
     #[test]
+    fn auto_context_policy_saves_both_images_privately_in_a_new_session_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp_dir = make_test_temp_dir("auto_context");
+        let session_dir = temp_dir.join("session_1");
+        assert!(!session_dir.exists());
+        let crop_path = session_dir.join("context-1.png");
+        let shot = shot::Shot {
+            crop: image::RgbImage::from_pixel(8, 6, image::Rgb([1, 2, 3])),
+            context: Some(image::RgbImage::from_pixel(16, 12, image::Rgb([4, 5, 6]))),
+            region_fraction: 0.25,
+        };
+        let captured = save_shot(&shot, &crop_path, shot::ContextPolicy::Auto).unwrap();
+        let context_path = captured.context.expect("context image");
+        assert_eq!(context_path, context_image_path(&crop_path));
+        for (path, dims) in [(&crop_path, (8, 6)), (&context_path, (16, 12))] {
+            assert_eq!(path.parent(), Some(session_dir.as_path()));
+            assert_eq!(image::open(path).unwrap().to_rgb8().dimensions(), dims);
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+        }
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
     fn test_delivered_images_add_context_only_when_wanted() {
         use shot::ContextPolicy;
         let crop1 = PathBuf::from("/s/context-1.png");

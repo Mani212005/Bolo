@@ -560,23 +560,8 @@ fn draw_outline(img: &mut RgbImage, x0: i64, y0: i64, x1: i64, y1: i64, t: i64) 
 pub fn encode_png(img: &RgbImage, path: &Path) -> Result<()> {
     use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
     use image::{ExtendedColorType, ImageEncoder};
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
-    let encoder = PngEncoder::new_with_quality(
-        std::io::BufWriter::new(file),
-        CompressionType::Default,
-        PngFilter::Adaptive,
-    );
-    encoder
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Default, PngFilter::Adaptive)
         .write_image(
             img.as_raw(),
             img.width(),
@@ -584,7 +569,8 @@ pub fn encode_png(img: &RgbImage, path: &Path) -> Result<()> {
             ExtendedColorType::Rgb8,
         )
         .with_context(|| format!("encoding {}", path.display()))?;
-    Ok(())
+    crate::userdata::write_private_file(path, &png)
+        .with_context(|| format!("creating {}", path.display()))
 }
 
 /// Finds where `needle` sits in `haystack`, pixel for pixel.
@@ -1062,6 +1048,56 @@ mod tests {
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn png_bytes_match_the_earlier_writer() {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("bolo_shot_golden_{}", std::process::id()));
+        let path = dir.join("crop.png");
+        encode_png(&fixture_frame(97, 41), &path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        // Taken by running encode_png as it was at e345023 (before it wrote
+        // through userdata::write_private_file) on this same image.
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&bytes)),
+            "6db4d32143f6623f6325fe6c49797d0415a16745bdbd4939f1b36496f99a095e"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn png_over_a_world_readable_file_is_owner_only_with_the_new_image() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("bolo_shot_overwrite_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("crop.png");
+        std::fs::write(&path, b"old contents").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let img = fixture_frame(20, 10);
+        encode_png(&img, &path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(image::open(&path).unwrap().to_rgb8(), img);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn png_that_cannot_be_written_names_the_path() {
+        let dir = std::env::temp_dir().join(format!("bolo_shot_blocked_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("not_a_dir");
+        std::fs::write(&blocker, b"").unwrap();
+        let path = blocker.join("crop.png");
+        let err = encode_png(&fixture_frame(4, 4), &path).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(&format!("creating {}", path.display())),
+            "{message}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
