@@ -736,7 +736,8 @@ def test_guards(lab):
         press = os.path.join(lab.dir, "press")
         subprocess.run(["clang", "-x", "c", "-", "-framework", "ApplicationServices", "-o", press], check=True, text=True,
                        input="#include <ApplicationServices/ApplicationServices.h>\nint main(void) { for (int d = 1; d >= 0; d--) {"
-                       "CGEventRef e = CGEventCreateKeyboardEvent(0, 0, d); CGEventPost(kCGHIDEventTap, e); usleep(20000); } }")
+                       "CGEventRef e = CGEventCreateKeyboardEvent(0, 0, d); CGEventSetFlags(e, 0);"  # an "a", also with Caps Lock on
+                       " CGEventPost(kCGHIDEventTap, e); usleep(20000); } }")
         for allowed, want in ((first, ""), (second, "a")):
             env = dict(os.environ, DYLD_INSERT_LIBRARIES=lab.only_here, BOLO_E2E_PIDS=str(allowed.proc.pid))
             subprocess.run([press], env=env, stderr=subprocess.DEVNULL)
