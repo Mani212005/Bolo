@@ -730,15 +730,7 @@ impl Engine {
     fn segment_embedding(&self, pi: usize, seg: &Segment) -> Vec<f32> {
         let p = &self.corpus.prompts[pi];
         let (a, b) = seg.unit_range;
-        let dim = p.emb[a].len();
-        let mut v = vec![0f32; dim];
-        for unit in &p.emb[a..=b] {
-            for (x, y) in v.iter_mut().zip(unit) {
-                *x += y;
-            }
-        }
-        super::embed::normalize(&mut v);
-        v
+        super::embed::centroid(p.emb[a].len(), &p.emb[a..=b])
     }
 
     fn name_hint(&self, items: &[ReviewItem]) -> String {

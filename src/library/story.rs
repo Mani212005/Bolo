@@ -267,13 +267,12 @@ impl Engine {
             return Vec::new();
         }
         let dim = self.corpus.prompts[cands[0].0].emb[cands[0].1].len();
-        let mut centroid = vec![0f32; dim];
-        for &(pi, ui) in &cands {
-            for (c, x) in centroid.iter_mut().zip(&self.corpus.prompts[pi].emb[ui]) {
-                *c += x;
-            }
-        }
-        super::embed::normalize(&mut centroid);
+        let centroid = super::embed::centroid(
+            dim,
+            cands
+                .iter()
+                .map(|&(pi, ui)| &self.corpus.prompts[pi].emb[ui]),
+        );
         let mut scored: Vec<Cand> = cands
             .iter()
             .map(|&(pi, ui)| {

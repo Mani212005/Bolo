@@ -330,13 +330,7 @@ impl Engine {
             vectors.push(centroid);
         }
 
-        let mut baseline = vec![0.0; hash.dim];
-        for chapter in vectors.iter().take(2) {
-            for (sum, x) in baseline.iter_mut().zip(chapter) {
-                *sum += x;
-            }
-        }
-        normalize(&mut baseline);
+        let baseline = super::embed::centroid(hash.dim, vectors.iter().take(2));
         let mut last = None;
         let drift = story
             .chapters
