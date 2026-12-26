@@ -58,12 +58,6 @@ pub fn build_set_image_applescript(path: &Path) -> String {
 
 pub use super::format_image_paths_for_cli;
 
-/// Selects the last captured screenshot image from a session image list.
-#[allow(dead_code)]
-pub fn select_last_session_image(images: &[PathBuf]) -> Option<&Path> {
-    images.last().map(|p| p.as_path())
-}
-
 /// Checks whether the frontmost application is a terminal emulator or CLI prompt.
 pub fn is_terminal_app(bundle_id: Option<&str>, app_name: Option<&str>) -> bool {
     // Terminals whose ids hold none of the words checked below.
@@ -984,31 +978,6 @@ mod tests {
         assert_eq!(
             format_image_paths_for_cli(&multiple),
             "\"/tmp/session_1/context-1.png\" \"/tmp/session_1/context-2.png\""
-        );
-    }
-
-    #[test]
-    fn test_select_last_session_image_selection() {
-        // Case 1: No images captured
-        let empty_images: Vec<PathBuf> = Vec::new();
-        assert_eq!(select_last_session_image(&empty_images), None);
-
-        // Case 2: Single image captured
-        let single_image = vec![PathBuf::from("/tmp/session_1/context-1.png")];
-        assert_eq!(
-            select_last_session_image(&single_image),
-            Some(Path::new("/tmp/session_1/context-1.png"))
-        );
-
-        // Case 3: Multiple images captured
-        let multiple_images = vec![
-            PathBuf::from("/tmp/session_1/context-1.png"),
-            PathBuf::from("/tmp/session_1/context-2.png"),
-            PathBuf::from("/tmp/session_1/context-3.png"),
-        ];
-        assert_eq!(
-            select_last_session_image(&multiple_images),
-            Some(Path::new("/tmp/session_1/context-3.png"))
         );
     }
 
