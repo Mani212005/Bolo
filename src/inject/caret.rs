@@ -384,7 +384,7 @@ impl Finder {
     }
 }
 
-fn is_text(element: &AxElement) -> bool {
+pub(super) fn is_text(element: &AxElement) -> bool {
     let role = string(element, c"AXRole").unwrap_or_default();
     matches!(
         role.as_str(),
@@ -529,7 +529,7 @@ fn first_child(element: &AxElement) -> Option<(Rect, bool)> {
     None
 }
 
-fn element_ref(element: &AxElement) -> CfRef {
+pub(super) fn element_ref(element: &AxElement) -> CfRef {
     element.0 .0
 }
 
@@ -540,14 +540,14 @@ impl AxElement {
     }
 }
 
-fn attribute(of: CfRef, name: &CStr) -> Option<Cf> {
+pub(super) fn attribute(of: CfRef, name: &CStr) -> Option<Cf> {
     let name = Cf::string(name)?;
     let mut value: CfRef = std::ptr::null();
     unsafe { AXUIElementCopyAttributeValue(of, name.0, &mut value) };
     Cf::new(value)
 }
 
-fn ask(of: CfRef, question: &CStr, about: &Cf) -> Option<Cf> {
+pub(super) fn ask(of: CfRef, question: &CStr, about: &Cf) -> Option<Cf> {
     let question = Cf::string(question)?;
     let mut value: CfRef = std::ptr::null();
     unsafe { AXUIElementCopyParameterizedAttributeValue(of, question.0, about.0, &mut value) };
@@ -560,11 +560,11 @@ fn set(app: &Cf, name: &CStr, value: CfRef) {
     }
 }
 
-fn string(element: &AxElement, name: &CStr) -> Option<String> {
+pub(super) fn string(element: &AxElement, name: &CStr) -> Option<String> {
     string_of(&attribute(element_ref(element), name)?)
 }
 
-fn string_of(value: &Cf) -> Option<String> {
+pub(super) fn string_of(value: &Cf) -> Option<String> {
     const UTF8: u32 = 0x0800_0100;
     // SAFETY: checked to be a string; the buffer is as long as is said.
     unsafe {
@@ -581,7 +581,7 @@ fn string_of(value: &Cf) -> Option<String> {
     }
 }
 
-fn number(value: Option<Cf>) -> Option<usize> {
+pub(super) fn number(value: Option<Cf>) -> Option<usize> {
     number_of(value?.0).map(|n| n as usize)
 }
 
@@ -616,12 +616,12 @@ fn rect(value: Option<Cf>) -> Option<Rect> {
     unpack(&value?, AX_RECT)
 }
 
-fn range_of(value: &Cf) -> Option<(usize, usize)> {
+pub(super) fn range_of(value: &Cf) -> Option<(usize, usize)> {
     let [at, count]: [isize; 2] = unpack(value, AX_RANGE)?;
     Some((at.try_into().ok()?, count.try_into().ok()?))
 }
 
-fn range(at: usize, count: usize) -> Option<Cf> {
+pub(super) fn range(at: usize, count: usize) -> Option<Cf> {
     let range = [at as isize, count as isize];
     Cf::new(unsafe { AXValueCreate(AX_RANGE, range.as_ptr().cast()) })
 }

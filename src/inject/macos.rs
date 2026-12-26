@@ -1,4 +1,5 @@
 use super::focus::{self, Focus, FocusCheck};
+use super::landed::{Arrival, Landing};
 use super::split::split_for_terminal;
 use super::{restore, TextInjector};
 use crate::config::{InjectConfig, TerminalPasteConfig};
@@ -6,7 +7,7 @@ use anyhow::Context;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// Returns true when `tool` resolves on `PATH` to a non-system executable
@@ -322,7 +323,10 @@ pub const ACCESSIBILITY_FIX: &str = "open System Settings > Privacy & Security >
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PasteOutcome {
+    /// The words are in the field.
     Done,
+    /// Cmd+V was pressed, but the app has not shown the words yet or cannot.
+    Sent,
     Interrupted {
         pasted: usize,
         total: usize,
@@ -334,7 +338,7 @@ impl PasteOutcome {
     /// The notification text for an interrupted paste.
     pub fn notice(&self) -> Option<String> {
         match self {
-            PasteOutcome::Done => None,
+            PasteOutcome::Done | PasteOutcome::Sent => None,
             PasteOutcome::Interrupted {
                 pasted,
                 total,
@@ -385,23 +389,27 @@ impl MacOsTextInjector {
         text: &str,
         images: &[PathBuf],
     ) -> anyhow::Result<PasteOutcome> {
-        self.inject_into(text, images, None, Focus::now()).await
+        self.inject_into(text, images, None, Focus::now(), || {})
+            .await
     }
 
     /// Pastes `text` and `images` into `target` only. When the keyboard has
     /// moved on, or `target` is `None` because it could not be identified, the
-    /// text is left on the clipboard instead.
+    /// text is left on the clipboard instead. `missing` is called, later and on
+    /// another thread, when the field stays as it was.
     pub async fn inject_into(
         &mut self,
         text: &str,
         images: &[PathBuf],
         active_app: Option<&crate::vocab::ActiveApp>,
         target: Option<Focus>,
+        missing: impl FnOnce() + Send + 'static,
     ) -> anyhow::Result<PasteOutcome> {
         let text = text.to_owned();
         let images = images.to_vec();
-        let restore_clipboard = self.restore_clipboard;
-        let restore_delay_ms = self.restore_delay_ms;
+        let restore_after = self
+            .restore_clipboard
+            .then(|| Duration::from_millis(self.restore_delay_ms));
         let terminal = self.terminal.clone();
         let predetected_app = active_app.map(|a| (a.bundle_id.clone(), a.name.clone()));
 
@@ -409,11 +417,11 @@ impl MacOsTextInjector {
             inject_macos_blocking_with_app(
                 &text,
                 &images,
-                restore_clipboard,
-                restore_delay_ms,
+                restore_after,
                 &terminal,
                 predetected_app,
                 target,
+                missing,
             )
         })
         .await?
@@ -610,11 +618,11 @@ pub fn inject_macos_blocking(
     inject_macos_blocking_with_app(
         text,
         images,
-        restore_clipboard,
-        restore_delay_ms,
+        restore_clipboard.then(|| Duration::from_millis(restore_delay_ms)),
         terminal_cfg,
         None,
         Focus::now(),
+        || {},
     )
 }
 
@@ -634,9 +642,53 @@ trait Desktop {
     fn settle(&mut self);
 }
 
+/// How long a result waits for the words to show in the field, so that it can
+/// say so. The next dictation cannot start before.
+const SHOWN: Duration = Duration::from_millis(300);
+/// How long the words stay on the clipboard for an app that does not say what
+/// it does with them.
+const UNSEEN: Duration = Duration::from_secs(3);
+/// How long they stay for an app whose field has not changed at all: it has
+/// not come to Cmd+V yet.
+const NOT_YET: Duration = Duration::from_secs(10);
+
+/// The user's clipboard, while a dictation is on it.
+static WAITING: Mutex<Option<restore::Waiting>> = Mutex::new(None);
+
+/// The text the user copied last, also while Bolo's words are on the clipboard.
+pub fn users_text() -> Option<String> {
+    restore::Waiting::text(
+        &WAITING.lock().unwrap(),
+        restore::get_clipboard_change_count(),
+        restore::macos_pasteboard::get_string,
+    )
+}
+
+/// Bolo is about to end: nobody is left to give the user's clipboard back later.
+pub fn give_clipboard_back() {
+    let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(words) = waiting.as_ref().map(|it| it.words) {
+        give_back(&mut waiting, words);
+    }
+}
+
+/// Gives the user's clipboard back if the words with this change count are
+/// still on it.
+fn give_back(waiting: &mut Option<restore::Waiting>, words: Option<i64>) {
+    let count = restore::get_clipboard_change_count();
+    if let Some(original) = restore::Waiting::finish(waiting, words, count) {
+        restore::restore_clipboard(&original);
+    }
+}
+
 struct Mac {
     target: Option<Focus>,
     settle: Duration,
+    is_terminal: bool,
+    /// The user's clipboard, when it is to be given back.
+    original: Option<restore::ClipboardSnapshot>,
+    /// The last paste, when it is one a field can show.
+    landing: Option<Landing>,
 }
 
 impl Desktop for Mac {
@@ -660,6 +712,10 @@ impl Desktop for Mac {
     }
 
     fn write(&mut self, paste: &Paste) -> anyhow::Result<()> {
+        self.landing = match paste {
+            Paste::Text(text) if !*OSASCRIPT_SHIMMED => Some(Landing::expect(text)),
+            _ => None,
+        };
         match paste {
             Paste::Text(s) => copy_text(s),
             Paste::ImagePath { text, path } => {
@@ -675,7 +731,14 @@ impl Desktop for Mac {
                 );
                 copy_image(path)
             }
+        }?;
+        if let Some(original) = &self.original {
+            *WAITING.lock().unwrap() = Some(restore::Waiting {
+                original: original.clone(),
+                words: restore::get_clipboard_change_count(),
+            });
         }
+        Ok(())
     }
 
     fn press_cmd_v(&mut self) -> anyhow::Result<()> {
@@ -684,6 +747,10 @@ impl Desktop for Mac {
 
     fn settle(&mut self) {
         std::thread::sleep(self.settle);
+        // A terminal's field says little about what is typed in it.
+        if let Some(landing) = self.landing.as_ref().filter(|_| !self.is_terminal) {
+            landing.wait(UNSEEN);
+        }
     }
 }
 
@@ -779,11 +846,11 @@ fn whole_paste(text: &str, images: &[PathBuf], target: Target) -> Option<Paste> 
 fn inject_macos_blocking_with_app(
     text: &str,
     images: &[PathBuf],
-    restore_clipboard: bool,
-    restore_delay_ms: u64,
+    restore_after: Option<Duration>,
     terminal_cfg: &TerminalPasteConfig,
     predetected_app: Option<(Option<String>, Option<String>)>,
     focus: Option<Focus>,
+    missing: impl FnOnce() + Send + 'static,
 ) -> anyhow::Result<PasteOutcome> {
     let (bundle_id, app_name) = predetected_app.unwrap_or_else(detect_frontmost_app_info);
     let is_terminal = is_terminal_target(bundle_id.as_deref(), app_name.as_deref(), terminal_cfg);
@@ -799,19 +866,28 @@ fn inject_macos_blocking_with_app(
     }
 
     let mut sm = restore::ClipboardStateMachine::new();
-    if restore_clipboard {
-        sm.record_snapshot(restore::snapshot_clipboard());
+    if restore_after.is_some() {
+        let waiting = WAITING.lock().unwrap();
+        sm.record_snapshot(restore::Waiting::users(
+            &waiting,
+            restore::get_clipboard_change_count(),
+            restore::snapshot_clipboard,
+        ));
     }
     let settle = Duration::from_millis(if is_terminal {
         terminal_cfg.settle_ms
     } else {
         100
     });
-    let outcome = deliver(
-        &mut Mac {
-            target: focus,
-            settle,
-        },
+    let mut mac = Mac {
+        target: focus,
+        settle,
+        is_terminal,
+        original: sm.snapshot().cloned(),
+        landing: None,
+    };
+    let mut outcome = deliver(
+        &mut mac,
         &pastes,
         whole_paste(text, images, target).as_ref(),
         &mut sm,
@@ -824,32 +900,67 @@ fn inject_macos_blocking_with_app(
         pastes.len(),
         settle.as_millis(),
         match &outcome {
-            PasteOutcome::Done => "done".to_string(),
+            PasteOutcome::Done | PasteOutcome::Sent => "done".to_string(),
             PasteOutcome::Interrupted { pasted, reason, .. } =>
                 format!("interrupted({reason:?}) after {pasted}"),
         }
     );
 
-    // Restore the original clipboard asynchronously after the target app reads
-    // the paste, unless the user (or another dictation) changed the clipboard.
     // After an interrupted paste the clipboard holds what the user needs next.
-    if restore_clipboard
-        && outcome == PasteOutcome::Done
-        && matches!(sm.state(), restore::RestoreState::Pasted { .. })
-    {
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(restore_delay_ms));
-            let curr_cc = restore::get_clipboard_change_count();
-            if sm.should_restore(curr_cc) {
-                if let Some(snap) = sm.snapshot() {
-                    restore::restore_clipboard(snap);
-                    sm.record_restored();
-                }
-            } else {
-                sm.record_skipped();
-            }
-        });
+    if outcome != PasteOutcome::Done {
+        *WAITING.lock().unwrap() = None;
+        return Ok(outcome);
     }
+    let words = match (sm.state(), sm.snapshot()) {
+        (
+            restore::RestoreState::Pasted {
+                expected_change_count,
+            },
+            Some(_),
+        ) => Some(expected_change_count),
+        _ => None,
+    };
+    let landing = mac.landing;
+    let seen = landing.as_ref().is_some_and(|it| it.wait(SHOWN));
+    if !seen && !*OSASCRIPT_SHIMMED {
+        outcome = PasteOutcome::Sent;
+    }
+
+    // The user's clipboard comes back once the app has read the words, unless
+    // the user or another dictation has changed it. Nobody waits for that.
+    let least = restore_after.unwrap_or_default();
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        if !seen {
+            let arrival = landing.map_or(Arrival::Unknown, |landing| loop {
+                let arrival = landing.look();
+                let limit = match arrival {
+                    Arrival::Seen => Duration::ZERO,
+                    Arrival::Missing if !is_terminal => NOT_YET,
+                    _ => UNSEEN,
+                };
+                if started.elapsed() >= limit {
+                    break arrival;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            });
+            eprintln!(
+                "[inject] after {} ms: {arrival:?}",
+                started.elapsed().as_millis()
+            );
+            if arrival == Arrival::Missing && !is_terminal {
+                missing();
+            }
+            let limit = match arrival {
+                Arrival::Unknown if !*OSASCRIPT_SHIMMED => UNSEEN.max(least),
+                _ => least,
+            };
+            std::thread::sleep(limit.saturating_sub(started.elapsed()));
+        }
+        if let Some(words) = words {
+            give_back(&mut WAITING.lock().unwrap(), words);
+        }
+    });
 
     Ok(outcome)
 }
@@ -1585,7 +1696,7 @@ mod tests {
         assert!(res.is_ok(), "Injection with image failed: {:?}", res);
 
         // Sleep slightly to let the restore thread complete
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(UNSEEN + Duration::from_millis(500));
 
         // Read clipboard via pbpaste and verify initial content was restored
         let output = Command::new("pbpaste").output().expect("pbpaste");
@@ -1649,7 +1760,7 @@ mod tests {
             res
         );
 
-        std::thread::sleep(Duration::from_millis(150));
+        std::thread::sleep(UNSEEN + Duration::from_millis(500));
 
         let output = Command::new("pbpaste").output().expect("pbpaste");
         let pasted = String::from_utf8_lossy(&output.stdout);
