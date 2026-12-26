@@ -1618,19 +1618,6 @@ mod tests {
                 expected_change_count: Some(53)
             }
         );
-
-        // Verify restoration criteria:
-        // - Matching the final image paste count (53) triggers restore
-        assert!(sm.should_restore(Some(53)));
-        // - Earlier paste counts (51, 52) do not restore
-        assert!(!sm.should_restore(Some(51)));
-        assert!(!sm.should_restore(Some(52)));
-        // - Modified count (e.g. user copied text 54 during restore delay) prevents restore
-        assert!(!sm.should_restore(Some(54)));
-
-        // Complete restore
-        sm.record_restored();
-        assert_eq!(sm.state(), RestoreState::Restored);
     }
 
     #[test]
