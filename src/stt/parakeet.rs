@@ -10,6 +10,7 @@
 mod model;
 
 use crate::config::PIPELINE_SAMPLE_RATE;
+use crate::sound_alike::Term;
 use crate::stt::{has_words, SttProvider, Transcript};
 use anyhow::Context;
 use crossbeam_channel::Sender;
@@ -73,6 +74,7 @@ pub struct Parakeet {
 }
 
 struct Shared {
+    vocabulary: Vocabulary,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -134,28 +136,43 @@ struct Token(String, f64, f64, f64);
 /// A message to the helper: see src/stt/parakeet/main.swift.
 fn message(op: &str, id: u32, samples: &[i16]) -> Vec<u8> {
     let bytes = samples.len() * 2;
-    let mut message = format!("{{\"op\":\"{op}\",\"id\":{id},\"bytes\":{bytes}}}\n").into_bytes();
+    let mut message = line(serde_json::json!({ "op": op, "id": id, "bytes": bytes }));
     message.reserve(bytes);
     message.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
     message
 }
 
+/// The first message of a recording: the words that the user cares about.
+fn begin(id: u32, vocabulary: &[Term]) -> Vec<u8> {
+    let words: Vec<_> = vocabulary.iter().map(|term| &term.word).collect();
+    line(serde_json::json!({ "op": "begin", "id": id, "bytes": 0, "words": words }))
+}
+
+fn line(message: serde_json::Value) -> Vec<u8> {
+    let mut line = message.to_string().into_bytes();
+    line.push(b'\n');
+    line
+}
+
+type Vocabulary = fn() -> Vec<Term>;
+
 impl Parakeet {
     /// Starts the helper in the background, after downloading its model if
-    /// that is not there yet.
-    pub fn start() -> Self {
+    /// that is not there yet. `vocabulary` is asked at every recording.
+    pub fn start(vocabulary: Vocabulary) -> Self {
         match locate() {
-            Ok(helper) => Self::keep(helper, ensure_model),
+            Ok(helper) => Self::keep(helper, ensure_model, vocabulary),
             Err(why) => {
                 eprintln!("[parakeet] {why}");
-                Self::new(Status::Unavailable(why))
+                Self::new(Status::Unavailable(why), vocabulary)
             }
         }
     }
 
-    fn new(status: Status) -> Self {
+    fn new(status: Status, vocabulary: Vocabulary) -> Self {
         Self {
             shared: Arc::new(Shared {
+                vocabulary,
                 state: Mutex::new(State {
                     status,
                     helper: None,
@@ -170,8 +187,9 @@ impl Parakeet {
     fn keep(
         helper: PathBuf,
         model: impl Fn(bool, &dyn Fn(u64)) -> anyhow::Result<PathBuf> + Send + 'static,
+        vocabulary: Vocabulary,
     ) -> Self {
-        let parakeet = Self::new(Status::Loading);
+        let parakeet = Self::new(Status::Loading, vocabulary);
         let keeper = parakeet.clone();
         std::thread::spawn(move || loop {
             // It never got as far as a text twice: the model may be damaged.
@@ -293,6 +311,7 @@ impl Parakeet {
         let mut state = self.state();
         let messages = state.helper.as_ref()?.messages.clone();
         state.last_id += 1;
+        let _ = messages.send(begin(state.last_id, &(self.shared.vocabulary)()));
         Some(Recording {
             parakeet: self.clone(),
             messages,
@@ -437,18 +456,25 @@ impl Heard {
 }
 
 impl Answer {
-    /// The place for anything that needs the token times, such as full stops at
-    /// long pauses or the user's own words.
+    /// The place for what only Parakeet's text needs, with its token times.
     fn into_transcript(self, latency_ms: u128) -> Transcript {
         Transcript {
             raw_json: serde_json::json!({ "model": "parakeet-tdt-0.6b-v3", "heard": self })
                 .to_string(),
-            text: self.text,
+            text: finished(self.text),
             latency_ms,
             skipped_audio: false,
             may_lack_words: false,
         }
     }
+}
+
+/// Parakeet often forgets the full stop at the very end.
+fn finished(mut text: String) -> String {
+    if text.ends_with(char::is_alphanumeric) {
+        text.push('.');
+    }
+    text
 }
 
 /// The helper next to the running `bolo`, or why there is none.
@@ -482,6 +508,20 @@ mod tests {
         )
     }
 
+    fn words() -> Vec<Term> {
+        vec![Term::parse("Korvela = Corvella")]
+    }
+
+    /// The first message of recording `id` in a lab.
+    fn first(id: u32) -> Vec<u8> {
+        begin(id, &words())
+    }
+
+    /// How long the messages are for a recording that is sent at the stop.
+    fn all_at_once(id: u32, samples: &[i16]) -> usize {
+        first(id).len() + message("finish", id, samples).len()
+    }
+
     /// Parakeet with a shell script as its helper, and Whisper with answers.
     struct Lab {
         dir: PathBuf,
@@ -509,7 +549,7 @@ mod tests {
             ));
             Self {
                 stt: ParakeetStt {
-                    parakeet: Parakeet::keep(helper, move |_, _| Ok(model.clone())),
+                    parakeet: Parakeet::keep(helper, move |_, _| Ok(model.clone()), words),
                     whisper: Arc::clone(&whisper) as _,
                 },
                 dir,
@@ -563,6 +603,7 @@ mod tests {
     #[test]
     fn the_helper_hears_the_words_while_they_are_spoken_and_the_rest_at_the_stop() {
         let expected = [
+            first(1),
             message("audio", 1, &[7; 512]),
             message("audio", 1, &[8; 512]),
             message("finish", 1, &[9; 100]),
@@ -580,6 +621,7 @@ mod tests {
         let all = [vec![7; 512], vec![8; 512], vec![9; 100]].concat();
         assert_eq!(lab.stop(Some(recording), &all), "Hello there.");
         assert_eq!(std::fs::read(lab.dir.join("heard")).unwrap(), expected);
+        assert!(first(1).ends_with(b"\"words\":[\"Korvela\"]}\n"));
         assert_eq!(lab.whisper_calls(), 0);
         assert_eq!(lab.stt.parakeet.note(), "Parakeet is ready.");
     }
@@ -593,7 +635,7 @@ mod tests {
 
     #[test]
     fn a_dictation_that_began_too_early_is_heard_whole() {
-        let whole = message("finish", 1, &[7; 700]);
+        let whole = [first(1), message("finish", 1, &[7; 700])].concat();
         let script = format!(
             "until [ -e go ]; do sleep 0.02; done; {READY}; head -c {} > heard; {}; exec cat > /dev/null",
             whole.len(),
@@ -613,7 +655,13 @@ mod tests {
         let script = format!(
             "{READY}; if [ $(wc -l < starts) -eq 1 ]; then head -c 100 > heard; exit 1; fi; \
              head -c {} > heard; {}; exec cat > /dev/null",
-            message("audio", 2, &[7; 512]).len() + message("finish", 2, &[]).len(),
+            [
+                first(2),
+                message("audio", 2, &[7; 512]),
+                message("finish", 2, &[])
+            ]
+            .concat()
+            .len(),
             heard(2, "From the new one.")
         );
         let lab = Lab::new("dies", &script, &["From Whisper."]).ready();
@@ -630,7 +678,7 @@ mod tests {
 
     #[test]
     fn whisper_steps_in_when_the_helper_dies_while_it_transcribes() {
-        let bytes = message("finish", 1, &[7; 512]).len();
+        let bytes = all_at_once(1, &[7; 512]);
         let script = format!("{READY}; head -c {bytes} > heard; exit 1");
         let lab = Lab::new("dies-late", &script, &["From Whisper."]).ready();
         let start = Instant::now();
@@ -671,7 +719,7 @@ mod tests {
             ("comma", heard(1, ",")),
             ("failed", failed),
         ] {
-            let bytes = message("finish", 1, &[7; 512]).len();
+            let bytes = all_at_once(1, &[7; 512]);
             let script =
                 format!("{READY}; head -c {bytes} > heard; {answer}; exec cat > /dev/null");
             let lab = Lab::new(name, &script, &["From Whisper."]).ready();
@@ -686,7 +734,7 @@ mod tests {
 
     #[test]
     fn a_line_without_sense_is_ignored_and_never_logged_as_words() {
-        let bytes = message("finish", 1, &[7; 512]).len();
+        let bytes = all_at_once(1, &[7; 512]);
         let script = format!(
             "{READY}; head -c {bytes} > heard; echo '{{\"heard\":'; {}; {}; exec cat > /dev/null",
             heard(9, "Somebody else said this."),
@@ -699,10 +747,16 @@ mod tests {
     #[test]
     fn two_dictations_right_after_each_other_keep_their_own_words() {
         // The second starts, and stops, before the first has its text.
-        let bytes = message("audio", 1, &[7; 512]).len()
-            + message("finish", 1, &[]).len()
-            + message("audio", 2, &[8; 512]).len()
-            + message("finish", 2, &[]).len();
+        let sent = |id| {
+            [
+                first(id),
+                message("audio", id, &[7; 512]),
+                message("finish", id, &[]),
+            ]
+            .concat()
+            .len()
+        };
+        let bytes = sent(1) + sent(2);
         let script = format!(
             "{READY}; head -c {bytes} > heard; {}; {}; exec cat > /dev/null",
             heard(2, "Second."),
@@ -722,7 +776,12 @@ mod tests {
 
     #[test]
     fn a_dropped_recording_is_cancelled() {
-        let expected = [message("audio", 1, &[7; 512]), message("cancel", 1, &[])].concat();
+        let expected = [
+            first(1),
+            message("audio", 1, &[7; 512]),
+            message("cancel", 1, &[]),
+        ]
+        .concat();
         let script = format!(
             "{READY}; head -c {} > heard; touch done; exec cat > /dev/null",
             expected.len()
@@ -738,7 +797,7 @@ mod tests {
     #[test]
     fn a_recording_from_a_file_goes_to_the_helper_and_has_more_time() {
         let samples = vec![7; 16_000 * 10];
-        let bytes = message("finish", 1, &samples).len();
+        let bytes = all_at_once(1, &samples);
         // Later than a dictation may be: 10 s of sound add 200 ms.
         let script = format!(
             "{READY}; head -c {bytes} > heard; sleep 2.05; {}; exec cat > /dev/null",
@@ -766,10 +825,23 @@ mod tests {
     }
 
     #[test]
+    fn a_text_ends_with_a_mark() {
+        for (heard, written) in [
+            ("I saw it", "I saw it."),
+            ("Call 42", "Call 42."),
+            ("Did you?", "Did you?"),
+            ("He said \"go.\"", "He said \"go.\""),
+            ("", ""),
+        ] {
+            assert_eq!(finished(heard.to_string()), written);
+        }
+    }
+
+    #[test]
     fn without_a_helper_whisper_does_the_work_and_the_page_says_why() {
         let why = locate().unwrap_err(); // there is none beside the test program
         assert_eq!(why.contains("only for Macs"), !SUPPORTED);
-        let parakeet = Parakeet::start();
+        let parakeet = Parakeet::start(words);
         assert!(parakeet.is_far_from_ready());
         assert_eq!(parakeet.note(), format!("{why}. Whisper does the work."));
         parakeet.wait_until_loaded(); // at once

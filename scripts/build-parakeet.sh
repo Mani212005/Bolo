@@ -15,7 +15,6 @@ git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$version" --f
     https://github.com/FluidInference/FluidAudio.git "$fluid"
 [ "$(git -C "$fluid" rev-parse HEAD)" = "$commit" ] || { echo "FluidAudio $version has changed" >&2; exit 1; }
 git -C "$fluid" sparse-checkout set Sources/FluidAudio Sources/FastClusterWrapper Sources/MachTaskSelfWrapper
-git -C "$fluid" apply "$repo/src/stt/parakeet/fluidaudio.patch"
 rm -f "$fluid"/Package@swift-*.swift
 cp "$repo/src/stt/parakeet/Package.swift" "$fluid/Package.swift"
 mkdir "$fluid/Sources/bolo-parakeet"

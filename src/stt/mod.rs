@@ -179,7 +179,11 @@ pub fn make_provider(cfg: &Config) -> anyhow::Result<Arc<dyn SttProvider>> {
         )?)),
         SttBackend::Parakeet => {
             // Loads while Whisper does.
-            let parakeet = parakeet::Parakeet::start();
+            let parakeet = parakeet::Parakeet::start(if cfg.vocab.enabled {
+                crate::userdata::read_user_vocabulary
+            } else {
+                Vec::new
+            });
             let whisper = whisper::WhisperStt::new(&cfg.stt.whisper, &cfg.groq.language)?;
             Ok(Arc::new(parakeet::ParakeetStt {
                 parakeet,

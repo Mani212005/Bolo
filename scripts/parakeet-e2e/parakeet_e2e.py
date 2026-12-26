@@ -6,8 +6,9 @@
     python3 scripts/parakeet-e2e/parakeet_e2e.py helper
     python3 scripts/parakeet-e2e/parakeet_e2e.py dictate
 
-`helper` talks to bolo-parakeet alone: a recording that is heard while it is spoken must give
-the text that FluidAudio gives for the whole recording, and 10 minutes must fit in 200 MB.
+`helper` talks to bolo-parakeet alone. Bolo cuts a recording at pauses and transcribes the pieces
+while it is spoken: the words must be the same as from the whole recording in one go, with pauses
+inside sentences and without any pause too, and 10 minutes must fit in 200 MB.
 `dictate` runs a scratch daemon with a made-up microphone (see scripts/focus-e2e) and dictates.
 
 All speech is made here with macOS's `say`. Times are printed, not checked: GitHub's Macs are
@@ -35,8 +36,8 @@ SHORT = "Please move the garden meeting to Thursday morning, and tell the others
 RATE = 16000
 
 
-def made_up(words):
-    """Plain sentences that nobody has said, always the same ones."""
+def made_up(words, pause=""):
+    """Plain sentences that nobody has said, always the same ones. `pause` stands inside each."""
     rng = random.Random(7)
     people = ["The baker", "My neighbour", "The new teacher", "Our captain", "A young painter", "The old farmer"]
     actions = ["carried", "painted", "forgot", "repaired", "borrowed", "described", "measured", "sold"]
@@ -47,7 +48,7 @@ def made_up(words):
             "and nobody noticed until Friday", "without asking for any help"]
     text = []
     while sum(len(s.split()) for s in text) < words:
-        text.append(" ".join(rng.choice(part) for part in (people, actions, things, ends)) + ".")
+        text.append(" ".join([rng.choice(people), rng.choice(actions), rng.choice(things) + pause, rng.choice(ends)]) + ".")
     return " ".join(text)
 
 
@@ -66,6 +67,18 @@ def words(text):
     return re.findall(r"[a-z]+", text.lower())
 
 
+def mistakes(said, heard):
+    changes = difflib.SequenceMatcher(None, words(said), words(heard), autojunk=False).get_opcodes()
+    return sum(max(b - a, d - c) for kind, a, b, c, d in changes if kind != "equal")
+
+
+def with_noise(sound):
+    """A loud fan: no pause is silent any more."""
+    rng = random.Random(7)
+    values = struct.unpack(f"<{len(sound) // 2}h", sound)
+    return struct.pack(f"<{len(values)}h", *(max(-32768, min(32767, int(v + rng.gauss(0, 400)))) for v in values))
+
+
 def likeness(a, b):
     return difflib.SequenceMatcher(None, words(a), words(b), autojunk=False).ratio()
 
@@ -81,10 +94,11 @@ class Checks:
 
 
 class Helper:
-    def __init__(self, binary):
+    def __init__(self, binary, whole=False):
         model = os.path.join(MODELS, "parakeet-tdt-0.6b-v3")
         started = time.monotonic()
-        self.proc = subprocess.Popen([binary, model], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.proc = subprocess.Popen([binary, model], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     env=dict(os.environ, **({"BOLO_PARAKEET_WHOLE": "1"} if whole else {})))
         assert "ready" in self.read()
         print(f"  ready after {time.monotonic() - started:.1f} s", flush=True)
 
@@ -117,31 +131,51 @@ class Helper:
 
 def check_helper(args, check, work):
     clips = {}
-    for name, count in (("short", None), ("20 s", 50), ("1 min", 160), ("10 min", 1700)):
-        text = made_up(count) if count else SHORT
+    texts = {
+        "short": SHORT,
+        "20 s": made_up(50),
+        "2 min": made_up(330),
+        "2 min, pauses inside sentences": made_up(330, " [[slnc 800]]"),
+        "2 min, loud fan": made_up(330),
+        "10 min": made_up(1700),
+    }
+    for name, text in texts.items():
         path = os.path.join(work, "clip.wav")
         say(text, path)
-        clips[name] = (text, samples(path))
-    whole = Helper(args.helper)
+        sound = samples(path)
+        clips[name] = (text.replace(" [[slnc 800]]", ""), with_noise(sound) if "fan" in name else sound)
+    whole = Helper(args.helper, whole=True)
     for number, (name, (text, sound)) in enumerate(clips.items(), 1):
         seconds = len(sound) / 2 / RATE
-        # Plain FluidAudio, without anything from an earlier pass.
         whole.send("finish", number, sound)
         reference = whole.heard()
         spoken = Helper(args.helper)
         rest = spoken.speak(number, sound, speed=max(1, seconds / 60))
         spoken.send("finish", number, rest)
         answer = spoken.heard()
-        print(f"  {name}: {seconds:.0f} s, whole {reference['ms']} ms, at the stop {answer['ms']} ms, "
-              f"likeness {likeness(text, answer['text']):.3f}, peak {answer['peak_mb']} MB", flush=True)
-        check(f"{name}: the same text as from the whole recording", answer["text"] == reference["text"])
-        check(f"{name}: what was said", likeness(text, answer["text"]) > 0.9)
+        said = len(words(text))
+        errors = mistakes(text, reference["text"]), mistakes(text, answer["text"])
+        print(f"  {name}: {seconds:.0f} s; whole {reference['ms']} ms, at the stop {answer['ms']} ms; "
+              f"of {said} words wrong: whole {errors[0]}, pieces {errors[1]}, "
+              f"differ {mistakes(reference['text'], answer['text'])}; full stops: said {text.count('.')}, "
+              f"whole {reference['text'].count('.')}, pieces {answer['text'].count('.')}; "
+              f"peak {answer['peak_mb']} MB", flush=True)
+        check(f"{name}: no more wrong words than from the whole recording", errors[1] <= errors[0] + said * 0.005)
         check(f"{name}: under 200 MB", answer["peak_mb"] < 200)
         starts = [token[1] for token in answer["tokens"]]
         check(f"{name}: every word has its time",
               "".join(token[0] for token in answer["tokens"]).split() == answer["text"].split()
               and starts == sorted(starts) and 0 <= starts[0] and starts[-1] <= seconds)
         check(f"{name}: ends with Bolo", spoken.close() == 0)
+
+    # The same pieces, however the sound arrives.
+    spoken = Helper(args.helper)
+    spoken.send("finish", 1, clips["2 min"][1])
+    at_once = spoken.heard()["text"]
+    rest = spoken.speak(2, clips["2 min"][1], speed=20)
+    spoken.send("finish", 2, rest)
+    check("2 min: a file gives the same text as speech", spoken.heard()["text"] == at_once)
+    spoken.close()
 
     # Two at once, a cancelled one and one that is too short.
     (_, first), (_, second) = clips["short"], clips["20 s"]

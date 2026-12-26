@@ -7,6 +7,7 @@ import Foundation
 //   bolo-parakeet <model folder>
 //
 // In, one JSON line for each message, with `bytes` of 16 kHz mono 16-bit sound right after it:
+//   {"op":"begin","id":7,"bytes":0,"words":["Korvela"]}    words to listen for
 //   {"op":"audio","id":7,"bytes":1024}
 //   {"op":"finish","id":7,"bytes":320}    the rest of the recording; asks for its text
 //   {"op":"cancel","id":7,"bytes":0}
@@ -22,26 +23,30 @@ struct Message: Decodable {
     let op: String
     let id: Int
     let bytes: Int
+    let words: [String]?
 }
 
 final class Recording {
     let id: Int
+    var words: [String] = []
     /// Sound that the transcriber has not taken yet.
     var fresh: [Int16] = []
     var isOver = false
-    var sound: [Float] = []
-    /// The finished windows of `sound`. There is nothing in it before the first pass.
-    var windows: BatchWindowReuseContext?
+
+    // The rest is only for the transcriber.
+    /// The sound after the pieces that are transcribed.
+    var sound: [Int16] = []
+    /// How many samples those pieces had.
+    var done = 0
+    var texts: [String] = []
+    var tokens: [[Any]] = []
+    var error: Error?
 
     init(id: Int) { self.id = id }
 }
 
 /// Between the thread that reads messages and the one that transcribes.
 final class Inbox: @unchecked Sendable {
-    /// While a recording goes on it is transcribed again whenever this much was added. Windows
-    /// that are finished are not decoded again, so only the end is left when the user stops.
-    static let step = 5 * 16_000
-
     private let changed = NSCondition()
     private var recordings: [Int: Recording] = [:]
 
@@ -54,25 +59,63 @@ final class Inbox: @unchecked Sendable {
         }
         let recording = recordings[message.id] ?? Recording(id: message.id)
         recordings[message.id] = recording
+        recording.words = message.words ?? recording.words
         recording.fresh += samples
         recording.isOver = message.op == "finish"
         changed.signal()
     }
 
-    /// Waits for a recording that needs work. Somebody waits for the ones that are over.
+    /// Waits for a recording that has half a second of news or is over. Somebody waits for those.
     func next() -> Recording {
         changed.lock()
         defer { changed.unlock() }
         while true {
             let all = recordings.values.sorted { $0.id < $1.id }
-            if let next = all.first(where: \.isOver) ?? all.first(where: { $0.fresh.count >= Self.step }) {
-                next.sound += next.fresh.lazy.map { Float($0) / 32768 }
+            if let next = all.first(where: \.isOver) ?? all.first(where: { $0.fresh.count >= 8_000 }) {
+                next.sound += next.fresh
                 next.fresh = []
                 if next.isOver { recordings[next.id] = nil }
                 return next
             }
             changed.wait()
         }
+    }
+}
+
+/// Where a recording is cut, so that each piece is transcribed once, while the user still speaks,
+/// and its sound is forgotten.
+enum Pieces {
+    /// 20 ms.
+    static let frame = 320
+    /// In frames: 15 and 30 seconds.
+    static let shortest = 750
+    static let longest = 1500
+    static let pause = 25
+
+    /// How long the first piece of `sound` is. Nil: it goes on. It ends in the middle of the first
+    /// pause, or where the last ten seconds are quietest if there is none. Only what was heard up
+    /// to there matters, so the pieces are the same however the sound arrives.
+    static func cut(_ sound: ArraySlice<Int16>) -> Int? {
+        let frames = min(sound.count / frame, longest)
+        guard frames > shortest else { return nil }
+        let levels = (0..<frames).map { index in
+            let from = sound.startIndex + index * frame
+            let energy = sound[from..<from + frame].reduce(Float(0)) { $0 + Float($1) * Float($1) }
+            return (energy / Float(frame)).squareRoot()
+        }
+        let speech = levels[..<shortest].sorted()[shortest * 9 / 10]
+        let silence = max(100, speech / 10)
+        var quiet = 0
+        for index in (shortest - pause)..<frames {
+            quiet = levels[index] < silence ? quiet + 1 : 0
+            if quiet >= pause, index >= shortest { return (index + 1 - quiet / 2) * frame }
+        }
+        guard frames == longest else { return nil }
+        let window = 10
+        let quietest = (shortest + 250..<longest - window).min {
+            levels[$0..<($0 + window)].reduce(0, +) < levels[$1..<($1 + window)].reduce(0, +)
+        }!
+        return (quietest + window / 2) * frame
     }
 }
 
@@ -127,40 +170,62 @@ do {
     exit(1)
 }
 let engine = AsrManager(models: model)
+var listeningFor: [String] = []
+/// For scripts/parakeet-e2e, to see what cutting changes.
+let neverCut = ProcessInfo.processInfo.environment["BOLO_PARAKEET_WHOLE"] != nil
 
-func transcribe(_ sound: [Float], _ windows: BatchWindowReuseContext?) async throws -> ASRResult {
+/// Transcribes the next piece of a recording.
+@MainActor
+func transcribe(_ recording: Recording, _ sound: ArraySlice<Int16>) async throws {
+    if recording.words != listeningFor {
+        listeningFor = recording.words
+        await engine.setCustomVocabulary(listeningFor.map { CustomVocabularyTerm(text: $0) })
+    }
     var state = try TdtDecoderState(decoderLayers: await engine.decoderLayerCount)
-    return try await engine.transcribe(sound, decoderState: &state, reuse: windows)
+    let result = try await engine.transcribe(sound.map { Float($0) / 32768 }, decoderState: &state)
+    let start = Double(recording.done) / 16_000
+    recording.done += sound.count
+    if !result.text.isEmpty { recording.texts.append(result.text) }
+    recording.tokens += (result.tokenTimings ?? []).map {
+        [
+            $0.token, hundredths(start + $0.startTime), hundredths(start + $0.endTime),
+            hundredths(Double($0.confidence)),
+        ] as [Any]
+    }
 }
 
 // The first run is slower than all later ones.
-_ = try? await transcribe([Float](repeating: 0, count: 16_000), nil)
+try? await transcribe(Recording(id: 0), [Int16](repeating: 0, count: 16_000)[...])
 let inbox = Inbox()
 Thread { readMessages(into: inbox) }.start()
 answer("ready", ["ms": milliseconds(since: started)])
 
 while true {
     let recording = inbox.next()
-    guard recording.isOver else {
-        // More than an hour of windows: each costs only the tokens in it.
-        let windows = recording.windows ?? BatchWindowReuseContext(maximumEntries: 4096)
-        recording.windows = windows
-        _ = try? await transcribe(recording.sound, windows)
-        continue
-    }
     let start = ContinuousClock.now
     do {
-        let result = try await transcribe(recording.sound, recording.windows)
-        let tokens = (result.tokenTimings ?? []).map {
-            [$0.token, hundredths($0.startTime), hundredths($0.endTime), hundredths(Double($0.confidence))] as [Any]
+        var rest = recording.sound[...]
+        while !neverCut, let cut = Pieces.cut(rest) {
+            try await transcribe(recording, rest.prefix(cut))
+            rest = rest.dropFirst(cut)
         }
+        if !recording.isOver {
+            recording.sound = Array(rest)
+            continue
+        }
+        if let error = recording.error { throw error }
+        // Less than 0.3 s is too short for the model, and for a word.
+        if recording.done == 0 || rest.count >= 4_800 { try await transcribe(recording, rest) }
         answer(
             "heard",
             [
-                "id": recording.id, "text": result.text, "tokens": tokens,
+                "id": recording.id, "text": recording.texts.joined(separator: " "), "tokens": recording.tokens,
                 "ms": milliseconds(since: start), "peak_mb": peakMegabytes(),
             ])
     } catch {
-        answer("failed", ["id": recording.id, "error": "\(error)"])
+        // Bolo hears of it when it waits for the text.
+        recording.error = error
+        recording.sound = []
+        if recording.isOver { answer("failed", ["id": recording.id, "error": "\(error)"]) }
     }
 }
