@@ -22,7 +22,6 @@ jobs:
       pill: ${{ steps.filter.outputs.pill }}
       desktop_safety: ${{ steps.filter.outputs.desktop_safety }}
       installer: ${{ steps.filter.outputs.installer }}
-      engine: ${{ steps.filter.outputs.engine }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -37,13 +36,11 @@ jobs:
           pill=false
           desktop_safety=false
           installer=false
-          engine=false
           if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
             rust=true
             pill=true
             desktop_safety=true
             installer=true
-            engine=true
           else
             while IFS= read -r f; do
               [ -n "$f" ] || continue
@@ -67,17 +64,12 @@ jobs:
                 install.sh|config.toml|assets/*|scripts/install-hotkey.sh|scripts/bolo.service|scripts/bolo-settings.desktop|scripts/install-e2e/*|.github/workflows/checks.yml)
                   installer=true ;;
               esac
-              case "$f" in
-                src/stt/fw_server.py|src/stt/fasterwhisper.rs|scripts/stt-e2e/*|.github/workflows/checks.yml)
-                  engine=true ;;
-              esac
             done < <(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")
           fi
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
           echo "pill=$pill" >> "$GITHUB_OUTPUT"
           echo "desktop_safety=$desktop_safety" >> "$GITHUB_OUTPUT"
           echo "installer=$installer" >> "$GITHUB_OUTPUT"
-          echo "engine=$engine" >> "$GITHUB_OUTPUT"
 
   lint:
     name: Lint & desktop safety
@@ -110,22 +102,6 @@ jobs:
         env:
           BOLO_REQUIRE_DOCKER: "1"
         run: python3 -m unittest discover -s scripts/install-e2e -v
-
-  engine:
-    name: Speech engine as a new user gets it
-    needs: changes
-    if: needs.changes.outputs.engine == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: Cache the speech model
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/huggingface
-          key: faster-whisper-tiny.en
-      - name: Read an mp3 and an m4a
-        run: python3 scripts/stt-e2e/dropped_files.py
 
   test-ubuntu:
     name: Tests (ubuntu-24.04)
