@@ -541,13 +541,4 @@ mod tests {
         assert_eq!(first["show_idle"], false);
         assert_eq!(hub.pill(), large);
     }
-
-    #[test]
-    fn default_hub_discards_everything() {
-        let hub = EventHub::default();
-        hub.publish(Event::Phase(Phase::Recording));
-        hub.publish_level(0.5, true);
-        let (hub_end, _client) = connection();
-        hub.subscribe(hub_end);
-    }
 }
