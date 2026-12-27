@@ -2205,18 +2205,16 @@ fn handle_client_with(
             }
             "ok".to_string()
         }
-        cmd if cmd == "freeze" || cmd.starts_with("freeze ") => {
-            match pointer_arg(cmd) {
-                Some(pointer) => {
-                    if freeze(shared, cfg, move || grab(pointer), FREEZE_CONFIRM) {
-                        "ok frozen".to_string()
-                    } else {
-                        "ok".to_string()
-                    }
+        cmd if cmd == "freeze" || cmd.starts_with("freeze ") => match pointer_arg(cmd) {
+            Some(pointer) => {
+                if freeze(shared, cfg, move || grab(pointer), FREEZE_CONFIRM) {
+                    "ok frozen".to_string()
+                } else {
+                    "ok".to_string()
                 }
-                None => "err usage: freeze X Y".to_string(),
             }
-        }
+            None => "err usage: freeze X Y".to_string(),
+        },
         "thaw" => {
             shared.lock().unwrap().frozen = None;
             "ok".to_string()
