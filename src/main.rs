@@ -1029,8 +1029,8 @@ mod regression_audit_tests {
 
         // 1. Natural user hover circle with hand wobble (~2.1 path ratio) and ~325 deg angular arc
         let center = (600.0, 450.0);
-        // 2. Strict baseline detector (340 deg threshold) rejects the same natural gesture
         let mut tuned_detector = CircleGestureDetector::default();
+        // 2. Strict baseline detector (340 deg threshold) rejects the same natural gesture
         let mut baseline_detector = CircleGestureDetector::new(340.0);
         let mut detected = None;
         let mut baseline_detected = None;
