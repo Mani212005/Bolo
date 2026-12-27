@@ -392,7 +392,8 @@ mod tests {
         // Switching to Large starts it...
         hub.set_pill(pill(PillStyle::Large));
         wait_for("the helper to start", || starts(&log) == 1);
-        assert!(sup.running());
+        // The helper logs its start before the supervisor has stored its handle.
+        wait_for("the supervisor to hold the helper", || sup.running());
 
         // ...Small keeps the same process...
         hub.set_pill(pill(PillStyle::Small));
