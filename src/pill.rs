@@ -446,7 +446,7 @@ mod tests {
 
     #[test]
     fn supervisor_gives_up_on_a_helper_that_keeps_crashing_until_the_pill_is_toggled() {
-        let dir = scratch_dir("crash");
+        let dir = scratch_dir("pill-crash");
         let (script, log) = fake_helper(&dir, true);
         let hub = EventHub::spawn(pill(PillStyle::Small));
         let sup = start(

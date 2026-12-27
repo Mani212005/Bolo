@@ -880,7 +880,7 @@ pub(crate) mod tests {
             }
             _ => {}
         }
-        let home = scratch_dir("crash");
+        let home = scratch_dir("recovery-crash");
         let crashed = child(TEST, &home, "record");
         assert!(!crashed.status.success(), "the recording child must crash");
 

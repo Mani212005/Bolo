@@ -790,16 +790,14 @@ mod tests {
         let old: Vec<(u64, String)> = (0..10)
             .map(|i| (1000 + i, format!("old prompt {i} about the harbor build")))
             .collect();
-        let refs: Vec<(u64, &str)> = old.iter().map(|(t, x)| (*t, x.as_str())).collect();
-        write_history(&hist, &refs);
+        write_history(&hist, &old);
         let mut store = Store::open(&dir.join("lib")).unwrap();
         ingest(&mut store, "mac", &hist, 1, &[]).unwrap();
 
         let fresh: Vec<(u64, String)> = (0..3)
             .map(|i| (5000 + i, format!("fresh prompt {i} about the lantern app")))
             .collect();
-        let refs: Vec<(u64, &str)> = fresh.iter().map(|(t, x)| (*t, x.as_str())).collect();
-        write_history(&hist, &refs);
+        write_history(&hist, &fresh);
         let (_, report) = preview(Some(&store), "mac", &hist, &[]).unwrap();
         assert!(report.reset.is_some());
         let first = ingest(&mut store, "mac", &hist, 2, &[]).unwrap();
