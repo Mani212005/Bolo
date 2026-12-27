@@ -599,12 +599,7 @@ mod regression_audit_tests {
                 return Some(p);
             }
         }
-        let p = PathBuf::from("/Users/manijoshi/.no-mistakes/evidence/01M1RMRZAZTFG1T41ZQ5X5RZZW");
-        if p.exists() || std::fs::create_dir_all(&p).is_ok() {
-            Some(p)
-        } else {
-            None
-        }
+        None
     }
 
     struct DummyStt;

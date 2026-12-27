@@ -119,6 +119,14 @@ fn discard_body(reader: &mut dyn std::io::Read) {
     let _ = std::io::copy(reader, &mut std::io::sink());
 }
 
+/// The value of the first `key` in a query string, still percent-encoded.
+fn raw_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    query.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then_some(v)
+    })
+}
+
 fn percent_decode(input: &str) -> String {
     let mut bytes = Vec::new();
     let mut chars = input.bytes();
@@ -383,27 +391,15 @@ fn build_response(
                 .unwrap(),
             )
             .with_header(tiny_http::Header::from_bytes("Pragma", "no-cache").unwrap()),
-        Ok(WebResponse::Audio(bytes)) => {
-            let len = bytes.len();
-            tiny_http::Response::from_data(bytes)
-                .with_header(tiny_http::Header::from_bytes("Content-Type", "audio/wav").unwrap())
-                .with_header(
-                    tiny_http::Header::from_bytes("Content-Length", len.to_string()).unwrap(),
-                )
-                .with_header(tiny_http::Header::from_bytes("Accept-Ranges", "bytes").unwrap())
-                // A recording is private: no browser or proxy keeps a copy.
-                .with_header(tiny_http::Header::from_bytes("Cache-Control", "no-store").unwrap())
-        }
-        Ok(WebResponse::Image(bytes)) => {
-            let len = bytes.len();
-            tiny_http::Response::from_data(bytes)
-                .with_header(tiny_http::Header::from_bytes("Content-Type", "image/png").unwrap())
-                .with_header(
-                    tiny_http::Header::from_bytes("Content-Length", len.to_string()).unwrap(),
-                )
-                // A screenshot is private: no browser or proxy keeps a copy.
-                .with_header(tiny_http::Header::from_bytes("Cache-Control", "no-store").unwrap())
-        }
+        Ok(WebResponse::Audio(bytes)) => tiny_http::Response::from_data(bytes)
+            .with_header(tiny_http::Header::from_bytes("Content-Type", "audio/wav").unwrap())
+            .with_header(tiny_http::Header::from_bytes("Accept-Ranges", "bytes").unwrap())
+            // A recording is private: no browser or proxy keeps a copy.
+            .with_header(tiny_http::Header::from_bytes("Cache-Control", "no-store").unwrap()),
+        Ok(WebResponse::Image(bytes)) => tiny_http::Response::from_data(bytes)
+            .with_header(tiny_http::Header::from_bytes("Content-Type", "image/png").unwrap())
+            // A screenshot is private: no browser or proxy keeps a copy.
+            .with_header(tiny_http::Header::from_bytes("Cache-Control", "no-store").unwrap()),
         Ok(WebResponse::NotFound) => {
             tiny_http::Response::from_string("not found").with_status_code(404)
         }
@@ -500,47 +496,17 @@ pub(crate) fn route(
             &client_rev,
         )?));
     }
-    if (method == "GET" || method == "HEAD") && clean_path.starts_with("/api/audio") {
-        let id = if !query_str.is_empty() {
-            query_str.split('&').find_map(|pair| {
-                let (k, v) = pair.split_once('=')?;
-                if k == "id" || k == "file" {
-                    Some(v.to_string())
-                } else {
-                    None
-                }
-            })
-        } else {
-            clean_path
-                .strip_prefix("/api/audio/")
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-        };
-        if let Some(id) = id {
-            if let Some(bytes) = crate::userdata::read_recording_wav(&id) {
-                return Ok(WebResponse::Audio(bytes));
-            }
+    if (method == "GET" || method == "HEAD") && clean_path == "/api/audio" {
+        if let Some(bytes) =
+            raw_param(query_str, "id").and_then(crate::userdata::read_recording_wav)
+        {
+            return Ok(WebResponse::Audio(bytes));
         }
         return Ok(WebResponse::NotFound);
     }
-    if (method == "GET" || method == "HEAD") && clean_path.starts_with("/api/image") {
-        let img_path = if !query_str.is_empty() {
-            query_str.split('&').find_map(|pair| {
-                let (k, v) = pair.split_once('=')?;
-                if k == "path" || k == "file" {
-                    Some(v.to_string())
-                } else {
-                    None
-                }
-            })
-        } else {
-            clean_path
-                .strip_prefix("/api/image/")
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-        };
-        if let Some(path) =
-            img_path.and_then(|raw| session_image(&crate::userdata::sessions_dir(), &raw))
+    if (method == "GET" || method == "HEAD") && clean_path == "/api/image" {
+        if let Some(path) = raw_param(query_str, "path")
+            .and_then(|raw| session_image(&crate::userdata::sessions_dir(), raw))
         {
             if let Ok(bytes) = std::fs::read(&path) {
                 return Ok(WebResponse::Image(bytes));
@@ -681,10 +647,7 @@ pub(crate) fn route(
         if let Some(v) = changes["jev_timeout_ms"].as_i64() {
             doc.set(&["formatting", "jev", "timeout_ms"], v.into());
         }
-        if let Some(v) = changes["openrouter_api_key"]
-            .as_str()
-            .or_else(|| changes["jev_api_key"].as_str())
-        {
+        if let Some(v) = changes["openrouter_api_key"].as_str() {
             let key = v.trim();
             if !key.is_empty() {
                 let provider = crate::jev::JevProvider::for_key(key);
@@ -1062,8 +1025,6 @@ fn state(
         ),
         "jev_stats": jev_stats,
         "has_jev_api_key": jev_target.is_some(),
-        // Kept for older dashboard builds that still read this name.
-        "has_openrouter_api_key": jev_target.is_some(),
         "scratchpad": scratchpad.text,
         "history": crate::userdata::read_history(HISTORY_ROWS),
         "history_rev": history_rev,
@@ -1623,7 +1584,6 @@ mod tests {
         assert!(s.get("jev_enabled").is_some());
         assert!(s.get("jev_model").is_some());
         assert!(s.get("jev_timeout_ms").is_some());
-        assert!(s.get("has_openrouter_api_key").is_some());
     }
 
     #[test]
