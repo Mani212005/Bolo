@@ -1144,14 +1144,11 @@ mod tests {
 
     #[test]
     fn test_web_toggle_initializes_vision_session() {
-        let (start_tx, _start_rx) = unbounded();
-        let (pipeline_tx, _pipeline_rx) = unbounded();
-        let stt: Arc<dyn SttProvider> = Arc::new(DummyStt);
         let shared = Arc::new(Mutex::new(Shared::default()));
         let mut cfg = Config::load(std::path::Path::new("config.toml")).unwrap();
         cfg.vision.enabled = true;
 
-        let res = route(
+        let res = call(
             "POST",
             "/api/toggle",
             "",
@@ -1159,9 +1156,6 @@ mod tests {
             Path::new("config.toml"),
             &shared,
             &cfg,
-            &start_tx,
-            &pipeline_tx,
-            &stt,
         )
         .unwrap();
 
@@ -1180,14 +1174,11 @@ mod tests {
 
     #[test]
     fn test_web_toggle_disabled_vision() {
-        let (start_tx, _start_rx) = unbounded();
-        let (pipeline_tx, _pipeline_rx) = unbounded();
-        let stt: Arc<dyn SttProvider> = Arc::new(DummyStt);
         let shared = Arc::new(Mutex::new(Shared::default()));
         let mut cfg = Config::load(std::path::Path::new("config.toml")).unwrap();
         cfg.vision.enabled = false;
 
-        let res = route(
+        let res = call(
             "POST",
             "/api/toggle",
             "",
@@ -1195,9 +1186,6 @@ mod tests {
             Path::new("config.toml"),
             &shared,
             &cfg,
-            &start_tx,
-            &pipeline_tx,
-            &stt,
         )
         .unwrap();
 
@@ -1216,10 +1204,7 @@ mod tests {
 
     #[test]
     fn test_web_toggle_is_debounced_like_the_hotkey() {
-        let (start_tx, _start_rx) = unbounded();
-        let (pipeline_tx, _pipeline_rx) = unbounded();
         let (control_tx, control_rx) = unbounded();
-        let stt: Arc<dyn SttProvider> = Arc::new(DummyStt);
         let shared = Arc::new(Mutex::new(Shared::default()));
         let mut cfg = Config::load(std::path::Path::new("config.toml")).unwrap();
         cfg.vision.enabled = false;
@@ -1230,7 +1215,7 @@ mod tests {
             s.control_tx = Some(control_tx);
         }
         let post_toggle = || {
-            route(
+            call(
                 "POST",
                 "/api/toggle",
                 "",
@@ -1238,9 +1223,6 @@ mod tests {
                 Path::new("config.toml"),
                 &shared,
                 &cfg,
-                &start_tx,
-                &pipeline_tx,
-                &stt,
             )
             .unwrap()
         };
@@ -1265,13 +1247,10 @@ mod tests {
     fn an_upload_whose_recording_cannot_be_saved_is_an_error() {
         const CHILD: &str = "BOLO_TEST_WEB_UPLOAD";
         if std::env::var_os(CHILD).is_some() {
-            let (start_tx, _start_rx) = unbounded();
-            let (pipeline_tx, _pipeline_rx) = unbounded();
-            let stt: Arc<dyn SttProvider> = Arc::new(DummyStt);
             let shared = Arc::new(Mutex::new(Shared::default()));
             let cfg = Config::load(std::path::Path::new("config.toml")).unwrap();
             let wav = crate::stt::groq::encode_wav_bytes(&[0i16; 1600]).unwrap();
-            let res = route(
+            let res = call(
                 "POST",
                 "/api/upload-transcribe",
                 "",
@@ -1279,9 +1258,6 @@ mod tests {
                 Path::new("config.toml"),
                 &shared,
                 &cfg,
-                &start_tx,
-                &pipeline_tx,
-                &stt,
             );
             match res {
                 Err(e) => assert!(
@@ -1319,9 +1295,6 @@ mod tests {
 
     #[test]
     fn test_image_route_refuses_files_outside_the_sessions_dir() {
-        let (start_tx, _start_rx) = unbounded();
-        let (pipeline_tx, _pipeline_rx) = unbounded();
-        let stt: Arc<dyn SttProvider> = Arc::new(DummyStt);
         let shared = Arc::new(Mutex::new(Shared::default()));
         let cfg = Config::load(std::path::Path::new("config.toml")).unwrap();
         for path in [
@@ -1329,7 +1302,7 @@ mod tests {
             "/tmp/../etc/passwd",
             "/etc/%2e%2e/etc/passwd",
         ] {
-            let res = route(
+            let res = call(
                 "GET",
                 &format!("/api/image?path={path}"),
                 "",
@@ -1337,9 +1310,6 @@ mod tests {
                 Path::new("config.toml"),
                 &shared,
                 &cfg,
-                &start_tx,
-                &pipeline_tx,
-                &stt,
             )
             .unwrap();
             assert!(matches!(res, WebResponse::NotFound), "{path} was served");
@@ -1461,37 +1431,29 @@ mod tests {
         port
     }
 
-    /// Sends one raw HTTP request and returns the status line and headers.
-    fn raw_request(port: u16, request: &str) -> String {
-        use std::io::{Read, Write};
-        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        stream.write_all(request.as_bytes()).unwrap();
-        let mut reply = String::new();
-        stream.read_to_string(&mut reply).unwrap();
-        reply.split("\r\n\r\n").next().unwrap().to_string()
-    }
-
     #[test]
     fn test_dashboard_refuses_foreign_hosts_and_origins_and_never_allows_cors() {
         let config_path = scratch_config("http");
         let before = std::fs::read_to_string(&config_path).unwrap();
         let port = spawn_dashboard(config_path.clone());
         let get = |extra: &str| {
-            raw_request(
+            raw_full(
                 port,
                 &format!(
                     "GET /api/image?path=/etc/passwd HTTP/1.1\r\n{extra}Connection: close\r\n\r\n"
                 ),
             )
+            .0
         };
         let post = |extra: &str| {
-            raw_request(
+            raw_full(
                 port,
                 &format!(
                     "POST /api/config HTTP/1.1\r\n{extra}Content-Type: application/json\r\n\
                      Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
                 ),
             )
+            .0
         };
         let host = format!("Host: 127.0.0.1:{port}\r\n");
         let own = format!("{host}Origin: http://127.0.0.1:{port}\r\n");
@@ -1573,6 +1535,33 @@ mod tests {
         assert_eq!(s["pill_show_when_idle"], true);
         assert_eq!(s["pill_live_words"], true);
         assert_eq!(s["pill_supported"], cfg!(target_os = "macos"));
+    }
+
+    /// Runs `route` for one request with fresh channels and a stand-in speech engine.
+    fn call(
+        method: &str,
+        url: &str,
+        body: &str,
+        body_bytes: &[u8],
+        config_path: &Path,
+        shared: &Arc<Mutex<Shared>>,
+        cfg: &Config,
+    ) -> anyhow::Result<WebResponse> {
+        let (start_tx, _start_rx) = unbounded();
+        let (pipeline_tx, _pipeline_rx) = unbounded();
+        let stt: Arc<dyn SttProvider> = Arc::new(DummyStt);
+        route(
+            method,
+            url,
+            body,
+            body_bytes,
+            config_path,
+            shared,
+            cfg,
+            &start_tx,
+            &pipeline_tx,
+            &stt,
+        )
     }
 
     fn post_config(
@@ -1753,8 +1742,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
-    /// Like `raw_request`, with the body (de-chunked: tiny_http chunks big bodies, and a
-    /// chunk boundary can fall inside a multi-byte character).
+    /// Sends one raw HTTP request and returns the status line and headers, and the
+    /// body (de-chunked: tiny_http chunks big bodies, and a chunk boundary can fall
+    /// inside a multi-byte character).
     fn raw_full(port: u16, request: &str) -> (String, String) {
         use std::io::{Read, Write};
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
