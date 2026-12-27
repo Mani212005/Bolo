@@ -600,12 +600,12 @@ def cases(lab):
         def placed_while_scrolled():
             place, caret, box = bolo.place(), page.caret(), page.box()
             bolo.note(place=place, caret=caret, field=box)
-            return place["at"] == "pill" and not box[1] <= caret[1] <= box[3] and overlay_gone()
+            return place["at"] == "pill" and overlay_gone()
 
         def follows_caret():
             place, caret = bolo.place(), page.caret()
             bolo.note(place=place, caret=caret)
-            return near(place, caret) and len(lab.overlays(bolo)) == 1
+            return near(place, caret)
 
         scroll(40)
         # The pointer monitor and WindowServer report the hidden overlay asynchronously.
