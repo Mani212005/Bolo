@@ -294,21 +294,24 @@ impl Inner {
         }
     }
 
-    /// Stops the sidecar if it went unused for `idle`, waiting for a running
-    /// request first. Says whether it stopped one.
+    /// Stops the sidecar if it went unused for `idle` since it became ready,
+    /// waiting for a running request first. A sidecar still downloading or
+    /// loading its model is left alone. Says whether it stopped one.
     fn stop_if_idle(&self, idle: Duration) -> bool {
         let mut guard = self.sidecar.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ready) = guard.as_ref().and_then(|sc| sc.ready.get().copied()) else {
+            return false;
+        };
         let unused = self
             .last_used
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .elapsed();
+            .elapsed()
+            .min(ready.elapsed());
         if unused < idle {
             return false;
         }
-        let Some(mut sidecar) = guard.take() else {
-            return false;
-        };
+        let mut sidecar = guard.take().expect("sidecar checked above");
         sidecar.stop();
         eprintln!(
             "[fw] sidecar stopped after {}s unused; the next dictation starts it again",
@@ -502,6 +505,23 @@ mod tests {
         assert!(fake.starts() >= start, "sidecar start {start} never ran");
     }
 
+    /// Waits for the running sidecar to print "ready".
+    fn wait_for_ready(stt: &FasterWhisperStt) {
+        let until = Instant::now() + Duration::from_secs(10);
+        let ready = || {
+            stt.inner
+                .sidecar
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|sc| sc.ready.get().is_some())
+        };
+        while !ready() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready(), "sidecar never became ready");
+    }
+
     const REPLY: &str = r#"echo '{"text":"hello again","latency_ms":1}'"#;
 
     fn quick(reply_base_ms: u64, load_ms: u64) -> Deadlines {
@@ -631,6 +651,7 @@ mod tests {
         );
         let stt = FasterWhisperStt::with_launcher("fake", launcher, quick(5_000, 10_000)).unwrap();
         wait_for_start(&fake, 1);
+        wait_for_ready(&stt);
         let first = fake.pid(1);
 
         assert!(!stt.inner.stop_if_idle(Duration::from_secs(3600)));
@@ -659,11 +680,42 @@ mod tests {
         );
         let stt = FasterWhisperStt::with_launcher("fake", launcher, quick(5_000, 10_000)).unwrap();
         wait_for_start(&fake, 1);
+        wait_for_ready(&stt);
         assert!(stt.inner.stop_if_idle(Duration::ZERO));
         // A dashboard upload or recovery, with no dictation to warm it up.
         let (text, _) = stt.inner.request("/nonexistent.wav", 1.0).unwrap();
         assert_eq!(text, "hello again");
         assert_eq!(fake.starts(), 2);
+    }
+
+    #[test]
+    fn a_sidecar_still_downloading_its_model_is_not_stopped_as_idle() {
+        let (fake, launcher) = FakeSidecar::new(
+            "idle-download",
+            &format!(
+                "echo downloading >&2\nwhile [ ! -e go ]; do sleep 0.05; done\necho ready >&2\nwhile read line; do {REPLY}; done"
+            ),
+        );
+        let stt = FasterWhisperStt::with_launcher("fake", launcher, quick(5_000, 1_000)).unwrap();
+        wait_for_start(&fake, 1);
+        std::thread::sleep(Duration::from_millis(700));
+
+        assert!(
+            !stt.inner.stop_if_idle(Duration::from_millis(500)),
+            "a downloading sidecar must not be stopped"
+        );
+        assert!(alive(&fake.pid(1)), "the download keeps running");
+
+        std::fs::write(fake.dir.join("go"), "").unwrap();
+        wait_for_ready(&stt);
+        assert!(
+            !stt.inner.stop_if_idle(Duration::from_millis(500)),
+            "idle time counts from ready, not from spawn"
+        );
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(stt.inner.stop_if_idle(Duration::from_millis(500)));
+        assert!(!alive(&fake.pid(1)));
+        assert_eq!(fake.starts(), 1);
     }
 
     #[test]
