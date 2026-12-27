@@ -34,6 +34,9 @@ kernels = { path = "crates/kernels" }
 ashpd = { version = "0.13", features = ["remote_desktop", "screencast", "screenshot"] }  # XDG portal text injection and screenshots
 url = "2"  # parse the portal screenshot file:// URI
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { version = "5", default-features = false, features = ["tokio"] }  # the fake screenshot portal in the tests
+
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "0.16.0", features = ["metal"] }
 
