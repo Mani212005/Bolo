@@ -408,6 +408,9 @@ mod tests {
         // Back to visible: a fresh start.
         hub.set_pill(pill(PillStyle::Small));
         wait_for("the helper to restart", || starts(&log) == 2);
+        wait_for("the supervisor to hold the restarted helper", || {
+            sup.running()
+        });
         sup.shutdown();
         assert!(!sup.running());
         let _ = std::fs::remove_dir_all(&dir);
