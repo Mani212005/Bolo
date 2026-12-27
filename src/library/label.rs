@@ -647,29 +647,21 @@ pub fn segments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::fixture::Rng;
     use crate::library::types::PromptId;
 
-    /// Tiny deterministic generator for the differential tests.
-    struct Rng(u64);
-    impl Rng {
-        fn next(&mut self) -> u64 {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            self.0
-        }
-        fn f(&mut self) -> f64 {
-            (self.next() % 20000) as f64 / 1000.0 - 10.0
-        }
+    /// A number in -10..10 from the shared deterministic generator.
+    fn f(r: &mut Rng) -> f64 {
+        (r.next() % 20000) as f64 / 1000.0 - 10.0
     }
 
     fn random_lattice(r: &mut Rng, n: usize, s: usize) -> Lattice {
         Lattice {
             n,
             s,
-            emit: (0..n * s).map(|_| r.f()).collect(),
-            init: (0..s).map(|_| r.f() / 3.0).collect(),
-            pen: (0..n).map(|_| (r.f() + 10.0) / 3.0).collect(),
+            emit: (0..n * s).map(|_| f(r)).collect(),
+            init: (0..s).map(|_| f(r) / 3.0).collect(),
+            pen: (0..n).map(|_| (f(r) + 10.0) / 3.0).collect(),
         }
     }
 

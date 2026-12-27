@@ -519,7 +519,7 @@ fn preview_source(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::library::api::tests::scratch;
 
     fn ingest(
         store: &mut Store,
@@ -701,23 +701,22 @@ mod tests {
 
     // ---- against a real store and file ----
 
-    fn scratch(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let d = std::env::temp_dir().join(format!(
-            "bolo-lib-corpus-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    /// `n` prompts about the harbor build, one per second from `from_ts`.
+    fn harbor_rows(from_ts: u64, n: u64) -> Vec<(u64, String)> {
+        (0..n)
+            .map(|i| {
+                (
+                    from_ts + i,
+                    format!("prompt number {i} about the harbor build"),
+                )
+            })
+            .collect()
     }
 
-    fn write_history(path: &Path, texts: &[(u64, &str)]) {
+    fn write_history<S: AsRef<str>>(path: &Path, texts: &[(u64, S)]) {
         let body: String = texts
             .iter()
-            .map(|(ts, t)| format!("{}\n", serde_json::json!({"id": format!("rec_{ts}"), "ts": ts, "kind": "dictation", "text": t})))
+            .map(|(ts, t)| format!("{}\n", serde_json::json!({"id": format!("rec_{ts}"), "ts": ts, "kind": "dictation", "text": t.as_ref()})))
             .collect();
         std::fs::write(path, body).unwrap();
     }
@@ -753,16 +752,7 @@ mod tests {
     fn ingest_is_idempotent_and_keeps_all_rows() {
         let dir = scratch("idem");
         let hist = dir.join("history.jsonl");
-        let texts: Vec<(u64, String)> = (0..30)
-            .map(|i| {
-                (
-                    1000 + i,
-                    format!("prompt number {i} about the harbor build"),
-                )
-            })
-            .collect();
-        let refs: Vec<(u64, &str)> = texts.iter().map(|(t, s)| (*t, s.as_str())).collect();
-        write_history(&hist, &refs);
+        write_history(&hist, &harbor_rows(1000, 30));
         let mut store = Store::open(&dir.join("lib")).unwrap();
         let r1 = ingest(&mut store, "mac", &hist, 5000, &[]).unwrap();
         assert_eq!((r1.rows_seen, r1.new, r1.reset.is_none()), (30, 30, true));
@@ -779,19 +769,7 @@ mod tests {
     fn clearing_ten_history_rows_never_purges_them_after_two_syncs() {
         let dir = scratch("clear-small");
         let hist = dir.join("history.jsonl");
-        let texts: Vec<(u64, String)> = (0..10)
-            .map(|i| {
-                (
-                    1000 + i,
-                    format!("prompt number {i} about the harbor build"),
-                )
-            })
-            .collect();
-        let refs: Vec<(u64, &str)> = texts
-            .iter()
-            .map(|(ts, text)| (*ts, text.as_str()))
-            .collect();
-        write_history(&hist, &refs);
+        write_history(&hist, &harbor_rows(1000, 10));
         let mut store = Store::open(&dir.join("lib")).unwrap();
         ingest(&mut store, "mac", &hist, 1, &[]).unwrap();
 
@@ -812,16 +790,14 @@ mod tests {
         let old: Vec<(u64, String)> = (0..10)
             .map(|i| (1000 + i, format!("old prompt {i} about the harbor build")))
             .collect();
-        let refs: Vec<(u64, &str)> = old.iter().map(|(t, x)| (*t, x.as_str())).collect();
-        write_history(&hist, &refs);
+        write_history(&hist, &old);
         let mut store = Store::open(&dir.join("lib")).unwrap();
         ingest(&mut store, "mac", &hist, 1, &[]).unwrap();
 
         let fresh: Vec<(u64, String)> = (0..3)
             .map(|i| (5000 + i, format!("fresh prompt {i} about the lantern app")))
             .collect();
-        let refs: Vec<(u64, &str)> = fresh.iter().map(|(t, x)| (*t, x.as_str())).collect();
-        write_history(&hist, &refs);
+        write_history(&hist, &fresh);
         let (_, report) = preview(Some(&store), "mac", &hist, &[]).unwrap();
         assert!(report.reset.is_some());
         let first = ingest(&mut store, "mac", &hist, 2, &[]).unwrap();
@@ -857,21 +833,13 @@ mod tests {
     fn a_single_delete_in_bolo_is_mirrored_only_after_two_stable_syncs() {
         let dir = scratch("single");
         let hist = dir.join("history.jsonl");
-        let texts: Vec<(u64, String)> = (0..30)
-            .map(|i| {
-                (
-                    1000 + i,
-                    format!("prompt number {i} about the harbor build"),
-                )
-            })
-            .collect();
-        let all: Vec<(u64, &str)> = texts.iter().map(|(t, s)| (*t, s.as_str())).collect();
+        let all = harbor_rows(1000, 30);
         write_history(&hist, &all);
         let mut store = Store::open(&dir.join("lib")).unwrap();
         ingest(&mut store, "mac", &hist, 1, &[]).unwrap();
 
         // Bolo deletes row 7 (rewrites the file without it)
-        let without: Vec<(u64, &str)> = all.iter().copied().filter(|(t, _)| *t != 1007).collect();
+        let without: Vec<(u64, String)> = all.iter().filter(|(t, _)| *t != 1007).cloned().collect();
         write_history(&hist, &without);
         let r = ingest(&mut store, "mac", &hist, 2, &[]).unwrap();
         assert_eq!((r.newly_absent, r.purged), (1, 0));
@@ -899,16 +867,7 @@ mod tests {
         let hist = dir.join("history.jsonl");
         // Below the mass-disappearance limit of 20, so only the missing and
         // empty file rules can keep these.
-        let texts: Vec<(u64, String)> = (0..10)
-            .map(|i| {
-                (
-                    1000 + i,
-                    format!("prompt number {i} about the harbor build"),
-                )
-            })
-            .collect();
-        let all: Vec<(u64, &str)> = texts.iter().map(|(t, s)| (*t, s.as_str())).collect();
-        write_history(&hist, &all);
+        write_history(&hist, &harbor_rows(1000, 10));
         let mut store = Store::open(&dir.join("lib")).unwrap();
         ingest(&mut store, "mac", &hist, 1, &[]).unwrap();
         std::fs::remove_file(&hist).unwrap();

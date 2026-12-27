@@ -318,6 +318,7 @@ mod tests {
     use super::*;
     use crate::config::PillConfig;
     use crate::events::testing::wait_for;
+    use crate::testkit::scratch_dir;
 
     fn pill(style: PillStyle) -> PillConfig {
         PillConfig {
@@ -346,20 +347,6 @@ mod tests {
         assert_eq!(decide(true, true), Action::Nothing);
         assert_eq!(decide(false, true), Action::Stop);
         assert_eq!(decide(false, false), Action::Nothing);
-    }
-
-    /// A fresh empty directory under the system temp dir.
-    fn scratch_dir(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "bolo-pill-test-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     /// A stand-in for bolo-pill: a script that appends a line to `log` when it
@@ -459,7 +446,7 @@ mod tests {
 
     #[test]
     fn supervisor_gives_up_on_a_helper_that_keeps_crashing_until_the_pill_is_toggled() {
-        let dir = scratch_dir("crash");
+        let dir = scratch_dir("pill-crash");
         let (script, log) = fake_helper(&dir, true);
         let hub = EventHub::spawn(pill(PillStyle::Small));
         let sup = start(

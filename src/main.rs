@@ -1030,7 +1030,10 @@ mod regression_audit_tests {
         // 1. Natural user hover circle with hand wobble (~2.1 path ratio) and ~325 deg angular arc
         let center = (600.0, 450.0);
         let mut tuned_detector = CircleGestureDetector::default();
+        // 2. Strict baseline detector (340 deg threshold) rejects the same natural gesture
+        let mut baseline_detector = CircleGestureDetector::new(340.0);
         let mut detected = None;
+        let mut baseline_detected = None;
 
         for index in 0..40 {
             let progress = (index as f64) / 39.0;
@@ -1042,26 +1045,14 @@ mod regression_audit_tests {
             if let Some(g) = tuned_detector.add(point, time) {
                 detected = Some(g);
             }
+            if let Some(g) = baseline_detector.add(point, time) {
+                baseline_detected = Some(g);
+            }
         }
         assert!(
             detected.is_some(),
             "Natural imperfect hover circle should be recognized"
         );
-
-        // 2. Strict baseline detector (340 deg threshold) rejects the same natural gesture
-        let mut baseline_detector = CircleGestureDetector::new(340.0);
-        let mut baseline_detected = None;
-        for index in 0..40 {
-            let progress = (index as f64) / 39.0;
-            let angle = 0.30 + progress * 5.67;
-            let wobble = if index % 2 == 0 { 4.0 } else { -4.0 };
-            let r = 55.0 + wobble;
-            let point = (center.0 + r * angle.cos(), center.1 + r * angle.sin());
-            let time = (index as f64) * 0.025;
-            if let Some(g) = baseline_detector.add(point, time) {
-                baseline_detected = Some(g);
-            }
-        }
         assert!(
             baseline_detected.is_none(),
             "Baseline 340.0 detector rejects loose natural loop"

@@ -680,6 +680,7 @@ pub async fn recover_pending(stt: &dyn SttProvider) -> Recovered {
 pub(crate) mod tests {
     use super::*;
     use crate::stt::tests::{transcript, ScriptedStt};
+    use crate::testkit::scratch_dir;
     use std::process::Command;
 
     const CHILD: &str = "BOLO_TEST_RECOVERY_CHILD";
@@ -692,19 +693,6 @@ pub(crate) mod tests {
                 ((t * 220.0 * std::f32::consts::TAU).sin() * 8000.0) as i16
             })
             .collect()
-    }
-
-    fn scratch_home(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let home = std::env::temp_dir().join(format!(
-            "bolo-recovery-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&home).unwrap();
-        home
     }
 
     /// Runs `test` in a child process with its own HOME, in `mode`.
@@ -892,7 +880,7 @@ pub(crate) mod tests {
             }
             _ => {}
         }
-        let home = scratch_home("crash");
+        let home = scratch_dir("recovery-crash");
         let crashed = child(TEST, &home, "record");
         assert!(!crashed.status.success(), "the recording child must crash");
 
@@ -965,7 +953,7 @@ pub(crate) mod tests {
             );
             return;
         }
-        let home = scratch_home("failed");
+        let home = scratch_dir("failed");
         let out = child(TEST, &home, "run");
         assert!(
             out.status.success(),
@@ -1006,7 +994,7 @@ pub(crate) mod tests {
             assert_eq!(recover(vec![]), Recovered::default());
             return;
         }
-        let home = scratch_home("dedupe");
+        let home = scratch_dir("dedupe");
         let out = child(TEST, &home, "run");
         assert!(
             out.status.success(),
@@ -1046,7 +1034,7 @@ pub(crate) mod tests {
             assert!(stt.calls.lock().unwrap().is_empty());
             return;
         }
-        let home = scratch_home("checkpoint-in-history");
+        let home = scratch_dir("checkpoint-in-history");
         let out = child(TEST, &home, "run");
         assert!(
             out.status.success(),

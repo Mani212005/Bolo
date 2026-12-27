@@ -901,14 +901,8 @@ mod unit_key_tests {
 
 #[cfg(test)]
 mod demo_tests {
+    use super::api::tests::scratch;
     use super::write_demo;
-
-    fn scratch(tag: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("bl-demo-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
 
     #[test]
     fn demo_writes_into_a_new_or_empty_folder() {
@@ -940,6 +934,19 @@ mod sync_defer_tests {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
 
+    /// One imported history row: id `imp-i`, ten seconds and `i` before `ts`.
+    fn import_row(ts: u64, i: u64) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "id": format!("imp-{i}"),
+                "ts": ts - 10 - i,
+                "kind": "dictation",
+                "text": format!("Imported prompt {i}."),
+            })
+        )
+    }
+
     #[test]
     fn scheduled_sync_defers_mid_scan_without_rebuilding_engine_when_nothing_purged() {
         let (lib, root) = api::tests::synthetic_library("defer-skip", 30);
@@ -960,19 +967,7 @@ mod sync_defer_tests {
 
         let imports = lib.paths.imports();
         std::fs::create_dir_all(&imports).unwrap();
-        let extra_import: String = (0..2)
-            .map(|i| {
-                format!(
-                    "{}\n",
-                    serde_json::json!({
-                        "id": format!("imp-{i}"),
-                        "ts": ts - 10 - i,
-                        "kind": "dictation",
-                        "text": format!("Imported prompt {i}."),
-                    })
-                )
-            })
-            .collect();
+        let extra_import: String = (0..2).map(|i| import_row(ts, i)).collect();
         std::fs::write(imports.join("extra.jsonl"), extra_import).unwrap();
 
         let socket = root.join("bolo.sock");
@@ -1015,18 +1010,11 @@ mod sync_defer_tests {
         let imports = lib.paths.imports();
         std::fs::create_dir_all(&imports).unwrap();
         let import_path = imports.join("extra.jsonl");
-        let import_row = |i: u64| {
-            format!(
-                "{}\n",
-                serde_json::json!({
-                    "id": format!("imp-{i}"),
-                    "ts": ts - 10 - i,
-                    "kind": "dictation",
-                    "text": format!("Imported prompt {i}."),
-                })
-            )
-        };
-        std::fs::write(&import_path, format!("{}{}", import_row(0), import_row(1))).unwrap();
+        std::fs::write(
+            &import_path,
+            format!("{}{}", import_row(ts, 0), import_row(ts, 1)),
+        )
+        .unwrap();
 
         let initial = lib.sync(SyncOptions::default()).unwrap();
         assert_eq!(initial.prompts, 32);
@@ -1054,7 +1042,12 @@ mod sync_defer_tests {
 
         std::fs::write(
             &import_path,
-            format!("{}{}{}", import_row(0), import_row(1), import_row(2)),
+            format!(
+                "{}{}{}",
+                import_row(ts, 0),
+                import_row(ts, 1),
+                import_row(ts, 2)
+            ),
         )
         .unwrap();
 
