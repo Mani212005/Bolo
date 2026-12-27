@@ -422,10 +422,19 @@ mod tests {
     #[test]
     fn meaning_search_finds_a_sentence_sharing_no_exact_words() {
         let (engine, store, dir) = setup("meaning", TEXTS);
+        // The query shares no word with the coupon sentence, so only a vector
+        // can find it; the closure stands for a model that knows what it means.
+        let query = "discount voucher mistake";
+        let words: Vec<String> = query.split(' ').map(String::from).collect();
+        let coupon = TEXTS.iter().find(|(_, t)| t.contains("coupon")).unwrap().1;
+        assert_eq!(lexical_score(&words, coupon), 0.0);
+        let meant = |_: &str| qv("checkout totals are wrong when a coupon is applied");
         let hits = engine
-            .search(&store, &parse_query("coupon rounding wrong totals"), &qv, 5)
+            .search(&store, &parse_query(query), &meant, 5)
             .unwrap();
+        assert!(!hits.is_empty());
         assert!(hits[0].text.contains("coupon"), "{hits:?}");
+        assert_eq!(hits[0].via, "meaning");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

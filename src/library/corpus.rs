@@ -836,36 +836,6 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_history_file_never_purges_prompts_after_two_syncs() {
-        let dir = scratch("missing-file");
-        let hist = dir.join("history.jsonl");
-        let texts: Vec<(u64, String)> = (0..10)
-            .map(|i| {
-                (
-                    2000 + i,
-                    format!("prompt number {i} about the harbor build"),
-                )
-            })
-            .collect();
-        let refs: Vec<(u64, &str)> = texts
-            .iter()
-            .map(|(ts, text)| (*ts, text.as_str()))
-            .collect();
-        write_history(&hist, &refs);
-        let mut store = Store::open(&dir.join("lib")).unwrap();
-        ingest(&mut store, "mac", &hist, 1, &[]).unwrap();
-        std::fs::remove_file(&hist).unwrap();
-
-        for now in [2, 3] {
-            let report = ingest(&mut store, "mac", &hist, now, &[]).unwrap();
-            assert_eq!(report.purged, 0);
-            assert!(report.reset.is_some());
-            assert_eq!(store.live_prompts().unwrap().len(), 10);
-        }
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
     fn bolo_row_ids_keep_same_second_identical_dictations_distinct() {
         let dir = scratch("row-ids");
         let hist = dir.join("history.jsonl");
@@ -927,7 +897,9 @@ mod tests {
     fn clear_all_and_a_missing_file_keep_every_prompt() {
         let dir = scratch("clear");
         let hist = dir.join("history.jsonl");
-        let texts: Vec<(u64, String)> = (0..30)
+        // Below the mass-disappearance limit of 20, so only the missing and
+        // empty file rules can keep these.
+        let texts: Vec<(u64, String)> = (0..10)
             .map(|i| {
                 (
                     1000 + i,
@@ -945,7 +917,7 @@ mod tests {
             assert!(r.reset.is_some());
             assert_eq!(r.purged, 0);
         }
-        assert_eq!(store.live_prompts().unwrap().len(), 30);
+        assert_eq!(store.live_prompts().unwrap().len(), 10);
         // an empty file left by clear-all, then a few new dictations
         std::fs::write(&hist, "").unwrap();
         let r = ingest(&mut store, "mac", &hist, 7, &[]).unwrap();
@@ -953,7 +925,7 @@ mod tests {
         write_history(&hist, &[(9000, "a brand new dictation after the clear")]);
         let r = ingest(&mut store, "mac", &hist, 8, &[]).unwrap();
         assert_eq!(r.purged, 0);
-        assert_eq!(store.live_prompts().unwrap().len(), 31);
+        assert_eq!(store.live_prompts().unwrap().len(), 11);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
