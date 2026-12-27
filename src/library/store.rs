@@ -214,7 +214,8 @@ impl Store {
         Ok(store)
     }
 
-    /// Opens an existing store without the ability to change it (for `--dry-run`).
+    /// Opens an existing store without the ability to change it (`--dry-run`, exports,
+    /// and the library's read-only helpers that must not wait on a running sync).
     pub fn open_readonly(dir: &Path) -> anyhow::Result<Option<Store>> {
         let path = Self::db_path(dir);
         if !path.exists() {
