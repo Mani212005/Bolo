@@ -383,6 +383,24 @@ fn insert_text(
         .context("pipeline gone")
 }
 
+/// Splices the clipboard into the recording dictation: shows it among the live
+/// words, cuts the segment there and posts `notice` for its char count. Says
+/// whether the clipboard had text.
+fn splice_clipboard(s: &Shared, cfg: &Config, notice: impl FnOnce(usize) -> String) -> bool {
+    let Some(text) = read_clipboard() else {
+        return false;
+    };
+    let n = text.chars().count();
+    if let Some(live) = s.events.live() {
+        live.paste(&text);
+    }
+    if let Some(tx) = s.control_tx.as_ref() {
+        let _ = tx.send(Control::CutSegment(text));
+    }
+    notify(cfg, &notice(n));
+    true
+}
+
 /// The audio thread hands one endpointer result of dictation `session` to the
 /// pipeline, with the `checkpoint` its speech was written to. Says whether
 /// capture goes on: a splice keeps the stream.
@@ -2320,36 +2338,17 @@ fn handle_client_with(
                 (phase, _) => format!("busy {}", phase.as_str()),
             }
         }
-        // Splices the clipboard into the dictation; `copy-splice` copies the
-        // selection first and, unlike `quick-splice`, has nothing to do while paused.
-        cmd @ ("quick-splice" | "copy-splice") => {
-            let copy = cmd == "copy-splice";
+        "quick-splice" => {
             let mut s = shared.lock().unwrap();
             match s.phase {
                 Phase::Recording => {
-                    if copy {
-                        copy_selection();
-                    }
-                    if let Some(text) = read_clipboard() {
-                        let n = text.chars().count();
-                        if let Some(live) = s.events.live() {
-                            live.paste(&text);
-                        }
-                        if let Some(tx) = s.control_tx.as_ref() {
-                            let _ = tx.send(Control::CutSegment(text));
-                        }
-                        if copy {
-                            notify(cfg, &format!("Copied & spliced {n} chars"));
-                            "ok copied and spliced".to_string()
-                        } else {
-                            notify(cfg, &format!("Spliced {n} chars from clipboard"));
-                            "ok spliced".to_string()
-                        }
+                    if splice_clipboard(&s, cfg, |n| format!("Spliced {n} chars from clipboard")) {
+                        "ok spliced".to_string()
                     } else {
                         "err clipboard empty".to_string()
                     }
                 }
-                Phase::Paused if !copy => {
+                Phase::Paused => {
                     if let Some(text) = read_clipboard() {
                         let n = text.chars().count();
                         // Resuming must not insert it a second time.
@@ -2358,6 +2357,20 @@ fn handle_client_with(
                         drop(s);
                         notify(cfg, &format!("Inserted {n} chars from clipboard"));
                         "ok inserted".to_string()
+                    } else {
+                        "err clipboard empty".to_string()
+                    }
+                }
+                phase => format!("err not recording (phase: {})", phase.as_str()),
+            }
+        }
+        "copy-splice" => {
+            let s = shared.lock().unwrap();
+            match s.phase {
+                Phase::Recording => {
+                    copy_selection();
+                    if splice_clipboard(&s, cfg, |n| format!("Copied & spliced {n} chars")) {
+                        "ok copied and spliced".to_string()
                     } else {
                         "err clipboard empty".to_string()
                     }
