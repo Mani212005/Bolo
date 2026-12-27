@@ -2,6 +2,8 @@ pub mod freeze;
 pub mod gesture;
 #[cfg(any(target_os = "linux", test))]
 pub mod linux;
+#[cfg(all(test, target_os = "linux"))]
+mod linux_portal_tests;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod shot;

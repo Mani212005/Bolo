@@ -25,6 +25,27 @@ pub fn shot_from_selection(crop: &RgbImage, frame: Option<&RgbImage>, budget: Bu
     shot::render(crop, frame, region, budget)
 }
 
+/// The runtime every portal call runs on, for the life of the process.
+///
+/// ashpd keeps one D-Bus connection for the whole process, and that
+/// connection's reader and executor tasks run on the runtime that was current
+/// when it was first made. A runtime made for one capture and dropped after it
+/// takes them down, and every later capture then waits for an answer to a
+/// request that was never sent.
+#[cfg(target_os = "linux")]
+fn portal_runtime() -> Result<&'static tokio::runtime::Runtime> {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    if let Some(runtime) = RUNTIME.get() {
+        return Ok(runtime);
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("bolo-portal")
+        .enable_all()
+        .build()?;
+    Ok(RUNTIME.get_or_init(|| runtime))
+}
+
 /// Captures the area the user selects in the portal dialog. `on_captured`
 /// runs as soon as the portal hands back the selected area.
 #[allow(dead_code)]
@@ -40,13 +61,15 @@ pub fn capture_shot(budget: Budget, on_captured: &dyn Fn()) -> Result<Shot> {
                 }
             };
             let crop = portal_screenshot(true).await?;
-            on_captured();
-            Ok(shot_from_selection(&crop, frame.as_ref(), budget))
+            Ok::<_, anyhow::Error>((frame, crop))
         };
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => tokio::task::block_in_place(|| handle.block_on(fut)),
-            Err(_) => tokio::runtime::Runtime::new()?.block_on(fut),
-        }
+        let runtime = portal_runtime()?;
+        let (frame, crop) = match tokio::runtime::Handle::try_current() {
+            Ok(_) => tokio::task::block_in_place(|| wait_for(runtime, fut))?,
+            Err(_) => wait_for(runtime, fut)?,
+        };
+        on_captured();
+        Ok(shot_from_selection(&crop, frame.as_ref(), budget))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -55,6 +78,20 @@ pub fn capture_shot(budget: Budget, on_captured: &dyn Fn()) -> Result<Shot> {
             "Linux portal screenshot unavailable on non-Linux platform"
         ))
     }
+}
+
+/// Runs `fut` on `runtime` and waits for it here, whatever thread this is.
+#[cfg(target_os = "linux")]
+fn wait_for<T: Send + 'static>(
+    runtime: &tokio::runtime::Runtime,
+    fut: impl std::future::Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    runtime.spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+    rx.recv()
+        .map_err(|_| anyhow!("the portal task ended without an answer"))?
 }
 
 /// One portal screenshot, decoded. The portal writes the image to a file
