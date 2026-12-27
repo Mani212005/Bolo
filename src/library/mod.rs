@@ -149,7 +149,6 @@ pub struct ActionEffect {
 #[derive(Default)]
 pub struct SyncState {
     pub running: bool,
-    pub started: u64,
     pub last: Option<SyncReport>,
     pub error: Option<String>,
 }
@@ -425,7 +424,6 @@ impl Library {
                 return false;
             }
             st.running = true;
-            st.started = now_secs();
             st.error = None;
         }
         let lib = Arc::clone(self);
@@ -695,11 +693,6 @@ impl Library {
             {
                 let store = self.store.lock().unwrap();
                 store.set_meta("weights", &serde_json::to_string(&best.tunable())?)?;
-                let mut h = Sha256::new();
-                for g in &gold {
-                    h.update(g.id.as_bytes());
-                }
-                store.set_meta("weights_gold_hash", &format!("{:x}", h.finalize())[..16])?;
             }
             *self.weights.lock().unwrap() = best;
             self.reload(false)?;

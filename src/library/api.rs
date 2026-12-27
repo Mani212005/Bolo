@@ -252,7 +252,7 @@ fn status(lib: &Arc<Library>) -> anyhow::Result<Value> {
         "weights_tuned": tuned,
         "last_sync": last_sync,
         "last_scan": scan.map(|(at, outcome, rows)| json!({ "at": at, "outcome": outcome, "rows": rows })),
-        "sync": { "running": st.running, "started": st.started, "error": st.error, "last": st.last },
+        "sync": { "running": st.running, "error": st.error, "last": st.last },
         "disk_free_gib": free.map(|f| (f as f64 / 1073741824.0 * 10.0).round() / 10.0),
         "disk_needed_gib": MIN_FREE_BYTES as f64 / 1073741824.0,
         "model_work": match model_work_allowed(free) { Ok(()) => "allowed".to_string(), Err(why) => why },
