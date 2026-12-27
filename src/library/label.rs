@@ -328,7 +328,7 @@ pub struct PromptData {
 /// The owner's labelled sentences, by label: what similarity is measured against.
 #[derive(Default)]
 pub struct Examples {
-    /// `(state, embedding, prompt)`.
+    /// `(state, embedding)`.
     pub items: Vec<(usize, Vec<f32>)>,
     pub states: usize,
 }
