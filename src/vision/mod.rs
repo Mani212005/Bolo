@@ -16,7 +16,6 @@ use std::time::{Duration, SystemTime};
 
 pub const DEFAULT_MAX_AGE_SECS: u64 = 7 * 24 * 3600; // 7 days
 pub const DEFAULT_MAX_BYTES: u64 = 500 * 1024 * 1024; // 500 MB
-pub const ACCIDENTAL_THRESHOLD_SECS: f64 = 2.5;
 
 /// One finished capture: the framed crop, and the small full-screen context
 /// image when the platform captured the whole display.
@@ -191,15 +190,6 @@ pub fn delivered_images(
     out
 }
 
-/// Evaluates if a completed recording session should be discarded as an accidental tap.
-pub fn is_accidental_session(has_transcript: bool, has_context: bool, duration_s: f64) -> bool {
-    if has_transcript || has_context {
-        false
-    } else {
-        duration_s < ACCIDENTAL_THRESHOLD_SECS
-    }
-}
-
 /// Writes the structured Markdown context bundle (context.md) to disk.
 pub fn write_context_bundle(
     session_dir: &Path,
@@ -327,16 +317,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         let _ = std::fs::create_dir_all(&path);
         path
-    }
-
-    #[test]
-    fn test_accidental_session_policy() {
-        assert!(is_accidental_session(false, false, 1.5));
-        assert!(is_accidental_session(false, false, 2.49));
-        assert!(!is_accidental_session(false, false, 2.5));
-        assert!(!is_accidental_session(true, false, 1.0));
-        assert!(!is_accidental_session(false, true, 0.5));
-        assert!(!is_accidental_session(true, true, 0.5));
     }
 
     #[test]
@@ -580,7 +560,7 @@ mod tests {
         assert!(context.exists());
         assert!(captured.region_fraction < shot::CONTEXT_FRACTION);
 
-        // 3. Verify accidental session policy keeps session with context even if duration is short and no speech
+        // 3. The context image is delivered even with no speech
         let delivered = delivered_images(
             std::slice::from_ref(&img_path),
             std::slice::from_ref(&captured),
@@ -588,7 +568,6 @@ mod tests {
             "",
         );
         assert_eq!(delivered, vec![img_path.clone(), context]);
-        assert!(!is_accidental_session(false, !delivered.is_empty(), 1.0));
 
         // 4. Bundle markdown
         let md_path = write_context_bundle(&session_dir, "", &delivered)?;

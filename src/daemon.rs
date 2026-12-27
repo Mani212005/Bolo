@@ -859,10 +859,6 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                     }
                 }
 
-                if endpointer_resources.is_none() {
-                    endpointer_resources = vad::EndpointerResources::new().ok();
-                }
-
                 loop {
                     // The segment's speech goes to disk as it is heard, so a
                     // crash mid-dictation leaves it for recovery.
@@ -875,8 +871,15 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                             recording.hear(samples);
                         }
                     };
+                    // Built on first use and kept for the next segment; a failed
+                    // build is the segment's error, tried again at the next one.
                     let result = match endpointer_resources.as_mut() {
-                        Some(res) => vad::run_endpointer_with(
+                        Some(res) => Ok(res),
+                        None => vad::EndpointerResources::new()
+                            .map(|res| endpointer_resources.insert(res)),
+                    }
+                    .and_then(|res| {
+                        vad::run_endpointer_with(
                             audio_rx.clone(),
                             control_rx.clone(),
                             &vad_cfg,
@@ -885,17 +888,8 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
                             &|chunk, speech| events.hear(chunk, speech),
                             &mut on_speech,
                             res,
-                        ),
-                        None => vad::run_endpointer(
-                            audio_rx.clone(),
-                            control_rx.clone(),
-                            &vad_cfg,
-                            info.sample_rate,
-                            vad_cfg.auto_endpoint,
-                            &|chunk, speech| events.hear(chunk, speech),
-                            &mut on_speech,
-                        ),
-                    };
+                        )
+                    });
                     // A splice keeps the stream: capture goes on seamlessly.
                     if matches!(&result, Ok(utt) if matches!(utt.reason, StopReason::Splice(_))) {
                         if hand_over(
@@ -1815,12 +1809,8 @@ fn finalize(
         _ => "",
     };
 
-    let (vision_session_dir, captured_images, session_duration_s) = {
+    let (vision_session_dir, captured_images) = {
         let mut s = shared.lock().unwrap();
-        let duration = s
-            .toggle_t0
-            .map(|t| t.elapsed().as_secs_f64())
-            .unwrap_or(0.0);
         let dir = s.vision_session_dir.take();
         let images = delivered_images(&s, cfg, transcript_text);
         s.captured_context_images.clear();
@@ -1828,14 +1818,14 @@ fn finalize(
         s.capture_in_flight = false;
         s.vision_detector = None;
         s.frozen = None;
-        (dir, images, duration)
+        (dir, images)
     };
 
     let has_transcript = !transcript_text.trim().is_empty();
     let has_context = !captured_images.is_empty();
 
-    if crate::vision::is_accidental_session(has_transcript, has_context, session_duration_s) {
-        eprintln!("[vision] accidental short recording (<2.5s) discarded");
+    if !has_transcript && !has_context {
+        eprintln!("[vision] recording with no words and no context image discarded");
         if let Some(session_dir) = vision_session_dir {
             let _ = std::fs::remove_dir_all(&session_dir);
         }
