@@ -384,12 +384,27 @@ pub struct WhisperConfig {
     /// ggml model name as published in ggerganov/whisper.cpp on Hugging Face
     /// (e.g. "large-v3-turbo", "small.en", "base.en").
     pub model: String,
+    /// The local model stays in memory between dictations and is let go
+    /// after this many minutes without one, so an unused Bolo holds little
+    /// memory. The next dictation loads it again while you speak. 0 keeps
+    /// it loaded.
+    pub unload_after_idle_minutes: u64,
+}
+
+impl WhisperConfig {
+    /// How long the local model may go unused before it is let go; `None`
+    /// keeps it loaded.
+    pub fn unload_after(&self) -> Option<std::time::Duration> {
+        (self.unload_after_idle_minutes > 0)
+            .then(|| std::time::Duration::from_secs(self.unload_after_idle_minutes * 60))
+    }
 }
 
 impl Default for WhisperConfig {
     fn default() -> Self {
         Self {
             model: "large-v3-turbo".to_string(),
+            unload_after_idle_minutes: 10,
         }
     }
 }
@@ -585,6 +600,22 @@ mod tests {
         let shipped = Config::load(Path::new("config.toml")).unwrap().pill;
         assert_eq!(shipped.style, PillStyle::Small);
         assert!(shipped.show_when_idle);
+    }
+
+    #[test]
+    fn the_local_model_is_let_go_after_ten_idle_minutes_unless_kept() {
+        use std::time::Duration;
+        let shipped = Config::load(Path::new("config.toml")).unwrap().stt.whisper;
+        assert_eq!(shipped.unload_after(), Some(Duration::from_secs(600)));
+        assert_eq!(
+            WhisperConfig::default().unload_after(),
+            Some(Duration::from_secs(600))
+        );
+        let kept: WhisperConfig =
+            toml::from_str("model = \"base.en\"\nunload_after_idle_minutes = 0").unwrap();
+        assert_eq!(kept.unload_after(), None);
+        let quick: WhisperConfig = toml::from_str("unload_after_idle_minutes = 2").unwrap();
+        assert_eq!(quick.unload_after(), Some(Duration::from_secs(120)));
     }
 
     #[test]

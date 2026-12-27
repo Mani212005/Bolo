@@ -117,6 +117,8 @@ pub(crate) struct Shared {
     pub(crate) captures: Vec<crate::vision::Captured>,
     /// A capture is running (on Linux, its screenshot dialog may be open).
     pub(crate) capture_in_flight: bool,
+    /// Signalled when a running capture finishes or is given up.
+    capture_settled: Arc<Condvar>,
     /// The screen grabbed when Control went down, while it stays down: the
     /// captures of that hold are cut from it ([`crate::vision::freeze`]).
     pub(crate) frozen: Option<Arc<Frozen>>,
@@ -132,6 +134,13 @@ impl Shared {
         self.pause_pending = false;
         self.finish_after_pause = false;
         self.pause_settled.notify_all();
+    }
+
+    /// The running capture finished or was given up: a finished dictation
+    /// waiting for it goes on at once.
+    fn settle_capture(&mut self) {
+        self.capture_in_flight = false;
+        self.capture_settled.notify_all();
     }
 
     /// The only way to change the phase: every change is published, so the
@@ -279,6 +288,31 @@ fn add_segment(
         audio_id,
         duration_s,
     });
+}
+
+/// How often the idle unloader looks, at most.
+const IDLE_UNLOAD_CHECK: Duration = Duration::from_secs(30);
+
+/// Lets the speech model go once it has gone unused for `after` while no
+/// dictation runs, so an idle Bolo holds little memory. The next dictation
+/// loads it again as it starts ([`crate::stt::SttProvider::warmup`]).
+fn spawn_idle_unload(
+    stt: Arc<dyn crate::stt::SttProvider>,
+    shared: Arc<Mutex<Shared>>,
+    after: Duration,
+) {
+    let check = (after / 4).clamp(Duration::from_millis(100), IDLE_UNLOAD_CHECK);
+    let spawned = std::thread::Builder::new()
+        .name("bolo-stt-idle".into())
+        .spawn(move || loop {
+            std::thread::sleep(check);
+            if shared.lock().unwrap().phase == Phase::Idle {
+                stt.unload_if_idle(after);
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("[stt] idle unload cannot start: {e}");
+    }
 }
 
 /// Recovers leftover drafts and checkpoints in the background.
@@ -784,6 +818,9 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
         events: events.clone(),
         ..Shared::default()
     }));
+    if let Some(after) = cfg.stt.whisper.unload_after() {
+        spawn_idle_unload(Arc::clone(&stt), Arc::clone(&shared), after);
+    }
     let (start_tx, start_rx) = crossbeam_channel::unbounded::<()>();
     let (pipeline_tx, pipeline_rx) = crossbeam_channel::unbounded::<PipelineMsg>();
 
@@ -799,16 +836,14 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
             // Created lazily on first recording (keeps idle RSS lean before
             // first use) and reused across all subsequent recordings/splices.
             let mut endpointer_resources: Option<vad::EndpointerResources> = None;
-            let mut stt_warmed = false;
             for () in start_rx.iter() {
-                if !stt_warmed {
-                    stt_warmed = true;
-                    let stt_warm = Arc::clone(&stt);
-                    std::thread::Builder::new()
-                        .name("bolo-stt-warmup".into())
-                        .spawn(move || stt_warm.warmup())
-                        .ok();
-                }
+                // The model gets ready while the user speaks: loaded again if
+                // it was let go after sitting idle, a no-op when it is warm.
+                let stt_warm = Arc::clone(&stt);
+                std::thread::Builder::new()
+                    .name("bolo-stt-warmup".into())
+                    .spawn(move || stt_warm.warmup())
+                    .ok();
                 // The cue is the first thing that happens, in step with the pill:
                 // it must not wait for the microphone to open (50-100 ms), and
                 // starting it first keeps most of it out of the recording.
@@ -1335,18 +1370,22 @@ async fn paste(
 /// Linux screenshot dialog the user has not confirmed yet.
 const CAPTURE_WAIT: Duration = Duration::from_secs(30);
 
-/// Waits until no capture is running, at most `limit`.
+/// Waits until no capture is running, at most `limit`. Wakes the moment the
+/// capture lands, so the words wait no longer than the capture itself.
 fn wait_for_capture(shared: &Arc<Mutex<Shared>>, limit: Duration) {
-    let started = Instant::now();
-    let mut logged = false;
-    while shared.lock().unwrap().capture_in_flight && started.elapsed() < limit {
-        if !logged {
-            eprintln!("[vision] waiting for the screen capture to finish");
-            logged = true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    let s = shared.lock().unwrap();
+    if !s.capture_in_flight {
+        return;
     }
-    if started.elapsed() >= limit {
+    eprintln!("[vision] waiting for the screen capture to finish");
+    let started = Instant::now();
+    let settled = Arc::clone(&s.capture_settled);
+    let (s, wait) = settled
+        .wait_timeout_while(s, limit, |s| s.capture_in_flight)
+        .unwrap();
+    drop(s);
+    eprintln!("[vision] capture wait_ms={}", started.elapsed().as_millis());
+    if wait.timed_out() {
         cancel_capture(shared);
     }
 }
@@ -1356,7 +1395,7 @@ fn cancel_capture(shared: &Arc<Mutex<Shared>>) {
     if !s.capture_in_flight {
         return;
     }
-    s.capture_in_flight = false;
+    s.settle_capture();
     let finished: Vec<PathBuf> = s
         .captures
         .iter()
@@ -1787,7 +1826,7 @@ fn finalize(
         let images = delivered_images(&s, cfg, transcript_text);
         s.captured_context_images.clear();
         s.captures.clear();
-        s.capture_in_flight = false;
+        s.settle_capture();
         s.vision_detector = None;
         s.frozen = None;
         (dir, images)
@@ -2015,7 +2054,7 @@ fn finish_capture(
         }
         return false;
     }
-    s.capture_in_flight = false;
+    s.settle_capture();
     match result {
         Ok(captured) => {
             eprintln!("[vision] captured context image: {}", img_path.display());
@@ -2932,6 +2971,88 @@ mod tests {
         let state = shared.lock().unwrap();
         assert!(!state.capture_in_flight);
         assert!(state.captured_context_images.is_empty());
+    }
+
+    /// Counts the idle unloader's calls.
+    #[derive(Default)]
+    struct IdleProbe {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::stt::SttProvider for IdleProbe {
+        async fn transcribe(&self, _wav: &[u8]) -> anyhow::Result<crate::stt::Transcript> {
+            anyhow::bail!("not used")
+        }
+        fn unload_if_idle(&self, idle: Duration) {
+            assert_eq!(idle, Duration::from_millis(200));
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn the_model_is_let_go_only_while_no_dictation_runs() {
+        let (shared, _hub, _cfg) = daemon_state();
+        shared.lock().unwrap().set_phase(Phase::Recording);
+        let probe = Arc::new(IdleProbe::default());
+        spawn_idle_unload(
+            Arc::clone(&probe) as Arc<dyn crate::stt::SttProvider>,
+            Arc::clone(&shared),
+            Duration::from_millis(200),
+        );
+        let calls = || probe.calls.load(std::sync::atomic::Ordering::SeqCst);
+        // A dictation longer than the idle time keeps its model.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(calls(), 0, "unloaded while recording");
+        shared.lock().unwrap().set_phase(Phase::Processing);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(calls(), 0, "unloaded while transcribing");
+        shared.lock().unwrap().set_phase(Phase::Idle);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while calls() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "never offered to unload when idle"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_finished_dictation_goes_on_once_its_capture_lands() {
+        let (shared, _hub, _cfg) = daemon_state();
+        shared.lock().unwrap().capture_in_flight = true;
+        let capture = {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                shared.lock().unwrap().settle_capture();
+            })
+        };
+        let started = Instant::now();
+        wait_for_capture(&shared, Duration::from_secs(30));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "waited {:?} for a capture that landed after 50 ms",
+            started.elapsed()
+        );
+        assert!(!shared.lock().unwrap().capture_in_flight);
+        capture.join().unwrap();
+    }
+
+    #[test]
+    fn a_capture_that_never_lands_is_given_up() {
+        let (shared, _hub, _cfg) = daemon_state();
+        let image = std::env::temp_dir().join("bolo-never-lands/context-1.png");
+        {
+            let mut s = shared.lock().unwrap();
+            s.capture_in_flight = true;
+            s.captured_context_images.push(image);
+        }
+        wait_for_capture(&shared, Duration::from_millis(50));
+        let s = shared.lock().unwrap();
+        assert!(!s.capture_in_flight);
+        assert!(s.captured_context_images.is_empty());
     }
 
     #[test]

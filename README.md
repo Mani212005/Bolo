@@ -144,6 +144,7 @@ Bolo configuration files live in `~/.config/bolo/`:
 
   [stt.whisper]
   model = "small.en"          # "tiny.en", "base.en", "small.en", "large-v3-turbo"
+  unload_after_idle_minutes = 10 # free the local model's memory after this long unused; 0 keeps it loaded
 
   [groq]
   model = "whisper-large-v3"
@@ -179,7 +180,7 @@ Bolo configuration files live in `~/.config/bolo/`:
   # api_key = "..."          # optional: config, else TYPESAFE_API_KEY / OPENROUTER_API_KEY from env or ~/.env
   ```
 
-  **Parakeet** transcribes while you speak, so your words are there right after you stop, however long you spoke. To use it: choose it in the dashboard (or set `provider = "parakeet"`), run `./install.sh` again, and start Bolo again. It needs a Mac with Apple silicon, macOS 14, and about 1 GB of disk; the 483 MB model is downloaded once. Whisper stays loaded beside it and does the work until Parakeet is ready, and whenever it fails. On clear speech it makes slightly more mistakes than Whisper `small.en`, on quiet speech fewer. It knows 25 European languages; for others keep Whisper.
+  **Parakeet** transcribes while you speak, so your words are there right after you stop, however long you spoke. To use it: choose it in the dashboard (or set `provider = "parakeet"`), run `./install.sh` again, and start Bolo again. It needs a Mac with Apple silicon, macOS 14, and about 1 GB of disk; the 483 MB model is downloaded once. Whisper runs beside it and does the work until Parakeet is ready, and whenever it fails. On clear speech it makes slightly more mistakes than Whisper `small.en`, on quiet speech fewer. It knows 25 European languages; for others keep Whisper.
 
 - **`~/.config/bolo/vocabulary.txt`**: Custom word prompts (names, brand terms, acronyms), one per line. If a word still comes out wrong, name what Bolo writes instead: `Groq = Grok, Grock`.
 - **`~/.config/bolo/enhance_prompt.txt`**: Prompt template for AI enhancement.

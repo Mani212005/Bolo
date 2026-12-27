@@ -679,6 +679,7 @@ mod tests {
         let stt = WhisperStt::new(
             &WhisperConfig {
                 model: var("BOLO_LIVE_MODEL"),
+                ..WhisperConfig::default()
             },
             "en",
         )

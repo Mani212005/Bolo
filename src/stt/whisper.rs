@@ -12,15 +12,75 @@ use whisper_rs::{
 
 /// Local whisper.cpp backend. Audio never leaves the machine.
 pub struct WhisperStt {
-    ctx: Arc<WhisperContext>,
-    /// Reused across utterances so we do not allocate/free ~240 MB of KV and
-    /// compute buffers on every dictation.
-    state: Arc<Mutex<Option<WhisperState>>>,
+    engine: Arc<Mutex<Engine>>,
     model: String,
     language: String,
     threads: i32,
     /// How long the encoder took for one window, in the last listen.
     encoder_time: Arc<Mutex<Duration>>,
+}
+
+/// The loaded model and its decode state. Both stay in memory between
+/// dictations and are let go together after the model sits unused.
+struct Engine {
+    path: PathBuf,
+    model: String,
+    ctx: Option<WhisperContext>,
+    /// Reused across utterances so we do not allocate/free ~240 MB of KV and
+    /// compute buffers on every dictation.
+    state: Option<WhisperState>,
+    /// When the model was last loaded, warmed up or used.
+    last_used: Instant,
+}
+
+impl Engine {
+    /// The decode state, loading the model and allocating the state first
+    /// when they are not in memory.
+    fn ready(&mut self) -> anyhow::Result<&mut WhisperState> {
+        self.last_used = Instant::now();
+        if self.ctx.is_none() {
+            self.ctx = Some(load_context(&self.path, &self.model)?);
+        }
+        if self.state.is_none() {
+            let ctx = self.ctx.as_ref().expect("model just loaded");
+            let t0 = Instant::now();
+            let created = ctx.create_state().context("whisper create_state failed")?;
+            eprintln!("[whisper] state warmed in {}ms", t0.elapsed().as_millis());
+            self.state = Some(created);
+        }
+        Ok(self.state.as_mut().expect("state just created"))
+    }
+
+    /// Lets the model and its state go if they went unused for `idle`.
+    fn unload_if_idle(&mut self, idle: Duration) -> bool {
+        let unused = self.last_used.elapsed();
+        if self.ctx.is_none() || unused < idle {
+            return false;
+        }
+        self.state = None;
+        self.ctx = None;
+        eprintln!(
+            "[whisper] model let go after {}s unused; the next dictation loads it again",
+            unused.as_secs()
+        );
+        true
+    }
+}
+
+/// Loads the ggml model at `path` into memory.
+fn load_context(path: &std::path::Path, model: &str) -> anyhow::Result<WhisperContext> {
+    let t0 = Instant::now();
+    let mut ctx_params = WhisperContextParameters::default();
+    ctx_params.flash_attn(true);
+    let ctx =
+        WhisperContext::new_with_params(path.to_str().context("non-utf8 model path")?, ctx_params)
+            .with_context(|| format!("failed to load whisper model {}", path.display()))?;
+    eprintln!(
+        "[whisper] model={model} loaded in {}ms gpu={}",
+        t0.elapsed().as_millis(),
+        cfg!(target_os = "macos")
+    );
+    Ok(ctx)
 }
 
 pub fn models_dir() -> PathBuf {
@@ -155,25 +215,19 @@ fn wav_bytes_to_f32(wav_bytes: &[u8]) -> anyhow::Result<Vec<f32>> {
 impl WhisperStt {
     pub fn new(cfg: &WhisperConfig, language: &str) -> anyhow::Result<Self> {
         let path = ensure_model_blocking(&cfg.model)?;
-        let t0 = Instant::now();
-        let mut ctx_params = WhisperContextParameters::default();
-        ctx_params.flash_attn(true);
-        let ctx = WhisperContext::new_with_params(
-            path.to_str().context("non-utf8 model path")?,
-            ctx_params,
-        )
-        .with_context(|| format!("failed to load whisper model {}", path.display()))?;
+        // Loaded now, so a broken model shows at startup and the first
+        // dictation does not wait for it.
+        let ctx = load_context(&path, &cfg.model)?;
         let threads = optimal_whisper_threads();
-        eprintln!(
-            "[whisper] model={} loaded in {}ms threads={} gpu={}",
-            cfg.model,
-            t0.elapsed().as_millis(),
-            threads,
-            cfg!(target_os = "macos")
-        );
+        eprintln!("[whisper] threads={threads}");
         Ok(Self {
-            ctx: Arc::new(ctx),
-            state: Arc::new(Mutex::new(None)),
+            engine: Arc::new(Mutex::new(Engine {
+                path,
+                model: cfg.model.clone(),
+                ctx: Some(ctx),
+                state: None,
+                last_used: Instant::now(),
+            })),
             model: cfg.model.clone(),
             language: language.to_string(),
             threads,
@@ -284,8 +338,7 @@ impl WhisperStt {
         stop_at: Option<Instant>,
     ) -> anyhow::Result<Transcript> {
         let samples = wav_bytes_to_f32(wav_bytes)?;
-        let ctx = Arc::clone(&self.ctx);
-        let state_slot = Arc::clone(&self.state);
+        let engine = Arc::clone(&self.engine);
         let model = self.model.clone();
         let language = self.language.clone();
         let threads = self.threads;
@@ -318,14 +371,8 @@ impl WhisperStt {
             params.set_print_timestamps(false);
 
             let t0 = Instant::now();
-            let mut guard = state_slot.lock().unwrap();
-            let state = match guard.as_mut() {
-                Some(existing) => existing,
-                None => {
-                    let created = ctx.create_state().context("whisper create_state failed")?;
-                    guard.insert(created)
-                }
-            };
+            let mut guard = engine.lock().unwrap_or_else(|e| e.into_inner());
+            let state = guard.ready()?;
             let watch = Watch::new(stop_at);
             let windows = samples.len().div_ceil(WINDOW as usize * 160) as u32;
             let encoder = *encoder_time.lock().unwrap() * windows;
@@ -371,6 +418,7 @@ impl WhisperStt {
                 }));
                 heard.push(part);
             }
+            guard.last_used = Instant::now();
             drop(guard);
             if mode.is_careful() && made_up(&heard) {
                 heard.clear();
@@ -451,17 +499,17 @@ impl SttProvider for WhisperStt {
     }
 
     fn warmup(&self) {
-        let mut guard = self.state.lock().unwrap();
-        if guard.is_none() {
-            let t0 = Instant::now();
-            match self.ctx.create_state() {
-                Ok(created) => {
-                    *guard = Some(created);
-                    eprintln!("[whisper] state warmed in {}ms", t0.elapsed().as_millis());
-                }
-                Err(e) => eprintln!("[whisper] background warmup failed: {e}"),
-            }
+        let mut engine = self.engine.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = engine.ready() {
+            eprintln!("[whisper] background warmup failed: {e:#}");
         }
+    }
+
+    fn unload_if_idle(&self, idle: Duration) {
+        self.engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unload_if_idle(idle);
     }
 }
 
@@ -773,6 +821,7 @@ mod tests {
         let dir = std::env::var("BOLO_SHORT_DICTATIONS").expect("BOLO_SHORT_DICTATIONS");
         let cfg = WhisperConfig {
             model: "small.en".to_string(),
+            ..WhisperConfig::default()
         };
         let stt = WhisperStt::new(&cfg, "en").unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
