@@ -24,13 +24,30 @@ let source = CGEventSource(stateID: .hidSystemState)
 let mark: Int64 = 0xB010
 source?.userData = mark
 
-func press(_ key: CGKeyCode, _ flags: CGEventFlags) {
-    for down in [true, false] {
+func timestamp() -> Int64 {
+    Int64(Date().timeIntervalSince1970 * 1_000_000)
+}
+
+func keyEvents(_ key: CGKeyCode, _ flags: CGEventFlags) -> [CGEvent] {
+    [true, false].compactMap { down in
         let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down)
         event?.flags = flags
-        event?.post(tap: .cghidEventTap)
-        usleep(20_000)
+        return event
     }
+}
+
+@discardableResult
+func postKeys(_ events: [CGEvent], pause: UInt32 = 0) -> Int64 {
+    let posted = timestamp()
+    for event in events {
+        event.post(tap: .cghidEventTap)
+        if pause > 0 { usleep(pause) }
+    }
+    return posted
+}
+
+func press(_ key: CGKeyCode, _ flags: CGEventFlags) {
+    postKeys(keyEvents(key, flags), pause: 20_000)
 }
 
 func move(_ point: CGPoint) {
@@ -67,8 +84,13 @@ func windows(_ pids: [Int32]) -> [(id: CGWindowID, frame: CGRect, level: Int)] {
 switch a[1] {
 case "paste": press(9, .maskCommand)
 case "key-paste":
-    press(7, [])
-    press(9, .maskCommand)
+    // Prepare both presses before posting either, so the cursor is still moving at Cmd+V.
+    let x = keyEvents(7, [])
+    let cmdV = keyEvents(9, .maskCommand)
+    let key = postKeys(x)
+    let paste = postKeys(cmdV)
+    usleep(20_000)  // Give the posted events time to leave this process.
+    say("\(key) X posted\n\(paste) Cmd+V posted")
 case "undo": press(6, .maskCommand)
 case "zoom": press(24, .maskCommand)
 case "unzoom": press(29, .maskCommand)
@@ -83,10 +105,14 @@ case "click":
         }
     }
 case "scroll":
+    var posted: Int64 = 0
     at(CGPoint(x: Double(a[2])!, y: Double(a[3])!)) {
-        CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 1, wheel1: Int32(a[4])!, wheel2: 0, wheel3: 0)?
-            .post(tap: .cghidEventTap)
+        let event = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 1,
+                            wheel1: Int32(a[4])!, wheel2: 0, wheel3: 0)
+        posted = timestamp()
+        event?.post(tap: .cghidEventTap)
     }
+    say("\(posted) scroll \(a[4]) posted")
 case "front":
     if a.count > 2 {
         let app = AXUIElementCreateApplication(Int32(a[2])!)

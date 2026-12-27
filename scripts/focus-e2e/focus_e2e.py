@@ -182,6 +182,7 @@ class Daemon:
             if event["type"] == "level":
                 self.heard += 1
             else:
+                event["received_us"] = time.time_ns() // 1000
                 self.events.append(event)
 
     def command(self, command):

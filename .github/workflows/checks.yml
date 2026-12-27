@@ -180,10 +180,17 @@ jobs:
           python3 scripts/focus-e2e/focus_e2e.py --quiet 1
       # The live words in a page of a scratch Chrome, and Cmd+V for real. Its screen is not a Retina one.
       - name: Dictate into a scratch page
+        id: live_cursor
         if: needs.changes.outputs.rust == 'true'
         run: |
           xcrun swiftc -O src/ui/BoloPill.swift -o target/bolo-pill -framework Cocoa -framework QuartzCore
           python3 scripts/live-e2e/cursor_e2e.py --quiet 1
+      - name: Save the live cursor logs on failure
+        if: failure() && steps.live_cursor.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-cursor-logs
+          path: target/cursor-e2e/
       - name: Check the macOS recording pill
         if: needs.changes.outputs.pill == 'true'
         shell: bash
