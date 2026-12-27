@@ -730,15 +730,21 @@ impl Library {
                 .unwrap_or_default(),
             None => hash.vector(t),
         };
-        self.with_store(|s| engine.search(s, q, &query_vector, limit))
+        self.read_store(|s| engine.search(s, q, &query_vector, limit))
     }
 
-    /// Takes the stored lock for read-only helpers (status, exports).
-    pub(crate) fn with_store<T>(
+    /// Runs a read-only helper (status, search, chapter seals) on its own read-only
+    /// connection, never behind the `store` lock: a sync holds that lock for seconds
+    /// while it ingests and rebuilds, and a status poll waiting on it would outlast
+    /// the dashboard's timeout. SQLite's WAL lets this read the last committed state
+    /// meanwhile.
+    pub(crate) fn read_store<T>(
         &self,
         f: impl FnOnce(&Store) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        f(&self.store.lock().unwrap())
+        let store =
+            Store::open_readonly(&self.paths.dir)?.context("the library store is missing")?;
+        f(&store)
     }
 }
 

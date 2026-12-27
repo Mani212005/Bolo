@@ -175,17 +175,40 @@ mod tests {
         // a background sync started over the socket finishes and is reported
         let (status, _) = request(&sock, "POST", "/sync", b"{}", FORWARD_TIMEOUT).unwrap();
         assert_eq!(status, 200);
-        let mut done = false;
-        for _ in 0..100 {
-            let (_, body) = request(&sock, "GET", "/status", b"", FORWARD_TIMEOUT).unwrap();
+        // Polls until the sync reports done, however slow the machine; the deadline
+        // only catches a sync that never finishes.
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let (status, body) = request(&sock, "GET", "/status", b"", FORWARD_TIMEOUT).unwrap();
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
             let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(v["sync"]["error"].is_null(), "sync failed: {v}");
             if v["sync"]["running"] == false && v["prompts"] == 60 {
-                done = true;
                 break;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sync did not finish: {v}"
+            );
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert!(done, "sync did not finish");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn status_answers_while_a_sync_holds_the_store() {
+        let (lib, root) = synthetic_library("busy", 10);
+        let sock = serve_in_thread(Arc::clone(&lib), &root);
+        // A sync holds the store for as long as it ingests and rebuilds (seconds on a
+        // big history or a loaded machine); the dashboard polls status meanwhile.
+        lib.sync_state.lock().unwrap().running = true;
+        let held = lib.store.lock().unwrap();
+        let (status, body) = request(&sock, "GET", "/status", b"", FORWARD_TIMEOUT).unwrap();
+        drop(held);
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["sync"]["running"], true);
+        assert_eq!(v["state"], "ready");
         std::fs::remove_dir_all(root).unwrap();
     }
 

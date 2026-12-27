@@ -116,7 +116,7 @@ fn route(
         ("GET", p) if p.starts_with("/analysis/") || p.starts_with("/prd/") => {
             let (view, id) = p[1..].split_once('/').expect("route prefix includes slash");
             let e = lib.engine();
-            let seals = lib.with_store(|s| s.seals())?;
+            let seals = lib.read_store(|s| s.seals())?;
             match e.project_story(&percent_decode(id), &seals, lib.chapter_rule(), now) {
                 Some(story) => {
                     let analysis = e.analyze_project(&story, now);
@@ -132,7 +132,7 @@ fn route(
         ("GET", p) if p.starts_with("/project/") => {
             let id = percent_decode(&p["/project/".len()..]);
             let e = lib.engine();
-            let seals = lib.with_store(|s| s.seals())?;
+            let seals = lib.read_store(|s| s.seals())?;
             match e.project_story(&id, &seals, lib.chapter_rule(), now) {
                 Some(story) => ok(serde_json::to_value(story)?),
                 None => err(404, "no such project"),
@@ -229,7 +229,7 @@ fn route(
 fn status(lib: &Arc<Library>) -> anyhow::Result<Value> {
     let e = lib.engine();
     let free = free_bytes(&lib.paths.dir);
-    let (last_sync, scan, counts, tuned) = lib.with_store(|s| {
+    let (last_sync, scan, counts, tuned) = lib.read_store(|s| {
         Ok((
             s.meta("last_sync")?.and_then(|v| v.parse::<u64>().ok()),
             s.last_scan(super::SOURCE)?,
@@ -475,7 +475,7 @@ pub(crate) mod tests {
             noted["reason"],
             json!({"kind":"owner","value":"Volunteer request."})
         );
-        let actions_before = lib.with_store(|s| Ok(s.actions()?.len())).unwrap();
+        let actions_before = lib.read_store(|s| Ok(s.actions()?.len())).unwrap();
         let export = get(&lib, "/prd/alder-station");
         let md = export["markdown"].as_str().unwrap();
         for expected in [
@@ -492,7 +492,7 @@ pub(crate) mod tests {
             md
         );
         assert_eq!(
-            lib.with_store(|s| Ok(s.actions()?.len())).unwrap(),
+            lib.read_store(|s| Ok(s.actions()?.len())).unwrap(),
             actions_before
         );
         assert!(!root.join("PRD.md").exists());
@@ -731,7 +731,7 @@ pub(crate) mod tests {
     #[test]
     fn a_dry_run_reports_and_writes_nothing_then_a_sync_fills_the_library() {
         let (lib, root) = synthetic_library("sync", 120);
-        let before = lib.with_store(|s| Ok(s.live_prompts()?.len())).unwrap();
+        let before = lib.read_store(|s| Ok(s.live_prompts()?.len())).unwrap();
         assert_eq!(before, 0);
         let r = post(&lib, "/sync", json!({"dry_run": true}));
         assert_eq!(r.status, 200);
@@ -740,7 +740,7 @@ pub(crate) mod tests {
         assert_eq!(rep["ingest"]["new"], 120);
         assert!(rep["summary"]["recent_review"].is_number());
         assert_eq!(
-            lib.with_store(|s| Ok(s.live_prompts()?.len())).unwrap(),
+            lib.read_store(|s| Ok(s.live_prompts()?.len())).unwrap(),
             0,
             "dry run stored nothing"
         );
@@ -984,7 +984,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(seg["label"], before_label);
         assert_eq!(
-            lib.with_store(|s| Ok(s.actions()?.len())).unwrap(),
+            lib.read_store(|s| Ok(s.actions()?.len())).unwrap(),
             2,
             "the log kept both entries"
         );
@@ -1043,7 +1043,7 @@ pub(crate) mod tests {
         }
         assert_eq!(post(&lib, "/action", json!({"type": "bogus"})).status, 400);
         assert_eq!(handle(&lib, "POST", "/action", b"{not json").status, 400);
-        assert_eq!(lib.with_store(|s| Ok(s.actions()?.len())).unwrap(), 0);
+        assert_eq!(lib.read_store(|s| Ok(s.actions()?.len())).unwrap(), 0);
         assert_eq!(handle(&lib, "GET", "/nope", b"").status, 404);
         assert_eq!(handle(&lib, "DELETE", "/status", b"").status, 405);
         assert_eq!(handle(&lib, "GET", "/prompt/not-hex", b"").status, 400);
@@ -1072,7 +1072,7 @@ pub(crate) mod tests {
         assert_eq!(r.status, 200, "{}", r.body);
         assert!(r.body["note"].as_str().unwrap().contains("dropped"));
         let stored = lib
-            .with_store(|s| Ok(s.prompt_by_id(&pid)?.unwrap()))
+            .read_store(|s| Ok(s.prompt_by_id(&pid)?.unwrap()))
             .unwrap();
         assert!(
             !stored.text.contains(&sentence),
@@ -1099,7 +1099,7 @@ pub(crate) mod tests {
         // a later sync never brings the dropped text back
         lib.sync(SyncOptions::default()).unwrap();
         let stored = lib
-            .with_store(|s| Ok(s.prompt_by_id(&pid)?.unwrap()))
+            .read_store(|s| Ok(s.prompt_by_id(&pid)?.unwrap()))
             .unwrap();
         assert!(!stored.text.contains(&sentence));
         // forget erases the whole prompt and cannot be undone
