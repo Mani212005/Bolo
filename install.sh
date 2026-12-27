@@ -123,6 +123,18 @@ if [ "$OS" = "Darwin" ]; then
     say "Compiling the live words helper…"
     "$REPO/scripts/build-live.sh" "$HOME/.local/bin"
     say "Installed $HOME/.local/bin/Bolo Live Words.app"
+
+    # Only for those who chose it: it takes a minute or two and about 400 MB while it builds.
+    if grep -Eqs '^provider *= *"parakeet"' "$CONF_DIR/config.toml"; then
+        say "Building the Parakeet speech engine…"
+        if [ "$(uname -m)" != arm64 ]; then
+            warn "Parakeet is only for Macs with Apple silicon. Whisper does the work."
+        elif "$REPO/scripts/build-parakeet.sh" "$REPO/target/release"; then
+            install_program bolo-parakeet
+        else
+            warn "Could not build Parakeet (it needs macOS 14 and the newest Command Line Tools). Whisper does the work."
+        fi
+    fi
 fi
 
 # ---------------------------------------------------------------- config

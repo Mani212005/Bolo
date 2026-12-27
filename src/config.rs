@@ -374,6 +374,8 @@ pub enum SttBackend {
     Whisper,
     #[serde(rename = "faster-whisper")]
     FasterWhisper,
+    /// Macs with Apple silicon only; Whisper does the work elsewhere.
+    Parakeet,
 }
 
 #[derive(Debug, Clone, Deserialize)]

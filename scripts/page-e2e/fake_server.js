@@ -8,7 +8,7 @@ const fake = {
     provider: "faster-whisper", model: "small.en", max_len: 1800000, sounds: true, notifications: true,
     smart_code: true, jev_enabled: true, jev_model: "jev-latest", jev_timeout_ms: 2500, paragraphs: true,
     list_cues: true, enhance_model: "llama-3.3-70b-versatile", pill_style: "small",
-    pill_show_when_idle: true, pill_live_words: true, pill_supported: true,
+    pill_show_when_idle: true, pill_live_words: true, pill_supported: true, parakeet_supported: true,
   },
   configSaves: [],
 };

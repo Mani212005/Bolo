@@ -1,0 +1,61 @@
+name: Parakeet
+
+# The real speech model is 483 MB, so only changes to this engine come here. What the daemon
+# does when the helper fails is tested in Checks, with a made-up helper.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - src/stt/parakeet.rs
+      - src/stt/parakeet/**
+      - assets/parakeet/files.txt
+      - scripts/build-parakeet.sh
+      - scripts/parakeet-e2e/**
+      - .github/workflows/parakeet.yml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    name: Parakeet with its real model
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: macos-15
+          save-if: false
+      - name: Cache ONNX Runtime
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/ort.pyke.io
+          key: ${{ runner.os }}-ort-${{ hashFiles('Cargo.lock') }}
+      - name: Build Bolo
+        run: cargo build --locked
+      - name: Build the helper
+        run: |
+          swift --version
+          time scripts/build-parakeet.sh target/debug
+          ls -l target/debug/bolo-parakeet
+      - name: Cache the speech models
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/bolo/models
+          key: parakeet-${{ hashFiles('assets/parakeet/files.txt') }}
+      - name: Get the speech models
+        run: |
+          mkdir -p ~/.config/bolo && cp config.toml ~/.config/bolo/
+          target/debug/bolo model download parakeet
+          target/debug/bolo model download tiny.en
+      - name: Transcribe while speaking
+        run: python3 scripts/parakeet-e2e/parakeet_e2e.py helper
+      - name: Dictate
+        if: success() || failure()
+        run: python3 scripts/parakeet-e2e/parakeet_e2e.py dictate
