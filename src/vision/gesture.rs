@@ -333,49 +333,37 @@ mod tests {
     fn test_pause_tolerance_below_and_above_750ms() {
         let center = (500.0, 400.0);
 
-        // 1. Pause of 0.60s (< 0.75s) should NOT wipe buffer and should be recognized
-        let mut detector = CircleGestureDetector::default();
-        let mut result = None;
-        for index in 0..20 {
-            let angle = (index as f64) / 39.0 * 2.0 * PI;
-            let point = (center.0 + 60.0 * angle.cos(), center.1 + 60.0 * angle.sin());
-            let time = (index as f64) * 0.02;
-            let _ = detector.add(point, time);
-        }
-        let resume_time = 0.38 + 0.60;
-        for index in 20..40 {
-            let angle = (index as f64) / 39.0 * 2.0 * PI;
-            let point = (center.0 + 60.0 * angle.cos(), center.1 + 60.0 * angle.sin());
-            let time = resume_time + ((index - 20) as f64) * 0.02;
-            if let Some(res) = detector.add(point, time) {
-                result = Some(res);
+        // The first half of a circle, a pause of `pause` seconds, the second half.
+        let trace = |pause: f64| {
+            let mut detector = CircleGestureDetector::default();
+            let mut result = None;
+            for index in 0..20 {
+                let angle = (index as f64) / 39.0 * 2.0 * PI;
+                let point = (center.0 + 60.0 * angle.cos(), center.1 + 60.0 * angle.sin());
+                let time = (index as f64) * 0.02;
+                let _ = detector.add(point, time);
             }
-        }
+            let resume_time = 0.38 + pause;
+            for index in 20..40 {
+                let angle = (index as f64) / 39.0 * 2.0 * PI;
+                let point = (center.0 + 60.0 * angle.cos(), center.1 + 60.0 * angle.sin());
+                let time = resume_time + ((index - 20) as f64) * 0.02;
+                if let Some(res) = detector.add(point, time) {
+                    result = Some(res);
+                }
+            }
+            result
+        };
+
+        // 1. Pause of 0.60s (< 0.75s) should NOT wipe buffer and should be recognized
         assert!(
-            result.is_some(),
+            trace(0.60).is_some(),
             "Gesture with 600ms pause should be recognized"
         );
 
         // 2. Pause of 0.85s (> 0.75s) should wipe buffer and fail
-        let mut detector2 = CircleGestureDetector::default();
-        let mut result2 = None;
-        for index in 0..20 {
-            let angle = (index as f64) / 39.0 * 2.0 * PI;
-            let point = (center.0 + 60.0 * angle.cos(), center.1 + 60.0 * angle.sin());
-            let time = (index as f64) * 0.02;
-            let _ = detector2.add(point, time);
-        }
-        let resume_time2 = 0.38 + 0.85;
-        for index in 20..40 {
-            let angle = (index as f64) / 39.0 * 2.0 * PI;
-            let point = (center.0 + 60.0 * angle.cos(), center.1 + 60.0 * angle.sin());
-            let time = resume_time2 + ((index - 20) as f64) * 0.02;
-            if let Some(res) = detector2.add(point, time) {
-                result2 = Some(res);
-            }
-        }
         assert!(
-            result2.is_none(),
+            trace(0.85).is_none(),
             "Gesture with 850ms pause should be wiped and fail"
         );
     }
@@ -384,39 +372,36 @@ mod tests {
     fn test_path_ratio_wobble_allowed_vs_excessive_rejected() {
         let center = (500.0, 400.0);
 
-        // 1. Mild hand wobble producing path_ratio around 1.95 - 2.15 (< 2.4)
-        let mut detector = CircleGestureDetector::default();
-        let mut result = None;
-        for index in 0..48 {
-            let angle = (index as f64) / 47.0 * 2.0 * PI;
-            let wobble = if index % 2 == 0 { 5.5 } else { -5.5 };
-            let r = 50.0 + wobble;
-            let point = (center.0 + r * angle.cos(), center.1 + r * angle.sin());
-            let time = (index as f64) / 47.0;
-            if let Some(res) = detector.add(point, time) {
-                result = Some(res);
+        // A circle whose radius alternates by +/- `amplitude` from sample to sample.
+        let trace = |amplitude: f64| {
+            let mut detector = CircleGestureDetector::default();
+            let mut result = None;
+            for index in 0..48 {
+                let angle = (index as f64) / 47.0 * 2.0 * PI;
+                let wobble = if index % 2 == 0 {
+                    amplitude
+                } else {
+                    -amplitude
+                };
+                let r = 50.0 + wobble;
+                let point = (center.0 + r * angle.cos(), center.1 + r * angle.sin());
+                let time = (index as f64) / 47.0;
+                if let Some(res) = detector.add(point, time) {
+                    result = Some(res);
+                }
             }
-        }
+            result
+        };
+
+        // 1. Mild hand wobble producing path_ratio around 1.95 - 2.15 (< 2.4)
         assert!(
-            result.is_some(),
+            trace(5.5).is_some(),
             "Circle with natural hand wobble (path_ratio < 2.4) should be recognized"
         );
 
         // 2. Severe jitter producing path_ratio >= 2.4 should be rejected
-        let mut detector2 = CircleGestureDetector::default();
-        let mut result2 = None;
-        for index in 0..48 {
-            let angle = (index as f64) / 47.0 * 2.0 * PI;
-            let wobble = if index % 2 == 0 { 9.0 } else { -9.0 };
-            let r = 50.0 + wobble;
-            let point = (center.0 + r * angle.cos(), center.1 + r * angle.sin());
-            let time = (index as f64) / 47.0;
-            if let Some(res) = detector2.add(point, time) {
-                result2 = Some(res);
-            }
-        }
         assert!(
-            result2.is_none(),
+            trace(9.0).is_none(),
             "Excessive jitter/zigzag with path_ratio >= 2.4 should be rejected"
         );
     }
@@ -425,43 +410,34 @@ mod tests {
     fn test_radius_variance_tolerance() {
         let center = (500.0, 400.0);
 
-        // 1. Moderate non-circular distortion with variance ~0.34 (< 0.36)
-        let mut detector = CircleGestureDetector::default();
-        let mut result = None;
-        for index in 0..64 {
-            let angle = (index as f64) / 63.0 * 2.0 * PI;
-            let radius = 60.0 * (1.0 + 0.48 * (angle * 2.0).sin());
-            let point = (
-                center.0 + radius * angle.cos(),
-                center.1 + radius * angle.sin(),
-            );
-            let time = (index as f64) / 64.0;
-            if let Some(res) = detector.add(point, time) {
-                result = Some(res);
+        // A loop whose radius swings by `swing` of 60 twice per turn.
+        let trace = |swing: f64| {
+            let mut detector = CircleGestureDetector::default();
+            let mut result = None;
+            for index in 0..64 {
+                let angle = (index as f64) / 63.0 * 2.0 * PI;
+                let radius = 60.0 * (1.0 + swing * (angle * 2.0).sin());
+                let point = (
+                    center.0 + radius * angle.cos(),
+                    center.1 + radius * angle.sin(),
+                );
+                let time = (index as f64) / 64.0;
+                if let Some(res) = detector.add(point, time) {
+                    result = Some(res);
+                }
             }
-        }
+            result
+        };
+
+        // 1. Moderate non-circular distortion with variance ~0.34 (< 0.36)
         assert!(
-            result.is_some(),
+            trace(0.48).is_some(),
             "Loop with radius variance ~0.34 should be accepted under 0.36 tolerance"
         );
 
         // 2. Severe distortion with variance >= 0.36 should be rejected
-        let mut detector2 = CircleGestureDetector::default();
-        let mut result2 = None;
-        for index in 0..64 {
-            let angle = (index as f64) / 63.0 * 2.0 * PI;
-            let radius = 60.0 * (1.0 + 0.58 * (angle * 2.0).sin());
-            let point = (
-                center.0 + radius * angle.cos(),
-                center.1 + radius * angle.sin(),
-            );
-            let time = (index as f64) / 64.0;
-            if let Some(res) = detector2.add(point, time) {
-                result2 = Some(res);
-            }
-        }
         assert!(
-            result2.is_none(),
+            trace(0.58).is_none(),
             "Loop with radius variance >= 0.36 should be rejected"
         );
     }
@@ -470,45 +446,39 @@ mod tests {
     fn test_minimum_sample_count_12() {
         let center = (500.0, 400.0);
 
-        // 14 samples (>= 12)
-        let mut detector = CircleGestureDetector::default();
-        let mut result = None;
-        for index in 0..14 {
-            let angle = (index as f64) / 13.0 * 2.0 * PI;
-            let point = (center.0 + 50.0 * angle.cos(), center.1 + 50.0 * angle.sin());
-            let time = (index as f64) * 0.015;
-            if let Some(res) = detector.add(point, time) {
-                result = Some(res);
+        // A circle drawn from `count` samples.
+        let trace = |count: usize| {
+            let mut detector = CircleGestureDetector::default();
+            let mut result = None;
+            for index in 0..count {
+                let angle = (index as f64) / ((count - 1) as f64) * 2.0 * PI;
+                let point = (center.0 + 50.0 * angle.cos(), center.1 + 50.0 * angle.sin());
+                let time = (index as f64) * 0.015;
+                if let Some(res) = detector.add(point, time) {
+                    result = Some(res);
+                }
             }
-        }
+            result
+        };
+
+        // 14 samples (>= 12)
         assert!(
-            result.is_some(),
+            trace(14).is_some(),
             "Fast circle with 14 samples should be recognized"
         );
 
         // 10 samples (< 12)
-        let mut detector2 = CircleGestureDetector::default();
-        let mut result2 = None;
-        for index in 0..10 {
-            let angle = (index as f64) / 9.0 * 2.0 * PI;
-            let point = (center.0 + 50.0 * angle.cos(), center.1 + 50.0 * angle.sin());
-            let time = (index as f64) * 0.015;
-            if let Some(res) = detector2.add(point, time) {
-                result2 = Some(res);
-            }
-        }
         assert!(
-            result2.is_none(),
+            trace(10).is_none(),
             "Circle with fewer than 12 samples should not be recognized"
         );
     }
 
-    #[test]
-    fn test_recognizes_slow_loose_loop() {
-        let mut detector = CircleGestureDetector::default();
+    /// A slow, loose loop of 150 samples round (900, 500), starting at `start`
+    /// seconds, fed to `detector`.
+    fn slow_loose_loop(detector: &mut CircleGestureDetector, start: f64) -> Option<CircleGesture> {
         let mut result = None;
         let center = (900.0, 500.0);
-
         for index in 0..150 {
             let angle = (index as f64) / 149.0 * 2.0 * PI;
             let wobble = 1.0 + 0.1 * (angle * 3.0).sin();
@@ -516,11 +486,18 @@ mod tests {
                 center.0 + 110.0 * wobble * angle.cos(),
                 center.1 + 82.0 * wobble * angle.sin(),
             );
-            let time = (index as f64) * 0.02;
+            let time = start + (index as f64) * 0.02;
             if let Some(res) = detector.add(point, time) {
                 result = Some(res);
             }
         }
+        result
+    }
+
+    #[test]
+    fn test_recognizes_slow_loose_loop() {
+        let mut detector = CircleGestureDetector::default();
+        let result = slow_loose_loop(&mut detector, 0.0);
 
         assert!(result.is_some(), "Slow loose loop should be recognized");
     }
@@ -528,7 +505,6 @@ mod tests {
     #[test]
     fn test_recognizes_slow_loose_loop_after_pointer_movement() {
         let mut detector = CircleGestureDetector::default();
-        let mut result = None;
 
         for index in 0..60 {
             let point = (300.0 + (index as f64) * 5.0, 240.0 + ((index % 7) as f64));
@@ -536,19 +512,7 @@ mod tests {
             let _ = detector.add(point, time);
         }
 
-        let center = (900.0, 500.0);
-        for index in 0..150 {
-            let angle = (index as f64) / 149.0 * 2.0 * PI;
-            let wobble = 1.0 + 0.1 * (angle * 3.0).sin();
-            let point = (
-                center.0 + 110.0 * wobble * angle.cos(),
-                center.1 + 82.0 * wobble * angle.sin(),
-            );
-            let time = 1.2 + (index as f64) * 0.02;
-            if let Some(res) = detector.add(point, time) {
-                result = Some(res);
-            }
-        }
+        let result = slow_loose_loop(&mut detector, 1.2);
 
         assert!(
             result.is_some(),
