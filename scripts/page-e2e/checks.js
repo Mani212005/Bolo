@@ -63,6 +63,24 @@ const checks = {
     await loadState();
     expect(el("settingModel").value === "large-v3-turbo", "the model shows as " + JSON.stringify(el("settingModel").value));
   },
+  async parakeet_says_what_comes_next_and_how_far_it_is(expect) {
+    const offered = () => [...el("settingProvider").options].some((option) => option.value === "parakeet");
+    expect(offered(), "it is not offered");
+    expect(el("engineNote").hidden, "there is a note about an engine that is not in use");
+    el("settingProvider").value = "parakeet";
+    el("settingProvider").dispatchEvent(new Event("change"));
+    await wait(500);
+    expect(fake.config.provider === "parakeet", "it was not saved");
+    expect(/install\.sh/.test(el("engineNote").innerText), "it says: " + el("engineNote").innerText);
+    fake.config.engine_note = "Parakeet is being downloaded: 40 %.";
+    await wait(2000);
+    expect(/40 %/.test(el("engineNote").innerText), "it says: " + el("engineNote").innerText);
+    fake.config.provider = "whisper";
+    fake.config.parakeet_supported = false;
+    await loadState();
+    expect(!offered(), "it is offered where it cannot run");
+    expect(el("engineNote").hidden, "the note stays");
+  },
   async the_page_says_when_a_setting_applies(expect) {
     flip("settingNotifications");
     await wait(200);
