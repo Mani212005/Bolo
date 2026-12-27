@@ -52,26 +52,7 @@ impl Injectors {
         #[cfg(target_os = "macos")]
         {
             let text = text.to_owned();
-            tokio::task::spawn_blocking(move || {
-                if !crate::inject::macos::pbcopy_is_shimmed()
-                    && crate::inject::restore::macos_pasteboard::set_string(&text)
-                {
-                    return anyhow::Ok(());
-                }
-                let mut child = std::process::Command::new("pbcopy")
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    use std::io::Write;
-                    stdin.write_all(text.as_bytes())?;
-                }
-                let status = child.wait()?;
-                anyhow::ensure!(status.success(), "pbcopy exited with {status}");
-                anyhow::Ok(())
-            })
-            .await??;
+            tokio::task::spawn_blocking(move || crate::inject::macos::copy_text(&text)).await??;
             Ok(())
         }
     }
@@ -402,6 +383,24 @@ fn insert_text(
         .context("pipeline gone")
 }
 
+/// Splices the clipboard into the recording dictation: shows it among the live
+/// words, cuts the segment there and posts `notice` for its char count. Says
+/// whether the clipboard had text.
+fn splice_clipboard(s: &Shared, cfg: &Config, notice: impl FnOnce(usize) -> String) -> bool {
+    let Some(text) = read_clipboard() else {
+        return false;
+    };
+    let n = text.chars().count();
+    if let Some(live) = s.events.live() {
+        live.paste(&text);
+    }
+    if let Some(tx) = s.control_tx.as_ref() {
+        let _ = tx.send(Control::CutSegment(text));
+    }
+    notify(cfg, &notice(n));
+    true
+}
+
 /// The audio thread hands one endpointer result of dictation `session` to the
 /// pipeline, with the `checkpoint` its speech was written to. Says whether
 /// capture goes on: a splice keeps the stream.
@@ -592,6 +591,20 @@ fn notify_result(cfg: &Config, body: &str) {
     });
 }
 
+/// What a clipboard tool prints, or `None` when it cannot be run, fails, or
+/// prints only whitespace.
+fn command_text(program: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).to_string();
+    (!s.trim().is_empty()).then_some(s)
+}
+
 /// The clipboard text, or `None` when it is empty or only whitespace.
 /// Callers rely on this and do not check for blank text again.
 fn read_clipboard() -> Option<String> {
@@ -600,39 +613,12 @@ fn read_clipboard() -> Option<String> {
         if !crate::inject::macos::pbpaste_is_shimmed() {
             return crate::inject::macos::users_text().filter(|s| !s.trim().is_empty());
         }
-        let out = std::process::Command::new("pbpaste").output().ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let s = String::from_utf8_lossy(&out.stdout).to_string();
-        if s.trim().is_empty() {
-            None
-        } else {
-            Some(s)
-        }
+        command_text("pbpaste", &[])
     }
     #[cfg(target_os = "linux")]
     {
-        if let Ok(out) = std::process::Command::new("wl-paste").output() {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).to_string();
-                if !s.trim().is_empty() {
-                    return Some(s);
-                }
-            }
-        }
-        if let Ok(out) = std::process::Command::new("xclip")
-            .args(["-selection", "clipboard", "-o"])
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).to_string();
-                if !s.trim().is_empty() {
-                    return Some(s);
-                }
-            }
-        }
-        None
+        command_text("wl-paste", &[])
+            .or_else(|| command_text("xclip", &["-selection", "clipboard", "-o"]))
     }
 }
 
@@ -1061,6 +1047,9 @@ fn run_pipeline(
     spawn_recovery(&stt);
 
     for msg in pipeline_rx.iter() {
+        // Set by the arms that end the dictation, after they have marked it
+        // finished; the one step below then delivers it.
+        let mut finishes = false;
         match msg {
             PipelineMsg::Segment {
                 session: id,
@@ -1092,17 +1081,7 @@ fn run_pipeline(
                 }
                 if reason != StopReason::Pause && !matches!(reason, StopReason::Splice(_)) {
                     sessions.finished = id;
-                    let left_for_recovery = finalize(
-                        &runtime,
-                        &mut session,
-                        &mut injectors,
-                        cfg,
-                        shared,
-                        std::mem::take(&mut capped),
-                    );
-                    if left_for_recovery {
-                        spawn_recovery(&stt);
-                    }
+                    finishes = true;
                 }
             }
             PipelineMsg::Insert { session: id, text } => {
@@ -1123,34 +1102,14 @@ fn run_pipeline(
                 }
                 eprintln!("[daemon] recording ended ({kind}); delivering what was said");
                 notify(cfg, "Recording stopped - transcribing what was said");
-                let left_for_recovery = finalize(
-                    &runtime,
-                    &mut session,
-                    &mut injectors,
-                    cfg,
-                    shared,
-                    std::mem::take(&mut capped),
-                );
-                if left_for_recovery {
-                    spawn_recovery(&stt);
-                }
+                finishes = true;
             }
             PipelineMsg::Finalize { session: id } => {
                 if !sessions.admit(id, &mut session, &mut capped) {
                     continue;
                 }
                 sessions.finished = id;
-                let left_for_recovery = finalize(
-                    &runtime,
-                    &mut session,
-                    &mut injectors,
-                    cfg,
-                    shared,
-                    std::mem::take(&mut capped),
-                );
-                if left_for_recovery {
-                    spawn_recovery(&stt);
-                }
+                finishes = true;
             }
             PipelineMsg::InsertLast(text) => {
                 // Typed at the cursor, wherever that is now.
@@ -1212,6 +1171,19 @@ fn run_pipeline(
                         notify(cfg, &format!("Enhance failed: {e}"));
                     }
                 }
+            }
+        }
+        if finishes {
+            let left_for_recovery = finalize(
+                &runtime,
+                &mut session,
+                &mut injectors,
+                cfg,
+                shared,
+                std::mem::take(&mut capped),
+            );
+            if left_for_recovery {
+                spawn_recovery(&stt);
             }
         }
     }
@@ -1825,7 +1797,7 @@ fn finalize(
     let has_context = !captured_images.is_empty();
 
     if !has_transcript && !has_context {
-        eprintln!("[vision] recording with no words and no context image discarded");
+        eprintln!("[vision] no words and no context image: picture folder removed");
         if let Some(session_dir) = vision_session_dir {
             let _ = std::fs::remove_dir_all(&session_dir);
         }
@@ -2096,11 +2068,8 @@ pub(crate) fn toggle(
             s.set_phase(Phase::Recording);
             s.toggle_t0 = Some(Instant::now());
             if cfg.vision.enabled {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
-                let session_dir = crate::userdata::sessions_dir().join(format!("session_{now_ms}"));
+                let session_dir = crate::userdata::sessions_dir()
+                    .join(format!("session_{}", crate::recovery::now_ms()));
                 s.vision_session_dir =
                     match crate::userdata::create_private_session_dir(&session_dir) {
                         Ok(()) => {
@@ -2175,6 +2144,13 @@ fn pill_command(cmd: &str, shared: &Arc<Mutex<Shared>>, config_path: &Path) -> S
     }
 }
 
+/// The two numbers after the command word of `mouse X Y` or `freeze X Y`;
+/// further words are ignored.
+fn pointer_arg(cmd: &str) -> Option<(f64, f64)> {
+    let mut words = cmd.split_whitespace().skip(1);
+    Some((words.next()?.parse().ok()?, words.next()?.parse().ok()?))
+}
+
 fn handle_client(
     conn: UnixStream,
     shared: &Arc<Mutex<Shared>>,
@@ -2228,45 +2204,35 @@ fn handle_client_with(
         cmd if cmd.starts_with("mouse ") => {
             let mut s = shared.lock().unwrap();
             if s.phase == Phase::Recording && cfg.vision.enabled {
-                let parts: Vec<&str> = cmd.split_whitespace().collect();
-                if parts.len() >= 3 {
-                    if let (Ok(x), Ok(y)) = (parts[1].parse::<f64>(), parts[2].parse::<f64>()) {
-                        let now_secs = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs_f64())
-                            .unwrap_or(0.0);
-                        let detected = s
-                            .vision_detector
-                            .as_mut()
-                            .and_then(|detector| detector.add((x, y), now_secs));
+                if let Some(point) = pointer_arg(cmd) {
+                    let now_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    let detected = s
+                        .vision_detector
+                        .as_mut()
+                        .and_then(|detector| detector.add(point, now_secs));
 
-                        if let Some(gesture) = detected {
-                            drop(s);
-                            start_capture(shared, cfg, Some(gesture.center));
-                            return Ok(());
-                        }
+                    if let Some(gesture) = detected {
+                        drop(s);
+                        start_capture(shared, cfg, Some(gesture.center));
+                        return Ok(());
                     }
                 }
             }
             "ok".to_string()
         }
-        cmd if cmd == "freeze" || cmd.starts_with("freeze ") => {
-            let parts: Vec<&str> = cmd.split_whitespace().collect();
-            match (
-                parts.get(1).and_then(|x| x.parse::<f64>().ok()),
-                parts.get(2).and_then(|y| y.parse::<f64>().ok()),
-            ) {
-                (Some(x), Some(y)) => {
-                    let pointer = (x, y);
-                    if freeze(shared, cfg, move || grab(pointer), FREEZE_CONFIRM) {
-                        "ok frozen".to_string()
-                    } else {
-                        "ok".to_string()
-                    }
+        cmd if cmd == "freeze" || cmd.starts_with("freeze ") => match pointer_arg(cmd) {
+            Some(pointer) => {
+                if freeze(shared, cfg, move || grab(pointer), FREEZE_CONFIRM) {
+                    "ok frozen".to_string()
+                } else {
+                    "ok".to_string()
                 }
-                _ => "err usage: freeze X Y".to_string(),
             }
-        }
+            None => "err usage: freeze X Y".to_string(),
+        },
         "thaw" => {
             shared.lock().unwrap().frozen = None;
             "ok".to_string()
@@ -2376,15 +2342,7 @@ fn handle_client_with(
             let mut s = shared.lock().unwrap();
             match s.phase {
                 Phase::Recording => {
-                    if let Some(text) = read_clipboard() {
-                        let n = text.chars().count();
-                        if let Some(live) = s.events.live() {
-                            live.paste(&text);
-                        }
-                        if let Some(tx) = s.control_tx.as_ref() {
-                            let _ = tx.send(Control::CutSegment(text));
-                        }
-                        notify(cfg, &format!("Spliced {n} chars from clipboard"));
+                    if splice_clipboard(&s, cfg, |n| format!("Spliced {n} chars from clipboard")) {
                         "ok spliced".to_string()
                     } else {
                         "err clipboard empty".to_string()
@@ -2411,15 +2369,7 @@ fn handle_client_with(
             match s.phase {
                 Phase::Recording => {
                     copy_selection();
-                    if let Some(text) = read_clipboard() {
-                        let n = text.chars().count();
-                        if let Some(live) = s.events.live() {
-                            live.paste(&text);
-                        }
-                        if let Some(tx) = s.control_tx.as_ref() {
-                            let _ = tx.send(Control::CutSegment(text));
-                        }
-                        notify(cfg, &format!("Copied & spliced {n} chars"));
+                    if splice_clipboard(&s, cfg, |n| format!("Copied & spliced {n} chars")) {
                         "ok copied and spliced".to_string()
                     } else {
                         "err clipboard empty".to_string()
