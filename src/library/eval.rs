@@ -307,7 +307,7 @@ pub fn tune(
 pub fn gold_from_owner(corpus: &Corpus, owner: &OwnerState) -> (Vec<GoldPrompt>, OwnerState) {
     let mut gold = Vec::new();
     let mut rest = owner.clone();
-    for (id, pins) in &owner.pins {
+    for id in owner.pins.keys() {
         let Some(&pi) = corpus.index.get(id) else {
             continue;
         };
@@ -342,7 +342,6 @@ pub fn gold_from_owner(corpus: &Corpus, owner: &OwnerState) -> (Vec<GoldPrompt>,
             last.0.end = p.row.text.len() as u32;
         }
         gold.push(GoldPrompt { id: *id, truth });
-        let _ = pins;
         rest.pins.remove(id);
     }
     gold.sort_by_key(|g| *g.id.as_bytes());

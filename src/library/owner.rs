@@ -8,8 +8,7 @@ use super::types::{Label, PromptId, Span};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Origin {
     Inbox,
     /// Labels from Gold mode are the unbiased evaluation set.
@@ -157,7 +156,6 @@ pub struct OwnerState {
     /// Per prompt, in log order: a later pin overrides an earlier one where they overlap.
     pub pins: HashMap<PromptId, Vec<Pin>>,
     pub registry: OwnerRegistry,
-    pub forgotten: HashSet<PromptId>,
     pub decision_notes: HashMap<PromptId, String>,
     pub dismissed_decisions: HashSet<PromptId>,
     pub retracted: HashSet<i64>,
@@ -225,9 +223,7 @@ pub fn fold(rows: &[ActionRow]) -> OwnerState {
             OwnerAction::MergeProject { from, into } => {
                 st.registry.merges.push((from.clone(), into.clone()));
             }
-            OwnerAction::Forget { prompt } => {
-                st.forgotten.insert(*prompt);
-            }
+            OwnerAction::Forget { .. } => {}
             OwnerAction::NoteDecision { decision, text } => {
                 st.decision_notes.insert(*decision, text.clone());
             }
@@ -357,7 +353,6 @@ mod tests {
             st.registry.merges,
             vec![("old".to_string(), "marketing".to_string())]
         );
-        assert!(st.forgotten.contains(&p));
     }
 
     #[test]
