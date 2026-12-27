@@ -333,43 +333,20 @@ fn build_response(
         _ => ("DENY", "frame-ancestors 'none'"),
     };
     let response = match result {
-        Ok(WebResponse::Html(html) | WebResponse::FramedHtml(html)) => {
+        Ok(WebResponse::Html(html) | WebResponse::FramedHtml(html)) => no_cache(
             tiny_http::Response::from_string(html)
-                .with_header(
-                    tiny_http::Header::from_bytes("Content-Type", "text/html; charset=utf-8")
-                        .unwrap(),
-                )
-                .with_header(
-                    tiny_http::Header::from_bytes(
-                        "Cache-Control",
-                        "no-store, no-cache, must-revalidate",
-                    )
-                    .unwrap(),
-                )
-                .with_header(tiny_http::Header::from_bytes("Pragma", "no-cache").unwrap())
-        }
-        Ok(WebResponse::Js(js)) => tiny_http::Response::from_string(js)
-            .with_header(
-                tiny_http::Header::from_bytes("Content-Type", "text/javascript; charset=utf-8")
-                    .unwrap(),
-            )
-            .with_header(
-                tiny_http::Header::from_bytes(
-                    "Cache-Control",
-                    "no-store, no-cache, must-revalidate",
-                )
-                .unwrap(),
-            ),
-        Ok(WebResponse::Library(status, body)) => tiny_http::Response::from_data(body)
-            .with_status_code(status)
-            .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap())
-            .with_header(
-                tiny_http::Header::from_bytes(
-                    "Cache-Control",
-                    "no-store, no-cache, must-revalidate",
-                )
-                .unwrap(),
-            ),
+                .with_header(header("Content-Type", "text/html; charset=utf-8")),
+        )
+        .with_header(header("Pragma", "no-cache")),
+        Ok(WebResponse::Js(js)) => no_cache(
+            tiny_http::Response::from_string(js)
+                .with_header(header("Content-Type", "text/javascript; charset=utf-8")),
+        ),
+        Ok(WebResponse::Library(status, body)) => no_cache(
+            tiny_http::Response::from_data(body)
+                .with_status_code(status)
+                .with_header(header("Content-Type", "application/json")),
+        ),
         Ok(WebResponse::Json(v)) => json_response(200, &v),
         Ok(WebResponse::Changed(now)) => json_response(
             409,
@@ -379,18 +356,11 @@ fn build_response(
                 "version": now.version,
             }),
         ),
-        Ok(WebResponse::Text(t)) => tiny_http::Response::from_string(t)
-            .with_header(
-                tiny_http::Header::from_bytes("Content-Type", "text/plain; charset=utf-8").unwrap(),
-            )
-            .with_header(
-                tiny_http::Header::from_bytes(
-                    "Cache-Control",
-                    "no-store, no-cache, must-revalidate",
-                )
-                .unwrap(),
-            )
-            .with_header(tiny_http::Header::from_bytes("Pragma", "no-cache").unwrap()),
+        Ok(WebResponse::Text(t)) => no_cache(
+            tiny_http::Response::from_string(t)
+                .with_header(header("Content-Type", "text/plain; charset=utf-8")),
+        )
+        .with_header(header("Pragma", "no-cache")),
         Ok(WebResponse::Audio(bytes)) => tiny_http::Response::from_data(bytes)
             .with_header(tiny_http::Header::from_bytes("Content-Type", "audio/wav").unwrap())
             .with_header(tiny_http::Header::from_bytes("Accept-Ranges", "bytes").unwrap())
@@ -426,14 +396,26 @@ fn build_response(
 }
 
 fn json_response(status: u16, value: &Value) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
-    tiny_http::Response::from_string(value.to_string())
-        .with_status_code(status)
-        .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap())
-        .with_header(
-            tiny_http::Header::from_bytes("Cache-Control", "no-store, no-cache, must-revalidate")
-                .unwrap(),
-        )
-        .with_header(tiny_http::Header::from_bytes("Pragma", "no-cache").unwrap())
+    no_cache(
+        tiny_http::Response::from_string(value.to_string())
+            .with_status_code(status)
+            .with_header(header("Content-Type", "application/json")),
+    )
+    .with_header(header("Pragma", "no-cache"))
+}
+
+fn header(name: &str, value: &str) -> tiny_http::Header {
+    tiny_http::Header::from_bytes(name, value).unwrap()
+}
+
+/// Keeps a page or an answer out of every cache.
+fn no_cache(
+    response: tiny_http::Response<std::io::Cursor<Vec<u8>>>,
+) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
+    response.with_header(header(
+        "Cache-Control",
+        "no-store, no-cache, must-revalidate",
+    ))
 }
 
 fn refusal(status: u16, why: &str) -> tiny_http::Response<std::io::Cursor<Vec<u8>>> {
@@ -478,17 +460,12 @@ pub(crate) fn route(
             cfg,
         ));
     }
+    let param = |key: &str| raw_param(query_str, key).map(percent_decode);
     if method == "GET" && clean_path == "/api/state" {
         return Ok(WebResponse::Json(state(config_path, shared, &**stt)?));
     }
     if method == "GET" && clean_path == "/api/poll" {
-        let client_rev = query_str
-            .split('&')
-            .find_map(|pair| {
-                let (k, v) = pair.split_once('=')?;
-                (k == "history_rev").then(|| percent_decode(v))
-            })
-            .unwrap_or_default();
+        let client_rev = param("history_rev").unwrap_or_default();
         return Ok(WebResponse::Json(poll(
             config_path,
             shared,
@@ -515,12 +492,6 @@ pub(crate) fn route(
         return Ok(WebResponse::NotFound);
     }
     if method == "DELETE" && clean_path.starts_with("/api/history") {
-        let param = |key: &str| {
-            query_str.split('&').find_map(|pair| {
-                let (k, v) = pair.split_once('=')?;
-                (k == key).then(|| percent_decode(v))
-            })
-        };
         let id = param("id").or_else(|| {
             clean_path
                 .strip_prefix("/api/history/")
@@ -557,11 +528,7 @@ pub(crate) fn route(
             .map(|t| t.text.trim().to_string())
             .unwrap_or_default();
         if !text.is_empty() {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
-            let audio_id = format!("upload_{now_ms}");
+            let audio_id = format!("upload_{}", crate::recovery::now_ms());
             crate::userdata::save_recording_wav(&audio_id, body_bytes)
                 .with_context(|| format!("could not save the recording {audio_id}"))?;
             crate::userdata::save_history(crate::userdata::HistoryRecord {

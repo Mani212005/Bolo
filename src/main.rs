@@ -466,16 +466,21 @@ fn open_settings_app(port: u16) -> anyhow::Result<()> {
     }
 }
 
-/// `bolo events`: subscribe to the daemon's event stream and print one JSON
-/// line per event until the daemon goes away.
-fn print_events() -> anyhow::Result<()> {
+/// Opens the running daemon's socket, with the error a person can act on.
+fn connect_daemon() -> anyhow::Result<std::os::unix::net::UnixStream> {
     let path = daemon::socket_path();
-    let mut conn = std::os::unix::net::UnixStream::connect(&path).map_err(|e| {
+    std::os::unix::net::UnixStream::connect(&path).map_err(|e| {
         anyhow::anyhow!(
             "no bolo daemon on {} ({e}); start one with `bolo daemon`",
             path.display()
         )
-    })?;
+    })
+}
+
+/// `bolo events`: subscribe to the daemon's event stream and print one JSON
+/// line per event until the daemon goes away.
+fn print_events() -> anyhow::Result<()> {
+    let mut conn = connect_daemon()?;
     writeln!(conn, "subscribe")?;
     let stdout = std::io::stdout();
     for line in BufReader::new(conn).lines() {
@@ -492,13 +497,7 @@ fn print_events() -> anyhow::Result<()> {
 
 /// Send one command to the running daemon and print its reply.
 fn client(cmd: &str) -> anyhow::Result<()> {
-    let path = daemon::socket_path();
-    let mut conn = std::os::unix::net::UnixStream::connect(&path).map_err(|e| {
-        anyhow::anyhow!(
-            "no bolo daemon on {} ({e}); start one with `bolo daemon`",
-            path.display()
-        )
-    })?;
+    let mut conn = connect_daemon()?;
     writeln!(conn, "{cmd}")?;
     let mut reply = String::new();
     BufReader::new(conn).read_line(&mut reply)?;

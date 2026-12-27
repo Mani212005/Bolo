@@ -23,11 +23,7 @@ pub fn run(cfg: &Config) -> anyhow::Result<(String, String)> {
     drop(stream);
     anyhow::ensure!(!samples.is_empty(), "no audio captured (mic wedged?)");
     let wav = crate::stt::groq::encode_wav_bytes(&samples)?;
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let audio_id = format!("mictest_{now_ms}");
+    let audio_id = format!("mictest_{}", crate::recovery::now_ms());
     let _ = crate::userdata::save_recording_wav(&audio_id, &wav);
     let provider = crate::stt::make_provider(cfg)?;
     let runtime = tokio::runtime::Runtime::new()?;
