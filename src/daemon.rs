@@ -592,6 +592,8 @@ fn notify_result(cfg: &Config, body: &str) {
     });
 }
 
+/// The clipboard text, or `None` when it is empty or only whitespace.
+/// Callers rely on this and do not check for blank text again.
 fn read_clipboard() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
