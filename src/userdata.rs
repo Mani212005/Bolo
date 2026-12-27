@@ -199,34 +199,31 @@ pub fn read_recording_wav(id: &str) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 
+fn save_key(file: &str, key: &str) -> std::io::Result<()> {
+    crate::saving::replace(&config_dir().join(file), key.trim())
+}
+
+/// The key saved in `file` of the config folder, if there is a non-blank one.
+fn read_key(file: &str) -> Option<String> {
+    let content = std::fs::read_to_string(config_dir().join(file)).ok()?;
+    let trimmed = content.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 pub fn save_groq_api_key(key: &str) -> std::io::Result<()> {
-    crate::saving::replace(&config_dir().join("groq_api_key.txt"), key.trim())
+    save_key("groq_api_key.txt", key)
 }
 
 pub fn read_saved_groq_api_key() -> Option<String> {
-    let path = config_dir().join("groq_api_key.txt");
-    if let Ok(content) = std::fs::read_to_string(path) {
-        let trimmed = content.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    None
+    read_key("groq_api_key.txt")
 }
 
 pub fn save_openrouter_api_key(key: &str) -> std::io::Result<()> {
-    crate::saving::replace(&config_dir().join("openrouter_api_key.txt"), key.trim())
+    save_key("openrouter_api_key.txt", key)
 }
 
 pub fn read_saved_openrouter_api_key() -> Option<String> {
-    let path = config_dir().join("openrouter_api_key.txt");
-    if let Ok(content) = std::fs::read_to_string(path) {
-        let trimmed = content.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
-    }
-    None
+    read_key("openrouter_api_key.txt")
 }
 
 #[derive(serde::Serialize)]

@@ -172,6 +172,16 @@ impl OwnerState {
             .find(|p| p.span.overlap(&unit) * 2 >= unit.len().max(1))
     }
 
+    /// Whether every one of `spans` of `prompt` carries a Gold pin; a prompt
+    /// with no sentences is not covered.
+    pub fn gold_covers(&self, prompt: &PromptId, spans: &[Span]) -> bool {
+        !spans.is_empty()
+            && spans.iter().all(|sp| {
+                self.pin_for(prompt, *sp)
+                    .is_some_and(|pin| pin.origin == Origin::Gold)
+            })
+    }
+
     pub fn pin_count(&self) -> usize {
         self.pins.values().map(Vec::len).sum()
     }

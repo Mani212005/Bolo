@@ -861,23 +861,7 @@ pub fn write_demo(dir: &std::path::Path, seed: u64, n: usize) -> anyhow::Result<
 /// `bolo library eval --synthetic`: the labeller against a generated corpus with
 /// known labels. Needs no store and reads nothing of the owner's.
 pub fn eval_synthetic(seed: u64) -> eval::Report {
-    let s = fixture::generate(seed, 600);
-    let reg = registry::Registry::build(
-        registry::parse_projects_md(&s.projects_md, &s.routers),
-        &registry::OwnerRegistry::default(),
-    );
-    let hash = HashEmbedder::default();
-    let corpus = engine::prepare(&s.rows, reg, &|t| hash.vector(t));
-    let mut ids: Vec<PromptId> = s.rows.iter().map(|r| r.id).collect();
-    ids.sort_by_key(|id| *id.as_bytes());
-    let gold: Vec<eval::GoldPrompt> = ids
-        .into_iter()
-        .take(150)
-        .map(|id| eval::GoldPrompt {
-            id,
-            truth: s.truth[&id].clone(),
-        })
-        .collect();
+    let (corpus, gold) = eval::synthetic(seed, 600, 150);
     eval::report(eval::cross_validate(
         &corpus,
         &OwnerState::default(),
