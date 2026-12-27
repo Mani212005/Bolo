@@ -16,7 +16,7 @@ use super::owner::OwnerState;
 use super::registry::{Registry, Role, Vocab};
 use super::store::PromptRow;
 use super::text::{self, AliasForm};
-use super::types::{Label, PromptId, Span};
+use super::types::{Label, Span};
 use std::collections::HashSet;
 
 const PIN_NEG: f64 = -1.0e6;
@@ -647,6 +647,7 @@ pub fn segments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::types::PromptId;
 
     /// Tiny deterministic generator for the differential tests.
     struct Rng(u64);
