@@ -267,8 +267,6 @@ fn eval(cfg: &Config, synthetic: bool, tune: bool) -> anyhow::Result<()> {
             super::eval::MIN_GOLD
         );
         println!("Open the Library tab, choose Gold, and label some.");
-    }
-    if !now.enough_gold {
         return Ok(());
     }
     print_eval("current weights", &now);

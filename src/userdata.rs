@@ -440,36 +440,6 @@ fn history_since_in(
     (rev, Some(rows))
 }
 
-/// What produced a history row.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HistoryKind {
-    Dictation,
-    Enhanced,
-    Uploaded,
-    /// A kind this build does not know; kept so readers never drop a row for it.
-    Other(String),
-}
-
-impl HistoryKind {
-    pub fn parse(s: &str) -> Self {
-        match s {
-            "dictation" => Self::Dictation,
-            "enhanced" => Self::Enhanced,
-            "uploaded" => Self::Uploaded,
-            other => Self::Other(other.to_string()),
-        }
-    }
-
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Dictation => "dictation",
-            Self::Enhanced => "enhanced",
-            Self::Uploaded => "uploaded",
-            Self::Other(s) => s,
-        }
-    }
-}
-
 /// One finished dictation as `history.jsonl` records it, typed. This is the one
 /// reader of the history format for code that needs more than the dashboard's
 /// loose JSON (the prompt library). It never invents ids: `bolo_id` is `None` for
@@ -481,7 +451,8 @@ pub struct HistoryRow {
     pub line: usize,
     pub bolo_id: Option<String>,
     pub ts: u64,
-    pub kind: HistoryKind,
+    /// What produced the row; a kind this build does not know is kept as it is.
+    pub kind: String,
     pub text: String,
     pub duration_s: Option<f64>,
     pub image_count: usize,
@@ -520,11 +491,11 @@ fn parse_history_row(line: usize, raw: &str) -> Option<HistoryRow> {
             .filter(|s| !s.is_empty())
             .map(String::from),
         ts,
-        kind: HistoryKind::parse(
-            val.get("kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or("dictation"),
-        ),
+        kind: val
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("dictation")
+            .to_string(),
         text: text.to_string(),
         duration_s: val.get("duration_s").and_then(|v| v.as_f64()),
         image_count: val
@@ -740,15 +711,9 @@ fn read_uncommented(name: &str) -> Option<String> {
 /// decoder early-exit or hallucinated single dash "-".
 pub fn sanitize_vocabulary_term(term: &str) -> String {
     let trimmed = term.trim();
-    let mut cleaned = trimmed.trim_matches(|c: char| {
+    let cleaned = trimmed.trim_matches(|c: char| {
         c == '-' || c == '.' || c == ',' || c == ':' || c == ';' || c.is_whitespace()
     });
-    while cleaned.ends_with('-') || cleaned.ends_with('.') || cleaned.ends_with(',') {
-        cleaned = cleaned.trim_end_matches(['-', '.', ',']);
-    }
-    while cleaned.starts_with('-') || cleaned.starts_with('.') || cleaned.starts_with(',') {
-        cleaned = cleaned.trim_start_matches(['-', '.', ',']);
-    }
     cleaned.to_string()
 }
 
@@ -1262,14 +1227,14 @@ mod history_row_tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].bolo_id.as_deref(), Some("rec_1"));
         assert_eq!(rows[0].ts, 100);
-        assert_eq!(rows[0].kind, HistoryKind::Dictation);
+        assert_eq!(rows[0].kind, "dictation");
         assert_eq!(rows[0].duration_s, Some(2.5));
         assert_eq!(rows[0].image_count, 2);
         assert_eq!(rows[1].bolo_id, None);
-        assert_eq!(rows[1].kind, HistoryKind::Enhanced);
+        assert_eq!(rows[1].kind, "enhanced");
         assert_eq!(rows[1].image_count, 0);
         assert_eq!(rows[2].bolo_id, None);
-        assert_eq!(rows[2].kind, HistoryKind::Dictation);
+        assert_eq!(rows[2].kind, "dictation");
         assert_eq!(rows[2].line, 2);
     }
 
@@ -1298,8 +1263,7 @@ mod history_row_tests {
     #[test]
     fn unknown_kinds_survive_and_a_missing_file_is_an_error() {
         let (rows, _) = parse_history_rows(r#"{"ts":1,"kind":"imported","text":"x"}"#);
-        assert_eq!(rows[0].kind, HistoryKind::Other("imported".into()));
-        assert_eq!(rows[0].kind.as_str(), "imported");
+        assert_eq!(rows[0].kind, "imported");
         let missing = std::env::temp_dir().join("bolo-no-such-history-file.jsonl");
         let err = read_history_rows(&missing).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
