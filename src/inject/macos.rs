@@ -33,10 +33,6 @@ static PBCOPY_SHIMMED: LazyLock<bool> =
 static PBPASTE_SHIMMED: LazyLock<bool> =
     LazyLock::new(|| path_is_shimmed("pbpaste", "/usr/bin/pbpaste"));
 
-pub fn pbcopy_is_shimmed() -> bool {
-    *PBCOPY_SHIMMED
-}
-
 pub fn pbpaste_is_shimmed() -> bool {
     *PBPASTE_SHIMMED
 }
@@ -472,7 +468,7 @@ pub fn post_cmd_key(keycode: u16) -> bool {
 }
 
 /// Puts `text` on the clipboard in-process via NSPasteboard, falling back to `pbcopy`.
-fn copy_text(text: &str) -> anyhow::Result<()> {
+pub(crate) fn copy_text(text: &str) -> anyhow::Result<()> {
     if !*PBCOPY_SHIMMED && restore::macos_pasteboard::set_string(text) {
         return Ok(());
     }
