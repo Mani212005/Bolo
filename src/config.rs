@@ -1,12 +1,12 @@
 use serde::Deserialize;
 use std::path::Path;
 
-/// Single source of truth for the pipeline sample rate (grill item #3).
+/// Single source of truth for the pipeline sample rate.
 /// The resampler target, the VAD input rate, and the WAV header all read this.
 pub const PIPELINE_SAMPLE_RATE: u32 = 16_000;
 
 /// Silero VAD chunk size at 16kHz. The crate docs mandate exactly 512
-/// samples per chunk for a 16kHz stream (grill item #2).
+/// samples per chunk for a 16kHz stream.
 pub const VAD_CHUNK_SIZE: usize = 512;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -49,7 +49,6 @@ pub struct FormattingConfig {
     pub raw_code_apps: Vec<String>,
     /// Apps that get ``` fences even if Bolo would treat them as editors.
     pub fenced_code_apps: Vec<String>,
-    #[serde(default)]
     pub jev: JevConfig,
 }
 
@@ -440,24 +439,14 @@ impl Default for DaemonConfig {
     }
 }
 
-fn default_true() -> bool {
-    true
-}
-
-fn default_restore_delay_ms() -> u64 {
-    300
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct InjectConfig {
     pub method: InjectMethod,
     pub type_delay_ms: u64,
-    #[serde(default = "default_true")]
     pub restore_clipboard: bool,
     /// macOS only: Linux keeps the words on the clipboard for a fixed time
     /// (`inject::give_back::GIVE_BACK_AFTER`).
-    #[serde(default = "default_restore_delay_ms")]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub restore_delay_ms: u64,
     pub terminal: TerminalPasteConfig,
@@ -547,12 +536,8 @@ pub struct VadConfig {
     pub max_utterance_ms: u64,
     /// When false, trailing silence never ends a recording — only
     /// Ctrl+Space, Alt+P, or the max_utterance_ms cap do.
-    #[serde(default = "default_false")]
+    #[serde(default)]
     pub auto_endpoint: bool,
-}
-
-fn default_false() -> bool {
-    false
 }
 
 impl Config {

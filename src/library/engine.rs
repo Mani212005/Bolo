@@ -47,7 +47,12 @@ pub fn prepare(
     let forms = registry.alias_forms();
     let alias_forms = alias_forms_only(&forms);
     let vocab = registry.vocab();
-    let ctx = FeatCtx::new(&forms, &alias_forms, &vocab, registry.projects.len());
+    let ctx = FeatCtx {
+        forms: &forms,
+        alias_forms: &alias_forms,
+        vocab: &vocab,
+        n_registry: registry.projects.len(),
+    };
     let names_project =
         |s: &str| text::best_alias_match(&text::tokenize(s), &alias_forms).is_some();
     let mut prompts = Vec::with_capacity(rows.len());
@@ -98,8 +103,7 @@ pub struct Labelled {
     pub segs: Vec<Vec<Segment>>,
 }
 
-/// Labels the whole corpus in time order. `exclude_examples_of` removes one prompt's
-/// pins from the similarity examples (evaluation only).
+/// Labels the whole corpus in time order.
 pub fn label_corpus(c: &Corpus, owner: &OwnerState, w: &Weights) -> Labelled {
     let examples = Examples::build(&c.prompts, owner, &c.states, &c.registry);
     let mut labels: Vec<Vec<UnitLabel>> = Vec::with_capacity(c.prompts.len());
@@ -110,14 +114,8 @@ pub fn label_corpus(c: &Corpus, owner: &OwnerState, w: &Weights) -> Labelled {
             state,
             gap_secs: p.row.ts.saturating_sub(ts) as f64,
         });
-        let l = label_prompt(p, &c.states, &c.registry, w, owner, &examples, carry, None);
-        segs.push(segments(
-            p,
-            &l,
-            &c.states,
-            &c.registry,
-            carry.map(|c| c.state),
-        ));
+        let l = label_prompt(p, &c.states, &c.registry, w, owner, &examples, carry);
+        segs.push(segments(p, &l, &c.states, carry.map(|c| c.state)));
         if let Some(last) = l.last() {
             prev = Some((
                 if last.weak {
@@ -301,20 +299,10 @@ pub struct SegmentView {
     pub end: u32,
     pub text: String,
     pub label: Label,
-    pub label_name: String,
     pub confidence: f32,
-    pub runner_up: Option<(Label, f32)>,
     pub owner_action: Option<i64>,
     pub why: Vec<String>,
     pub needs_review: bool,
-}
-
-#[derive(Serialize, Clone, Debug)]
-pub struct UnitView {
-    pub start: u32,
-    pub end: u32,
-    pub label: Label,
-    pub confidence: f32,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -327,7 +315,6 @@ pub struct PromptView {
     pub text: String,
     pub redacted: bool,
     pub segments: Vec<SegmentView>,
-    pub units: Vec<UnitView>,
 }
 
 impl Engine {
@@ -353,9 +340,7 @@ impl Engine {
                 .slice(&self.corpus.prompts[pi].row.text)
                 .to_string(),
             label: seg.label.clone(),
-            label_name: self.label_name(&seg.label),
             confidence: seg.confidence,
-            runner_up: seg.runner_up.clone(),
             owner_action: seg.owner_action,
             why: seg.why.clone(),
             needs_review: Self::needs_review(seg),
@@ -365,17 +350,6 @@ impl Engine {
     pub fn prompt_view(&self, id: &PromptId) -> Option<PromptView> {
         let pi = self.prompt_index(id)?;
         let p = &self.corpus.prompts[pi];
-        let units = p
-            .spans
-            .iter()
-            .zip(&self.labelled.labels[pi])
-            .map(|(sp, l)| UnitView {
-                start: sp.start,
-                end: sp.end,
-                label: self.corpus.states.labels[l.state].clone(),
-                confidence: l.pin.map_or(l.post[l.state], |_| 1.0),
-            })
-            .collect();
         Some(PromptView {
             id: *id,
             source: p.row.source.clone(),
@@ -388,7 +362,6 @@ impl Engine {
                 .iter()
                 .map(|s| self.segment_view(pi, s))
                 .collect(),
-            units,
         })
     }
 }
@@ -398,10 +371,8 @@ pub struct ProjectCard {
     pub id: String,
     pub name: String,
     pub description: String,
-    pub mode: String,
     pub owner_created: bool,
     pub prompts: usize,
-    pub segments: usize,
     pub words: u32,
     pub last_ts: Option<u64>,
     pub review: usize,
@@ -414,7 +385,6 @@ pub struct Overview {
     pub prompts: usize,
     pub segments: usize,
     pub auto_accepted: usize,
-    pub review_total: usize,
     pub review_recent: usize,
     pub owner_labelled: usize,
     pub projects: Vec<ProjectCard>,
@@ -426,22 +396,17 @@ impl Engine {
     pub fn overview(&self, now: u64, recent_days: u64) -> Overview {
         let reg = self.registry();
         let mut cards: BTreeMap<String, ProjectCard> = BTreeMap::new();
-        let mk =
-            |id: String, name: String, description: String, mode: String, owner_created: bool| {
-                ProjectCard {
-                    id,
-                    name,
-                    description,
-                    mode,
-                    owner_created,
-                    prompts: 0,
-                    segments: 0,
-                    words: 0,
-                    last_ts: None,
-                    review: 0,
-                    spark: vec![0; 12],
-                }
-            };
+        let mk = |id: String, name: String, description: String, owner_created: bool| ProjectCard {
+            id,
+            name,
+            description,
+            owner_created,
+            prompts: 0,
+            words: 0,
+            last_ts: None,
+            review: 0,
+            spark: vec![0; 12],
+        };
         for p in &reg.projects {
             if p.role == super::registry::Role::Router {
                 continue;
@@ -452,7 +417,6 @@ impl Engine {
                     p.id.clone(),
                     p.name.clone(),
                     p.description.clone(),
-                    p.mode.clone(),
                     p.origin == ProjOrigin::Owner,
                 ),
             );
@@ -464,19 +428,12 @@ impl Engine {
         ] {
             cards.insert(
                 id.to_string(),
-                mk(
-                    id.to_string(),
-                    name.to_string(),
-                    String::new(),
-                    String::new(),
-                    false,
-                ),
+                mk(id.to_string(), name.to_string(), String::new(), false),
             );
         }
         let cutoff = now.saturating_sub(recent_days * DAY);
         let mut total_segments = 0;
         let mut auto = 0;
-        let mut review_total = 0;
         let mut review_recent = 0;
         let mut owner_labelled = 0;
         for (pi, seg) in self.all_segments() {
@@ -488,16 +445,12 @@ impl Engine {
             } else if !needs {
                 auto += 1;
             }
-            if needs {
-                review_total += 1;
-                if ts >= cutoff {
-                    review_recent += 1;
-                }
+            if needs && ts >= cutoff {
+                review_recent += 1;
             }
             let Some(card) = cards.get_mut(&seg.label.to_wire()) else {
                 continue;
             };
-            card.segments += 1;
             card.words += seg.words;
             card.last_ts = Some(card.last_ts.map_or(ts, |t| t.max(ts)));
             if needs && ts >= cutoff {
@@ -540,7 +493,6 @@ impl Engine {
             prompts: self.corpus.prompts.len(),
             segments: total_segments,
             auto_accepted: auto,
-            review_total,
             review_recent,
             owner_labelled,
             projects,
@@ -559,10 +511,8 @@ pub struct ReviewItem {
     pub end: u32,
     pub text: String,
     pub label: Label,
-    pub label_name: String,
     pub confidence: f32,
     pub runner_up: Option<(Label, f32)>,
-    pub runner_up_name: Option<String>,
     pub why: Vec<String>,
 }
 
@@ -584,7 +534,6 @@ pub struct MissingProject {
 #[derive(Serialize, Clone, Debug)]
 pub struct GoldItem {
     pub prompt: PromptId,
-    pub ts: u64,
     pub done: bool,
 }
 
@@ -609,10 +558,8 @@ impl Engine {
             end: seg.span.end,
             text: snippet(&self.segment_text(pi, seg)),
             label: seg.label.clone(),
-            label_name: self.label_name(&seg.label),
             confidence: seg.confidence,
             runner_up: seg.runner_up.clone(),
-            runner_up_name: seg.runner_up.as_ref().map(|(l, _)| self.label_name(l)),
             why: seg.why.clone(),
         }
     }
@@ -813,11 +760,7 @@ impl Engine {
                             .pin_for(id, *sp)
                             .is_some_and(|pin| pin.origin == super::owner::Origin::Gold)
                     });
-                Some(GoldItem {
-                    prompt: *id,
-                    ts: p.row.ts,
-                    done,
-                })
+                Some(GoldItem { prompt: *id, done })
             })
             .collect()
     }

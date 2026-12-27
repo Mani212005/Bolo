@@ -16,7 +16,7 @@ use super::owner::OwnerState;
 use super::registry::{Registry, Role, Vocab};
 use super::store::PromptRow;
 use super::text::{self, AliasForm};
-use super::types::{Label, PromptId, Span};
+use super::types::{Label, Span};
 use std::collections::HashSet;
 
 const PIN_NEG: f64 = -1.0e6;
@@ -114,9 +114,6 @@ impl Lattice {
     /// The best label sequence.
     pub fn viterbi(&self) -> Vec<usize> {
         let (n, s) = (self.n, self.s);
-        if n == 0 {
-            return Vec::new();
-        }
         let mut score = vec![0f64; n * s];
         let mut back = vec![0usize; n * s];
         for (y, sc) in score.iter_mut().take(s).enumerate() {
@@ -165,9 +162,6 @@ impl Lattice {
     /// Posterior probability of each label at each sentence (forward-backward).
     pub fn marginals(&self) -> Vec<f64> {
         let (n, s) = (self.n, self.s);
-        if n == 0 {
-            return Vec::new();
-        }
         let lse = |xs: &mut dyn Iterator<Item = f64>| -> f64 {
             let v: Vec<f64> = xs.collect();
             let m = v.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
@@ -286,22 +280,6 @@ pub struct FeatCtx<'a> {
     pub n_registry: usize,
 }
 
-impl<'a> FeatCtx<'a> {
-    pub fn new(
-        forms: &'a [(usize, AliasForm)],
-        alias_forms: &'a [AliasForm],
-        vocab: &'a Vocab,
-        n_registry: usize,
-    ) -> Self {
-        FeatCtx {
-            forms,
-            alias_forms,
-            vocab,
-            n_registry,
-        }
-    }
-}
-
 pub fn alias_forms_only(forms: &[(usize, AliasForm)]) -> Vec<AliasForm> {
     forms.iter().map(|(_, f)| f.clone()).collect()
 }
@@ -350,8 +328,8 @@ pub struct PromptData {
 /// The owner's labelled sentences, by label: what similarity is measured against.
 #[derive(Default)]
 pub struct Examples {
-    /// `(state, embedding, prompt)`.
-    pub items: Vec<(usize, Vec<f32>, PromptId)>,
+    /// `(state, embedding)`.
+    pub items: Vec<(usize, Vec<f32>)>,
     pub states: usize,
 }
 
@@ -373,7 +351,7 @@ impl Examples {
                         continue;
                     }
                     if let Some(state) = states.index(&pin.label, reg) {
-                        items.push((state, p.emb[i].clone(), p.row.id));
+                        items.push((state, p.emb[i].clone()));
                     }
                 }
             }
@@ -386,16 +364,13 @@ impl Examples {
 
     /// Per state: the mean of the two nearest examples' cosines, then centred across
     /// the states that have examples. States without examples get 0 (no opinion).
-    pub fn evidence(&self, emb: &[f32], exclude: Option<&PromptId>) -> Vec<f32> {
+    pub fn evidence(&self, emb: &[f32]) -> Vec<f32> {
         let mut top: Vec<[f32; 2]> = vec![[f32::NEG_INFINITY; 2]; self.states];
         let mut any = vec![false; self.states];
         if emb.iter().all(|x| *x == 0.0) {
             return vec![0.0; self.states];
         }
-        for (state, v, pid) in &self.items {
-            if exclude == Some(pid) {
-                continue;
-            }
+        for (state, v) in &self.items {
             let c = dot(emb, v);
             any[*state] = true;
             let t = &mut top[*state];
@@ -445,7 +420,6 @@ pub struct Carry {
 }
 
 /// Labels every sentence of `p`. `carry` is the previous prompt's last label.
-#[allow(clippy::too_many_arguments)]
 pub fn label_prompt(
     p: &PromptData,
     states: &StateSet,
@@ -454,7 +428,6 @@ pub fn label_prompt(
     owner: &OwnerState,
     examples: &Examples,
     carry: Option<Carry>,
-    exclude_examples_of: Option<&PromptId>,
 ) -> Vec<UnitLabel> {
     let n = p.spans.len();
     let s = states.len();
@@ -469,7 +442,7 @@ pub fn label_prompt(
         let sim = if examples.items.is_empty() {
             vec![0f32; s]
         } else {
-            examples.evidence(&p.emb[i], exclude_examples_of)
+            examples.evidence(&p.emb[i])
         };
         for y in 0..s {
             let mut e = 0.0;
@@ -523,7 +496,7 @@ pub fn label_prompt(
     let marg = lat.marginals();
     // Firstmate examples can suggest a project for otherwise Unfiled units. Keep
     // the baseline confidence so weak evidence remains a suggestion to review.
-    let path = if p.feats.iter().any(|f| f.weak_project.is_some()) {
+    let path = {
         let mut use_weak = false;
         for (i, &state) in baseline.iter().enumerate() {
             let emissions = &mut lat.emit[i * s..(i + 1) * s];
@@ -550,8 +523,6 @@ pub fn label_prompt(
         } else {
             baseline.clone()
         }
-    } else {
-        baseline.clone()
     };
     (0..n)
         .map(|i| UnitLabel {
@@ -583,7 +554,6 @@ pub fn segments(
     p: &PromptData,
     labels: &[UnitLabel],
     states: &StateSet,
-    reg: &Registry,
     carried: Option<usize>,
 ) -> Vec<Segment> {
     let mut out = Vec::new();
@@ -659,7 +629,6 @@ pub fn segments(
                 );
             }
         }
-        let _ = reg;
         out.push(Segment {
             span: Span::new(p.spans[i].start as usize, p.spans[j].end as usize),
             label: states.labels[state].clone(),
@@ -678,6 +647,7 @@ pub fn segments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::types::PromptId;
 
     /// Tiny deterministic generator for the differential tests.
     struct Rng(u64);
@@ -863,12 +833,12 @@ mod tests {
     }
 
     fn prompt(w: &World, ts: u64, text: &str) -> PromptData {
-        let ctx = FeatCtx::new(
-            &w.feats_ctx_forms,
-            &w.alias_forms,
-            &w.vocab,
-            w.reg.projects.len(),
-        );
+        let ctx = FeatCtx {
+            forms: &w.feats_ctx_forms,
+            alias_forms: &w.alias_forms,
+            vocab: &w.vocab,
+            n_registry: w.reg.projects.len(),
+        };
         let spans = text::split_units(text, &|_| false);
         let feats = spans
             .iter()
@@ -901,7 +871,6 @@ mod tests {
             &OwnerState::default(),
             &Examples::default(),
             carry,
-            None,
         );
         out.iter()
             .map(|u| w.states.labels[u.state].clone())
@@ -946,9 +915,8 @@ mod tests {
             &OwnerState::default(),
             &Examples::default(),
             None,
-            None,
         );
-        let segs = segments(&p, &out, &w.states, &w.reg, None);
+        let segs = segments(&p, &out, &w.states, None);
         assert_eq!(segs.len(), 2);
         assert_eq!(segs[0].span.start, 0);
         assert!(segs[1].span.start > segs[0].span.end - 1);
@@ -1059,14 +1027,13 @@ mod tests {
             &owner,
             &Examples::default(),
             None,
-            None,
         );
         assert_eq!(
             w.states.labels[out[0].state],
             Label::Project("lumen".into())
         );
         assert_eq!(out[0].pin, Some(7));
-        let segs = segments(&p, &out, &w.states, &w.reg, None);
+        let segs = segments(&p, &out, &w.states, None);
         assert_eq!(segs[0].confidence, 1.0);
         assert_eq!(segs[0].owner_action, Some(7));
     }
@@ -1099,9 +1066,8 @@ mod tests {
             &OwnerState::default(),
             &Examples::default(),
             None,
-            None,
         );
-        let segs = segments(&p, &out, &w.states, &w.reg, None);
+        let segs = segments(&p, &out, &w.states, None);
         assert_eq!(segs.len(), 1);
         assert!(segs[0].confidence > 0.5 && segs[0].confidence <= 1.0);
         // a clearly named project has no meaningful runner-up (under 2%), so none is shown
@@ -1123,9 +1089,8 @@ mod tests {
             &OwnerState::default(),
             &Examples::default(),
             None,
-            None,
         );
-        let segs2 = segments(&q, &out2, &w.states, &w.reg, None);
+        let segs2 = segments(&q, &out2, &w.states, None);
         assert_eq!(segs2.len(), 1);
         let (alt, share) = segs2[0]
             .runner_up

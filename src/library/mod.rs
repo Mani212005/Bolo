@@ -149,7 +149,6 @@ pub struct ActionEffect {
 #[derive(Default)]
 pub struct SyncState {
     pub running: bool,
-    pub started: u64,
     pub last: Option<SyncReport>,
     pub error: Option<String>,
 }
@@ -215,24 +214,6 @@ impl Library {
         Arc::clone(&self.engine.read().unwrap())
     }
 
-    fn embedder_mode(&self) -> &str {
-        embedder_mode(&self.cfg)
-    }
-
-    fn ollama(&self) -> anyhow::Result<OllamaEmbedder> {
-        ollama_for(&self.cfg)
-    }
-
-    /// Builds the corpus for `rows` under the stored owner actions.
-    fn prepare_corpus(
-        &self,
-        store: &Store,
-        rows: &[store::PromptRow],
-        owner: &OwnerState,
-    ) -> anyhow::Result<(Corpus, String)> {
-        prepare_corpus_for(&self.cfg, &self.paths, Some(store), rows, owner)
-    }
-
     /// Re-reads the store and rebuilds the engine. `full` re-splits and re-scores
     /// every sentence; otherwise only the labelling is redone.
     fn reload(&self, full: bool) -> anyhow::Result<()> {
@@ -246,7 +227,7 @@ impl Library {
         let old = self.engine();
         let (corpus, vectors) = if full || old.corpus.prompts.is_empty() {
             let rows = store.live_prompts()?;
-            let (c, v) = self.prepare_corpus(store, &rows, &owner)?;
+            let (c, v) = prepare_corpus_for(&self.cfg, &self.paths, Some(store), &rows, &owner)?;
             (Arc::new(c), v)
         } else {
             (Arc::clone(&old.corpus), old.vectors.clone())
@@ -343,14 +324,14 @@ impl Library {
         defer: &mut dyn FnMut() -> Option<&'static str>,
         deferred: &mut Option<&'static str>,
     ) -> String {
-        if self.embedder_mode() != "ollama" {
+        if embedder_mode(&self.cfg) != "ollama" {
             return "off".to_string();
         }
         let free = embed::free_bytes(&self.paths.dir);
         if let Err(why) = embed::model_work_allowed(free) {
             return format!("skipped: {why}");
         }
-        let ollama = match self.ollama() {
+        let ollama = match ollama_for(&self.cfg) {
             Ok(o) => o,
             Err(e) => return format!("skipped: {e}"),
         };
@@ -425,7 +406,6 @@ impl Library {
                 return false;
             }
             st.running = true;
-            st.started = now_secs();
             st.error = None;
         }
         let lib = Arc::clone(self);
@@ -695,11 +675,6 @@ impl Library {
             {
                 let store = self.store.lock().unwrap();
                 store.set_meta("weights", &serde_json::to_string(&best.tunable())?)?;
-                let mut h = Sha256::new();
-                for g in &gold {
-                    h.update(g.id.as_bytes());
-                }
-                store.set_meta("weights_gold_hash", &format!("{:x}", h.finalize())[..16])?;
             }
             *self.weights.lock().unwrap() = best;
             self.reload(false)?;
@@ -717,7 +692,7 @@ impl Library {
     ) -> anyhow::Result<Vec<search::SearchHit>> {
         let engine = self.engine();
         let ollama = if engine.vectors.starts_with("ollama") {
-            self.ollama().ok()
+            ollama_for(&self.cfg).ok()
         } else {
             None
         };

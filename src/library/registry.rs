@@ -25,7 +25,6 @@ pub enum Origin {
 pub struct Project {
     pub id: String,
     pub name: String,
-    pub mode: String,
     pub description: String,
     pub role: Role,
     pub origin: Origin,
@@ -50,15 +49,7 @@ pub fn parse_projects_md(text: &str, routers: &[String]) -> Vec<Project> {
             Some((h, d)) => (h.trim(), d.trim().to_string()),
             None => (item, String::new()),
         };
-        let (name, mode) = match head.split_once('[') {
-            Some((n, rest)) => (
-                n.trim(),
-                rest.split_once(']')
-                    .map(|(m, _)| m.trim().to_string())
-                    .unwrap_or_default(),
-            ),
-            None => (head, String::new()),
-        };
+        let name = head.split_once('[').map_or(head, |(n, _)| n.trim());
         let name = name.trim_matches(|c: char| c == '*' || c == '`' || c.is_whitespace());
         let id = slugify(name);
         if id.is_empty() || out.iter().any(|p| p.id == id) {
@@ -77,7 +68,6 @@ pub fn parse_projects_md(text: &str, routers: &[String]) -> Vec<Project> {
         out.push(Project {
             id,
             name: name.to_string(),
-            mode,
             description,
             role,
             origin: Origin::Registry,
@@ -149,7 +139,6 @@ impl Registry {
             base.push(Project {
                 id,
                 name: name.clone(),
-                mode: String::new(),
                 description: description.clone(),
                 role: Role::Work,
                 origin: Origin::Owner,
@@ -344,12 +333,10 @@ Some prose that is not a project.
                 "harbor"
             ]
         );
-        assert_eq!(ps[0].mode, "active");
         assert_eq!(
             ps[0].description,
             "analytics dashboard for tide and harbor data"
         );
-        assert_eq!(ps[2].mode, "");
         assert_eq!(ps[4].description, "");
         assert_eq!(ps[3].role, Role::Router);
         assert_eq!(ps[0].role, Role::Work);
