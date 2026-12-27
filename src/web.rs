@@ -1036,6 +1036,7 @@ fn state(
 mod tests {
     use super::*;
     use crate::stt::Transcript;
+    use crate::testkit::{scratch_config, scratch_dir};
     use crossbeam_channel::unbounded;
 
     struct DummyStt;
@@ -1291,20 +1292,6 @@ mod tests {
             control_rx.try_recv(),
             Ok(crate::vad::Control::ForceStop)
         ));
-    }
-
-    /// A fresh directory for one test, outside the real data dir.
-    fn scratch_dir(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "bolo-web-test-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     #[test]
@@ -1619,13 +1606,6 @@ mod tests {
         assert_eq!(s["pill_show_when_idle"], true);
         assert_eq!(s["pill_live_words"], true);
         assert_eq!(s["pill_supported"], cfg!(target_os = "macos"));
-    }
-
-    /// A private copy of the shipped config, so a test never edits the repo's.
-    fn scratch_config(tag: &str) -> PathBuf {
-        let path = scratch_dir(tag).join("config.toml");
-        std::fs::copy("config.toml", &path).unwrap();
-        path
     }
 
     fn post_config(

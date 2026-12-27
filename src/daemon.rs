@@ -3204,11 +3204,7 @@ mod tests {
         const SECOND: &str = "Next phrase belongs here.";
 
         if std::env::var_os(CHILD).is_some() {
-            let (shared, _, mut cfg) = daemon_state();
-            cfg.daemon.notifications = false;
-            cfg.inject.restore_clipboard = false;
-            cfg.inject.method = crate::config::InjectMethod::Clipboard;
-            cfg.formatting.jev.enabled = false;
+            let (shared, cfg) = clipboard_daemon();
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let pieces = [FIRST, SECOND]
                 .into_iter()
@@ -3235,42 +3231,25 @@ mod tests {
             return;
         }
 
-        use std::os::unix::fs::PermissionsExt;
-        use std::process::Command;
-        let home =
-            std::env::temp_dir().join(format!("bolo-dictation-history-{}", std::process::id()));
-        std::fs::create_dir(&home).unwrap();
+        let home = private_home("dictation-history");
         let paste = "#!/bin/sh\n/bin/cat > \"$HOME/paste.txt\"\n";
-        for (name, script) in [
-            ("pbcopy", paste),
-            ("wl-copy", paste),
-            ("osascript", "#!/bin/sh\nif [ \"$1\" = -l ]; then printf 'org.example.App\\tExample App\\n'; fi\n"),
-            ("hyprctl", "#!/bin/sh\nprintf '%s\\n' '{\"class\":\"org.example.App\",\"title\":\"private window title\"}'\n"),
-        ] {
-            let command = home.join(name);
-            std::fs::write(&command, script).unwrap();
-            std::fs::set_permissions(command, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "daemon::tests::finished_dictation_logs_only_metrics_and_saves_speech_breaks",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("HOME", &home)
-            .env(
-                "PATH",
-                std::env::join_paths([home.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
-                    .unwrap(),
-            )
-            .output()
-            .unwrap();
-        let logs = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{logs}");
+        stub_tools(
+            &home.join("bin"),
+            &[
+                ("pbcopy", paste),
+                ("wl-copy", paste),
+                ("osascript", "#!/bin/sh\nif [ \"$1\" = -l ]; then printf 'org.example.App\\tExample App\\n'; fi\n"),
+                ("hyprctl", "#!/bin/sh\nprintf '%s\\n' '{\"class\":\"org.example.App\",\"title\":\"private window title\"}'\n"),
+            ],
+        );
+        let (logs, out) = run_child(
+            "finished_dictation_logs_only_metrics_and_saves_speech_breaks",
+            CHILD,
+            &home,
+        );
         assert!(!logs.contains(FIRST) && !logs.contains(SECOND));
-        assert!(!String::from_utf8_lossy(&output.stdout).contains(FIRST));
-        assert!(!String::from_utf8_lossy(&output.stdout).contains(SECOND));
+        assert!(!out.contains(FIRST));
+        assert!(!out.contains(SECOND));
         let text = format!("{FIRST} {SECOND}");
         let metrics = format!("[result] chars={} finalize_ms=", text.chars().count());
         assert!(logs.contains(&metrics), "{logs}");
@@ -3291,23 +3270,9 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
-    /// A finished one-second segment of a synthetic tone.
-    fn tone_segment() -> Utterance {
-        let samples: Vec<i16> = (0..PIPELINE_SAMPLE_RATE)
-            .map(|i| ((i as f32 * 0.09).sin() * 8000.0) as i16)
-            .collect();
-        Utterance {
-            native_samples: samples.len() as u64,
-            samples_16k: samples,
-            speech_ms: 1000,
-            total_ms: 1000,
-            reason: StopReason::Force,
-        }
-    }
-
     /// Runs `test` again in a child with its own HOME and only `bin` (stubs)
-    /// ahead of the system PATH; returns the child's stderr.
-    fn run_child(test: &str, child_env: &str, home: &Path) -> String {
+    /// ahead of the system PATH; returns the child's stderr and stdout.
+    fn run_child(test: &str, child_env: &str, home: &Path) -> (String, String) {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("daemon::tests::{test}"), "--nocapture"])
             .env(child_env, "1")
@@ -3324,27 +3289,25 @@ mod tests {
             .output()
             .unwrap();
         let logs = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert!(output.status.success(), "{logs}");
-        logs
+        let out = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(output.status.success(), "{out}\n{logs}");
+        (logs, out)
     }
 
     fn private_home(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let home =
-            std::env::temp_dir().join(format!("bolo-daemon-{tag}-{}-{nanos}", std::process::id()));
+        let home = crate::testkit::scratch_dir(tag);
         std::fs::create_dir_all(home.join("bin")).unwrap();
         home
     }
 
-    fn history_rows(home: &Path) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(home.join(".local/share/bolo/history.jsonl"))
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
+    /// Writes each `(name, script)` as an executable shell stub in `dir`.
+    fn stub_tools(dir: &Path, tools: &[(&str, &str)]) {
+        use std::os::unix::fs::PermissionsExt;
+        for (name, script) in tools {
+            let path = dir.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 
     fn recovery_files(home: &Path) -> Vec<String> {
@@ -3412,15 +3375,10 @@ mod tests {
                 while [ $# -gt 0 ]; do case $1 in -o) exit 1 ;; -t) t=$2; shift ;; esac; shift; done\n\
                 /bin/cat > \"$HOME/clip.data\"\n\
                 printf '%s\\n' \"${t:-UTF8_STRING}\" > \"$HOME/clip.types\"\n";
-            for (tool, script) in [("wl-copy", copy), ("wl-paste", paste), ("xclip", xclip)] {
-                let path = home.join("bin").join(tool);
-                std::fs::write(&path, script).unwrap();
-                std::fs::set_permissions(
-                    &path,
-                    std::os::unix::fs::PermissionsExt::from_mode(0o700),
-                )
-                .unwrap();
-            }
+            stub_tools(
+                &home.join("bin"),
+                &[("wl-copy", copy), ("wl-paste", paste), ("xclip", xclip)],
+            );
             std::fs::write(home.join("clip.types"), format!("{mime}\n")).unwrap();
             std::fs::write(home.join("clip.data"), users).unwrap();
             run_child(&format!("give_back::{name}"), CHILD, &home);
@@ -3714,7 +3672,7 @@ mod tests {
                 &runtime,
                 &mut session,
                 &stt,
-                tone_segment(),
+                speech(StopReason::Force),
                 "rec_5000".into(),
                 None,
             );
@@ -3733,13 +3691,9 @@ mod tests {
         }
         let home = private_home("failed-paste");
         // The clipboard tools fail, so the paste fails after transcription.
-        for tool in ["wl-copy", "xclip"] {
-            let path = home.join("bin").join(tool);
-            std::fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
-            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-                .unwrap();
-        }
-        let logs = run_child(
+        let fails = "#!/bin/sh\nexit 1\n";
+        stub_tools(&home.join("bin"), &[("wl-copy", fails), ("xclip", fails)]);
+        let (logs, _) = run_child(
             "a_failed_paste_still_saves_the_dictation_and_its_recording",
             CHILD,
             &home,
@@ -3748,12 +3702,15 @@ mod tests {
             logs.contains("[daemon] paste failed after saving"),
             "{logs}"
         );
-        let rows = history_rows(&home);
+        let rows = crate::recovery::tests::history(&home);
         assert_eq!(rows.len(), 1, "{logs}");
         assert_eq!(rows[0]["text"], WORDS);
         assert_eq!(rows[0]["audio_id"], "rec_5000");
         let wav = std::fs::read(home.join(".local/share/bolo/recordings/rec_5000.wav")).unwrap();
-        assert_eq!(wav, encode_wav_bytes(&tone_segment().samples_16k).unwrap());
+        assert_eq!(
+            wav,
+            encode_wav_bytes(&speech(StopReason::Force).samples_16k).unwrap()
+        );
         assert_eq!(recovery_files(&home), Vec::<String>::new());
         assert!(!logs.contains(WORDS));
         std::fs::remove_dir_all(home).unwrap();
@@ -3774,7 +3731,7 @@ mod tests {
                 &runtime,
                 &mut session,
                 &failing,
-                tone_segment(),
+                speech(StopReason::Force),
                 "rec_6000".into(),
                 None,
             );
@@ -3800,12 +3757,12 @@ mod tests {
             return;
         }
         let home = private_home("failed-engine");
-        let logs = run_child(
+        let (logs, _) = run_child(
             "a_failed_speech_engine_leaves_the_session_for_recovery",
             CHILD,
             &home,
         );
-        let rows = history_rows(&home);
+        let rows = crate::recovery::tests::history(&home);
         assert_eq!(rows.len(), 1, "{logs}");
         assert_eq!(rows[0]["text"], WORDS);
         assert_eq!(rows[0]["audio_id"], "rec_6000");
@@ -3833,7 +3790,7 @@ mod tests {
             // it was recorded.
             let mut session = Session::default();
             for id in ["rec_7000", "rec_7001"] {
-                let segment = tone_segment();
+                let segment = speech(StopReason::Force);
                 let mut checkpoint = crate::recovery::Checkpoint::new(id.into());
                 checkpoint.append(&segment.samples_16k);
                 let audio_id = checkpoint.hand_over();
@@ -3870,20 +3827,18 @@ mod tests {
         let home = private_home("failed-wav");
         // Paste stubs, so nothing reaches the real clipboard or front app.
         let paste = "#!/bin/sh\n/bin/cat > \"$HOME/paste.txt\"\n";
-        for (tool, script) in [
-            ("wl-copy", paste),
-            ("pbcopy", paste),
-            ("osascript", "#!/bin/sh\nexit 0\n"),
-        ] {
-            let path = home.join("bin").join(tool);
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-                .unwrap();
-        }
+        stub_tools(
+            &home.join("bin"),
+            &[
+                ("wl-copy", paste),
+                ("pbcopy", paste),
+                ("osascript", "#!/bin/sh\nexit 0\n"),
+            ],
+        );
         // A file where the recordings folder belongs: the WAV write fails.
         std::fs::create_dir_all(home.join(".local/share/bolo")).unwrap();
         std::fs::write(home.join(".local/share/bolo/recordings"), "").unwrap();
-        let logs = run_child(
+        let (logs, _) = run_child(
             "a_recording_that_cannot_be_saved_is_reported_and_kept_for_recovery",
             CHILD,
             &home,
@@ -3892,14 +3847,17 @@ mod tests {
             logs.contains("[wav] save failed audio_id=rec_7000"),
             "{logs}"
         );
-        let rows = history_rows(&home);
+        let rows = crate::recovery::tests::history(&home);
         assert_eq!(rows.len(), 1, "{logs}");
         assert_eq!(rows[0]["id"], "rec_7001");
         assert!(rows[0]["text"].as_str().unwrap().contains(WORDS), "{logs}");
         for id in ["rec_7000", "rec_7001"] {
             let wav =
                 std::fs::read(home.join(format!(".local/share/bolo/recordings/{id}.wav"))).unwrap();
-            assert_eq!(wav, encode_wav_bytes(&tone_segment().samples_16k).unwrap());
+            assert_eq!(
+                wav,
+                encode_wav_bytes(&speech(StopReason::Force).samples_16k).unwrap()
+            );
         }
         assert_eq!(recovery_files(&home), Vec::<String>::new());
         std::fs::remove_dir_all(home).unwrap();
@@ -4043,29 +4001,13 @@ mod tests {
         assert_eq!(breaks, vec![out.find("Speech after").unwrap()]);
     }
 
-    /// A private copy of the shipped config the socket handler may rewrite.
-    fn scratch_config(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "bolo-daemon-test-{tag}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        std::fs::copy("config.toml", &path).unwrap();
-        path
-    }
-
     #[test]
     fn pill_style_command_saves_the_config_and_tells_subscribers_live() {
         let (shared, hub, cfg) = daemon_state();
         let events = subscribe(&hub);
         let (start_tx, _start_rx) = crossbeam_channel::unbounded();
         let (pipeline_tx, _pipeline_rx) = crossbeam_channel::unbounded();
-        let path = scratch_config("style");
+        let path = crate::testkit::scratch_config("style");
 
         let reply = command_with_config(
             "pill-style large",
@@ -4120,7 +4062,7 @@ mod tests {
         let (shared, hub, cfg) = daemon_state();
         let (start_tx, _start_rx) = crossbeam_channel::unbounded();
         let (pipeline_tx, _pipeline_rx) = crossbeam_channel::unbounded();
-        let path = scratch_config("bad");
+        let path = crate::testkit::scratch_config("bad");
         let before = std::fs::read_to_string(&path).unwrap();
 
         for line in [
@@ -4205,39 +4147,18 @@ mod tests {
             return;
         }
 
-        use std::os::unix::fs::PermissionsExt;
-        use std::process::Command;
-        let home = std::env::temp_dir().join(format!("bolo-clipboard-shim-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        std::fs::create_dir(&home).unwrap();
-        for (name, script) in [
-            ("pbcopy", "#!/bin/sh\n/bin/cat > \"$HOME/pbcopy.txt\"\n"),
-            (
-                "pbpaste",
-                &format!("#!/bin/sh\nprintf '%s' '{SHIMMED_READ}'\n")[..],
-            ),
-        ] {
-            let command = home.join(name);
-            std::fs::write(&command, script).unwrap();
-            std::fs::set_permissions(command, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "daemon::tests::macos_clipboard_helpers_respect_path_shims",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("HOME", &home)
-            .env(
-                "PATH",
-                std::env::join_paths([home.as_path(), Path::new("/usr/bin"), Path::new("/bin")])
-                    .unwrap(),
-            )
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{stderr}");
+        let home = private_home("clipboard-shim");
+        stub_tools(
+            &home.join("bin"),
+            &[
+                ("pbcopy", "#!/bin/sh\n/bin/cat > \"$HOME/pbcopy.txt\"\n"),
+                (
+                    "pbpaste",
+                    &format!("#!/bin/sh\nprintf '%s' '{SHIMMED_READ}'\n")[..],
+                ),
+            ],
+        );
+        run_child("macos_clipboard_helpers_respect_path_shims", CHILD, &home);
         assert_eq!(
             std::fs::read_to_string(home.join("pbcopy.txt")).unwrap(),
             SHIMMED_WRITE
@@ -4267,50 +4188,23 @@ mod tests {
             if std::env::var_os(CHILD).is_some() {
                 return true;
             }
-            use std::os::unix::fs::PermissionsExt;
-            use std::process::Command;
-            let home =
-                std::env::temp_dir().join(format!("bolo-sessions-{}-{name}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&home);
-            std::fs::create_dir(&home).unwrap();
+            let home = private_home(name);
             let paste =
                 "#!/bin/sh\n/bin/cat >> \"$HOME/pastes.log\"\necho >> \"$HOME/pastes.log\"\n";
             let empty = "#!/bin/sh\nexit 1\n";
-            for (command, script) in [
-                ("pbcopy", paste),
-                ("wl-copy", paste),
-                ("pbpaste", empty),
-                ("wl-paste", empty),
-                ("xclip", empty),
-                ("osascript", "#!/bin/sh\nif [ \"$1\" = -l ]; then printf 'org.example.App\\tExample App\\n'; fi\n"),
-                ("hyprctl", "#!/bin/sh\nprintf '%s\\n' '{\"class\":\"org.example.App\",\"title\":\"Example\"}'\n"),
-            ] {
-                let path = home.join(command);
-                std::fs::write(&path, script).unwrap();
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
-            }
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    &format!("daemon::tests::sessions::{name}"),
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env("HOME", &home)
-                .env(
-                    "PATH",
-                    std::env::join_paths([
-                        home.as_path(),
-                        Path::new("/usr/bin"),
-                        Path::new("/bin"),
-                    ])
-                    .unwrap(),
-                )
-                .output()
-                .unwrap();
-            let logs = String::from_utf8_lossy(&output.stderr);
-            let out = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success(), "{out}\n{logs}");
+            stub_tools(
+                &home.join("bin"),
+                &[
+                    ("pbcopy", paste),
+                    ("wl-copy", paste),
+                    ("pbpaste", empty),
+                    ("wl-paste", empty),
+                    ("xclip", empty),
+                    ("osascript", "#!/bin/sh\nif [ \"$1\" = -l ]; then printf 'org.example.App\\tExample App\\n'; fi\n"),
+                    ("hyprctl", "#!/bin/sh\nprintf '%s\\n' '{\"class\":\"org.example.App\",\"title\":\"Example\"}'\n"),
+                ],
+            );
+            run_child(&format!("sessions::{name}"), CHILD, &home);
             std::fs::remove_dir_all(home).unwrap();
             false
         }
@@ -4373,10 +4267,7 @@ mod tests {
         impl Lab {
             /// `heard`: what STT makes of each spoken segment, in order.
             fn start(mics: Vec<Mic>, heard: &[&str]) -> Self {
-                let (shared, _, mut cfg) = daemon_state();
-                cfg.inject.restore_clipboard = false;
-                cfg.inject.method = crate::config::InjectMethod::Clipboard;
-                cfg.formatting.jev.enabled = false;
+                let (shared, cfg) = clipboard_daemon();
                 let stt = Arc::new(crate::stt::tests::ScriptedStt::new(
                     heard
                         .iter()

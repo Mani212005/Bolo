@@ -22,6 +22,8 @@ mod sound;
 mod sound_alike;
 mod spoken_list;
 mod stt;
+#[cfg(test)]
+mod testkit;
 mod userdata;
 mod vad;
 mod vision;
