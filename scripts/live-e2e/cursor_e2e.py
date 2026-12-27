@@ -44,8 +44,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "focus-e2e"))
 sys.dont_write_bytecode = True
-import focus_e2e  # noqa: E402
-from focus_e2e import Daemon, Scratch, idle_seconds, wait_for_quiet, write_exec  # noqa: E402
+from focus_e2e import Daemon, Scratch, wait_for_quiet, write_exec  # noqa: E402
 
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 LINK = "https://example.com/a/link"
