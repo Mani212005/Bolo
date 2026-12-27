@@ -47,7 +47,12 @@ pub fn prepare(
     let forms = registry.alias_forms();
     let alias_forms = alias_forms_only(&forms);
     let vocab = registry.vocab();
-    let ctx = FeatCtx::new(&forms, &alias_forms, &vocab, registry.projects.len());
+    let ctx = FeatCtx {
+        forms: &forms,
+        alias_forms: &alias_forms,
+        vocab: &vocab,
+        n_registry: registry.projects.len(),
+    };
     let names_project =
         |s: &str| text::best_alias_match(&text::tokenize(s), &alias_forms).is_some();
     let mut prompts = Vec::with_capacity(rows.len());
@@ -98,8 +103,7 @@ pub struct Labelled {
     pub segs: Vec<Vec<Segment>>,
 }
 
-/// Labels the whole corpus in time order. `exclude_examples_of` removes one prompt's
-/// pins from the similarity examples (evaluation only).
+/// Labels the whole corpus in time order.
 pub fn label_corpus(c: &Corpus, owner: &OwnerState, w: &Weights) -> Labelled {
     let examples = Examples::build(&c.prompts, owner, &c.states, &c.registry);
     let mut labels: Vec<Vec<UnitLabel>> = Vec::with_capacity(c.prompts.len());
@@ -110,14 +114,8 @@ pub fn label_corpus(c: &Corpus, owner: &OwnerState, w: &Weights) -> Labelled {
             state,
             gap_secs: p.row.ts.saturating_sub(ts) as f64,
         });
-        let l = label_prompt(p, &c.states, &c.registry, w, owner, &examples, carry, None);
-        segs.push(segments(
-            p,
-            &l,
-            &c.states,
-            &c.registry,
-            carry.map(|c| c.state),
-        ));
+        let l = label_prompt(p, &c.states, &c.registry, w, owner, &examples, carry);
+        segs.push(segments(p, &l, &c.states, carry.map(|c| c.state)));
         if let Some(last) = l.last() {
             prev = Some((
                 if last.weak {
