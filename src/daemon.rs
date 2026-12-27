@@ -632,10 +632,6 @@ fn read_clipboard() -> Option<String> {
         }
         None
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        None
-    }
 }
 
 fn copy_selection() {
@@ -962,7 +958,6 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
         eprintln!("[daemon] global hotkeys disabled by BOLO_NO_HOTKEYS");
     } else {
         let listener = crate::hotkey::get_listener();
-        let path = path.clone();
         let shared_hotkey = Arc::clone(&shared);
         let vision_enabled = cfg.vision.enabled;
         let hub = events.clone();
@@ -1002,8 +997,6 @@ pub fn run(cfg: Config, config_path: std::path::PathBuf) -> anyhow::Result<()> {
     {
         let shared = Arc::clone(&shared);
         let cfg = cfg.clone();
-        let start_tx = start_tx.clone();
-        let pipeline_tx = pipeline_tx.clone();
         let stt = Arc::clone(&stt);
         std::thread::spawn(move || {
             crate::web::serve(config_path, shared, cfg, start_tx, pipeline_tx, stt)
@@ -2339,7 +2332,7 @@ fn handle_client_with(
                 Phase::Paused => {
                     let snapshot = s.clip_snapshot.take();
                     if let Some(text) = read_clipboard() {
-                        if !text.trim().is_empty() && snapshot.as_ref() != Some(&text) {
+                        if snapshot.as_ref() != Some(&text) {
                             let n = text.chars().count();
                             insert_text(&mut s, pipeline_tx, text)?;
                             notify(cfg, &format!("Inserted {n} chars from clipboard"));
@@ -2371,7 +2364,7 @@ fn handle_client_with(
                 // into the transcript" - no matter when it was copied (covers
                 // content copied before the dictation even started).
                 (Phase::Paused, _) => match read_clipboard() {
-                    Some(text) if !text.trim().is_empty() => {
+                    Some(text) => {
                         let n = text.chars().count();
                         // Remember it so the Alt+P resume's changed-clipboard
                         // check doesn't insert the same text twice.
@@ -2508,7 +2501,6 @@ mod tests {
     use super::*;
     use crate::config::PillConfig;
     use crate::vocab::TranscriptPiece;
-    use std::time::Duration;
 
     #[test]
     fn voice_trigger_inserts_clipboard_as_a_pasted_piece() {
