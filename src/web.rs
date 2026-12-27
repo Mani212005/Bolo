@@ -1036,6 +1036,7 @@ fn state(
 mod tests {
     use super::*;
     use crate::stt::Transcript;
+    use crate::testkit::scratch_config;
     use crossbeam_channel::unbounded;
 
     struct DummyStt;
@@ -1619,13 +1620,6 @@ mod tests {
         assert_eq!(s["pill_show_when_idle"], true);
         assert_eq!(s["pill_live_words"], true);
         assert_eq!(s["pill_supported"], cfg!(target_os = "macos"));
-    }
-
-    /// A private copy of the shipped config, so a test never edits the repo's.
-    fn scratch_config(tag: &str) -> PathBuf {
-        let path = scratch_dir(tag).join("config.toml");
-        std::fs::copy("config.toml", &path).unwrap();
-        path
     }
 
     fn post_config(

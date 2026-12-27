@@ -677,7 +677,7 @@ pub async fn recover_pending(stt: &dyn SttProvider) -> Recovered {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::stt::tests::{transcript, ScriptedStt};
     use std::process::Command;
@@ -728,7 +728,7 @@ mod tests {
             .block_on(recover_pending(&stt))
     }
 
-    fn history(home: &Path) -> Vec<serde_json::Value> {
+    pub(crate) fn history(home: &Path) -> Vec<serde_json::Value> {
         fs::read_to_string(home.join(".local/share/bolo/history.jsonl"))
             .unwrap_or_default()
             .lines()
