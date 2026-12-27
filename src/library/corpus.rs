@@ -520,7 +520,6 @@ fn preview_source(
 mod tests {
     use super::*;
     use crate::library::api::tests::scratch;
-    use std::path::PathBuf;
 
     fn ingest(
         store: &mut Store,
