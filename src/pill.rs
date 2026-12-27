@@ -194,7 +194,16 @@ fn supervise(
                                     helper.display(),
                                     child.id()
                                 );
-                                *sup.child.lock().unwrap() = Some(child);
+                                // A shutdown that began while this was starting
+                                // must not be left with a helper it cannot reach.
+                                let mut slot = sup.child.lock().unwrap();
+                                if sup.stopping.load(Ordering::SeqCst) {
+                                    let mut child = child;
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                } else {
+                                    *slot = Some(child);
+                                }
                             }
                             Err(e) => {
                                 gave_up = true;
@@ -371,6 +380,38 @@ mod tests {
 
     fn starts(log: &std::path::Path) -> usize {
         std::fs::read_to_string(log).map_or(0, |t| t.lines().count())
+    }
+
+    #[test]
+    fn a_shutdown_while_the_helper_is_starting_leaves_no_helper() {
+        let dir = scratch_dir("shutdown-race");
+        let (script, _) = fake_helper(&dir, false);
+        let hub = EventHub::spawn(pill(PillStyle::Large));
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        // The supervisor has passed its `stopping` check when it asks where the
+        // helper is; it stays there until the test lets it go on.
+        let sup = start(
+            hub,
+            move || {
+                let _ = asked_tx.send(());
+                let _ = go_rx.recv_timeout(Duration::from_secs(10));
+                Some(script.clone())
+            },
+            Duration::from_millis(20),
+        );
+        asked_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the supervisor never went to start the helper");
+        sup.shutdown();
+        drop(go_tx);
+        // It spawns the helper it was starting, then must not keep it.
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            assert!(!sup.running(), "the helper outlived the shutdown");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
