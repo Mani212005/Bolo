@@ -112,32 +112,10 @@ fn serve(config_path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn print_report(r: &SyncReport) {
-    let i = &r.ingest;
-    println!(
-        "history rows read:     {} ({} skipped as unreadable)",
-        i.rows_seen, i.skipped
-    );
-    println!("new prompts:           {}", i.new);
-    if i.ignored > 0 {
-        println!("ignored (search box):  {}", i.ignored);
-    }
-    if i.newly_absent > 0 || i.purged > 0 || i.reappeared > 0 {
-        println!(
-            "missing from history:  {} newly, {} purged, {} reappeared",
-            i.newly_absent, i.purged, i.reappeared
-        );
-    }
-    if let Some(why) = &i.reset {
-        for line in why.lines() {
-            println!("WARNING: {line}");
-        }
-    }
-    println!("prompts in library:    {}", r.prompts);
-    if !r.dry_run {
-        println!("model work:            {}", r.model_work);
-        println!("chapters sealed:       {}", r.sealed_chapters);
-    }
+/// Prints a report of this process's own sync (or dry run) the way the serving
+/// library's report is printed, plus the summary of a dry run.
+fn print_report(r: &SyncReport) -> anyhow::Result<()> {
+    print_sync_report(&serde_json::to_value(r)?);
     if let Some(s) = &r.summary {
         println!();
         println!(
@@ -153,9 +131,7 @@ fn print_report(r: &SyncReport) {
             println!("  {n:>5}  {label}");
         }
     }
-    if let Some(reason) = r.deferred {
-        println!("[library] scheduled sync deferred: {reason}");
-    }
+    Ok(())
 }
 
 fn sync(cfg: &Config, dry: bool, scheduled: bool) -> anyhow::Result<()> {
@@ -184,8 +160,7 @@ fn sync(cfg: &Config, dry: bool, scheduled: bool) -> anyhow::Result<()> {
     if dry {
         println!("DRY RUN - nothing was written.\n");
     }
-    print_report(&report);
-    Ok(())
+    print_report(&report)
 }
 
 fn print_sync_report(v: &serde_json::Value) {
@@ -212,8 +187,13 @@ fn print_sync_report(v: &serde_json::Value) {
         }
     }
     println!("prompts in library:    {}", v["prompts"]);
-    println!("model work:            {}", v["model_work"]);
-    println!("chapters sealed:       {}", v["sealed_chapters"]);
+    if v["dry_run"].as_bool() != Some(true) {
+        println!(
+            "model work:            {}",
+            v["model_work"].as_str().unwrap_or_default()
+        );
+        println!("chapters sealed:       {}", v["sealed_chapters"]);
+    }
     if let Some(reason) = v["deferred"].as_str() {
         println!("[library] scheduled sync deferred: {reason}");
     }
