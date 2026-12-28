@@ -491,14 +491,8 @@ pub(crate) fn route(
         }
         return Ok(WebResponse::NotFound);
     }
-    if method == "DELETE" && clean_path.starts_with("/api/history") {
-        let id = param("id").or_else(|| {
-            clean_path
-                .strip_prefix("/api/history/")
-                .filter(|s| !s.is_empty())
-                .map(percent_decode)
-        });
-        if let Some(id) = id {
+    if method == "DELETE" && clean_path == "/api/history" {
+        if let Some(id) = param("id") {
             let ts = param("ts").map(|ts| ts.parse::<u64>()).transpose()?;
             let text = param("text");
             let deleted = crate::userdata::delete_history_item(&id, ts, text.as_deref())?;
@@ -572,47 +566,32 @@ pub(crate) fn route(
         let saving = crate::saving::lock();
         let mut doc = ConfigDoc::load(config_path)?;
         let mut openrouter_key = None;
-        if let Some(v) = changes["provider"].as_str() {
-            doc.set(&["stt", "provider"], v.into());
-        }
-        if let Some(v) = changes["model"].as_str() {
-            doc.set(&["stt", "whisper", "model"], v.into());
-        }
-        if let Some(v) = changes["sounds"].as_bool() {
-            doc.set(&["daemon", "sounds"], v.into());
-        }
-        if let Some(v) = changes["notifications"].as_bool() {
-            doc.set(&["daemon", "notifications"], v.into());
-        }
-        if let Some(v) = changes["auto_endpoint"].as_bool() {
-            doc.set(&["vad", "auto_endpoint"], v.into());
-        }
-        if let Some(v) = changes["method"].as_str() {
-            doc.set(&["inject", "method"], v.into());
-        }
-        if let Some(v) = changes["max_utterance_ms"].as_i64() {
-            doc.set(&["vad", "max_utterance_ms"], v.into());
-        }
-        if let Some(v) = changes["enhance_model"].as_str() {
-            doc.set(&["enhance", "model"], v.into());
-        }
-        if let Some(v) = changes["smart_code"].as_bool() {
-            doc.set(&["formatting", "smart_code"], v.into());
-        }
-        if let Some(v) = changes["paragraphs"].as_bool() {
-            doc.set(&["formatting", "paragraphs"], v.into());
-        }
-        if let Some(v) = changes["list_cues"].as_bool() {
-            doc.set(&["formatting", "list_cues"], v.into());
-        }
-        if let Some(v) = changes["jev_enabled"].as_bool() {
-            doc.set(&["formatting", "jev", "enabled"], v.into());
-        }
-        if let Some(v) = changes["jev_model"].as_str() {
-            doc.set(&["formatting", "jev", "model"], v.into());
-        }
-        if let Some(v) = changes["jev_timeout_ms"].as_i64() {
-            doc.set(&["formatting", "jev", "timeout_ms"], v.into());
+        // ConfigDoc appends missing keys in this order.
+        let string = |key: &str| changes[key].as_str().map(toml_edit::Value::from);
+        let boolean = |key: &str| changes[key].as_bool().map(toml_edit::Value::from);
+        let integer = |key: &str| changes[key].as_i64().map(toml_edit::Value::from);
+        for (path, value) in [
+            (&["stt", "provider"][..], string("provider")),
+            (&["stt", "whisper", "model"], string("model")),
+            (&["daemon", "sounds"], boolean("sounds")),
+            (&["daemon", "notifications"], boolean("notifications")),
+            (&["vad", "auto_endpoint"], boolean("auto_endpoint")),
+            (&["inject", "method"], string("method")),
+            (&["vad", "max_utterance_ms"], integer("max_utterance_ms")),
+            (&["enhance", "model"], string("enhance_model")),
+            (&["formatting", "smart_code"], boolean("smart_code")),
+            (&["formatting", "paragraphs"], boolean("paragraphs")),
+            (&["formatting", "list_cues"], boolean("list_cues")),
+            (&["formatting", "jev", "enabled"], boolean("jev_enabled")),
+            (&["formatting", "jev", "model"], string("jev_model")),
+            (
+                &["formatting", "jev", "timeout_ms"],
+                integer("jev_timeout_ms"),
+            ),
+        ] {
+            if let Some(value) = value {
+                doc.set(path, value);
+            }
         }
         if let Some(v) = changes["openrouter_api_key"].as_str() {
             let key = v.trim();
