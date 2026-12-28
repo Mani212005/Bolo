@@ -240,6 +240,8 @@ fn venv_launcher(model: String, threads: usize) -> Launcher {
 impl FasterWhisperStt {
     pub fn new(model: &str) -> anyhow::Result<Self> {
         ensure_venv()?; // fail fast at startup, before any recording
+        // macOS Apple Silicon performs best with 4 compute threads, to avoid
+        // thread contention across the E and P cores.
         let threads = std::cmp::min(
             4,
             std::thread::available_parallelism()

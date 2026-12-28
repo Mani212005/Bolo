@@ -50,9 +50,7 @@ def audio(data):
 
 
 model_name = sys.argv[1]
-raw_threads = int(sys.argv[2])
-# macOS Apple Silicon performs best with 4 compute threads to avoid thread contention across E/P cores
-threads = min(4, max(1, raw_threads))
+threads = int(sys.argv[2])
 if not is_cached(model_name):
     print("downloading", file=sys.stderr, flush=True)
 model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=threads)
