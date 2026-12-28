@@ -468,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn closed_subscriber_is_dropped_without_blocking_the_producer() {
+    fn closed_subscriber_is_dropped_and_others_keep_receiving() {
         let hub = EventHub::spawn(pill());
         let (dead_end, dead_client) = UnixStream::pair().unwrap();
         hub.subscribe(dead_end);
@@ -477,7 +477,9 @@ mod tests {
         hub.subscribe(live_end);
         assert_eq!(next(&live)["type"], "hello");
 
-        for _ in 0..2000 {
+        // Few enough to wait in the live client's socket buffer, so that a
+        // client that is slow to be scheduled is not a stalled one.
+        for _ in 0..20 {
             hub.publish(Event::Level {
                 rms: 0.5,
                 speech: false,
@@ -495,10 +497,10 @@ mod tests {
     #[test]
     fn publishing_never_waits_for_the_hub_thread() {
         // A hub on the channel `spawn` gives it, whose thread never reads:
-        // whatever it is busy with (a stalled
-        // subscriber's write, say), `publish` still returns at once, however
-        // many events there are. The sends run on their own thread; the test
-        // only waits for them to be done, and fails if they never are.
+        // whatever it is busy with (a stalled subscriber's write, say),
+        // `publish` still returns at once, however many events there are. The
+        // sends run on their own thread; the test only waits for them to be
+        // done, and fails if they never are.
         let (tx, _unread) = channel();
         let hub = EventHub {
             tx: Some(tx),
@@ -543,7 +545,8 @@ mod tests {
         hub.subscribe(live_end);
         assert_eq!(next(&live)["type"], "hello");
 
-        for _ in 0..200 {
+        // A few events fill the small buffer; they all fit in the live one.
+        for _ in 0..20 {
             hub.publish(Event::Outcome {
                 kind: "done",
                 detail: "pasted",
