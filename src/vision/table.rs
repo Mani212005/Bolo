@@ -858,13 +858,15 @@ mod tests {
 
     #[test]
     fn a_parent_just_under_four_rows_tall_is_no_table() {
-        // 0.4 pt short of four rows: the pixels of it still round to four rows,
-        // so only the table frame's own height guard refuses it.
+        // 0.1 pt short of four rows, placed so that its pixel box rounds up to
+        // four rows (192 px at 2x): the pixel check of `looks_like_table` lets
+        // it through and only the table frame's own height guard refuses it.
         let t = Table::new(20);
         let row = t.row(5);
-        let short = Rect::new(t.x, row.y - 2.0 * t.pitch, t.w, 4.0 * t.pitch - 0.4);
+        let top = row.y - 2.0 * t.pitch + 0.15;
+        let short = Rect::new(t.x, top, t.w, 4.0 * t.pitch - 0.1);
         assert!(!finds(&t.draw(2.0), pointer_on(row), &[row, short]));
-        let four = Rect::new(t.x, row.y - 2.0 * t.pitch, t.w, 4.0 * t.pitch);
+        let four = Rect::new(t.x, top, t.w, 4.0 * t.pitch);
         assert!(finds(&t.draw(2.0), pointer_on(row), &[row, four]));
     }
 
