@@ -3460,15 +3460,24 @@ mod tests {
         const USERS: &[u8] = b"What I copied before.";
         /// The app is busy this long after Ctrl+V before it reads the clipboard.
         const BUSY: Duration = Duration::from_secs(1);
-        /// Stands in for `GIVE_BACK_AFTER`, so the tests run in seconds.
+        /// Stands in for `GIVE_BACK_AFTER`. A test never waits for it: the
+        /// child process fires the give-back timers itself (see `fire`), so
+        /// the order of the app's read and the give-back does not depend on
+        /// how busy the machine is.
         const GIVE_BACK: Duration = Duration::from_secs(4);
-        const SETTLED: Duration = Duration::from_secs(5);
+
+        /// The time of the give-back has come: fires the timers that wait.
+        fn fire() {
+            crate::inject::give_back::manual::fire(GIVE_BACK);
+        }
 
         /// Runs test `name` again in a child whose clipboard holds `users` as
         /// `mime`. Says whether this is that child.
         fn in_child(name: &str, mime: &str, users: &[u8]) -> bool {
             const CHILD: &str = "BOLO_TEST_GIVE_BACK";
             if std::env::var_os(CHILD).is_some() {
+                crate::inject::give_back::manual::ON
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 return true;
             }
             let home = private_home("give-back");
@@ -3547,10 +3556,22 @@ mod tests {
             busy: Duration,
             portal: Duration,
         ) -> std::thread::JoinHandle<Vec<u8>> {
+            dictate_during(runtime, words, busy, portal, || {})
+        }
+
+        /// Like [`dictate_through`], and `during` runs while Ctrl+V goes out.
+        fn dictate_during(
+            runtime: &tokio::runtime::Runtime,
+            words: &str,
+            busy: Duration,
+            portal: Duration,
+            during: impl FnOnce(),
+        ) -> std::thread::JoinHandle<Vec<u8>> {
             let mut copier = ClipboardInjector;
             let app = Mutex::new(None);
             // The portal returns once the keys are sent; the app reads later.
             let chord = async {
+                during();
                 let calls = String::from_utf8(clip("calls")).unwrap();
                 assert_ne!(
                     calls.lines().last(),
@@ -3586,7 +3607,7 @@ mod tests {
                 WORDS.as_bytes(),
                 "the app pasted the old clipboard"
             );
-            std::thread::sleep(SETTLED - busy);
+            fire();
             // The exact bytes, with no newline added.
             assert_eq!(clipboard(), text(USERS));
         }
@@ -3628,14 +3649,13 @@ mod tests {
             let first = dictate(&runtime, WORDS, Duration::from_millis(50));
             assert_eq!(first.join().unwrap(), WORDS.as_bytes());
             // The first give-back fires while the second Ctrl+V is going out.
-            std::thread::sleep(GIVE_BACK - Duration::from_millis(500));
-            let again = dictate_through(&runtime, WORDS, BUSY, Duration::from_secs(1));
+            let again = dictate_during(&runtime, WORDS, BUSY, Duration::from_secs(1), fire);
             assert_eq!(
                 again.join().unwrap(),
                 WORDS.as_bytes(),
                 "the old clipboard came back in the middle of the paste"
             );
-            std::thread::sleep(SETTLED);
+            fire();
             assert_eq!(clipboard(), text(USERS));
         }
 
@@ -3659,7 +3679,7 @@ mod tests {
             assert!(second.is_err());
             failing("wl-copy", false);
             failing("xclip", false);
-            std::thread::sleep(SETTLED);
+            fire();
             assert_eq!(clipboard(), text(USERS));
         }
 
@@ -3676,7 +3696,7 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let app = dictate(&runtime, WORDS, Duration::from_millis(50));
             assert_eq!(app.join().unwrap(), WORDS.as_bytes());
-            std::thread::sleep(SETTLED);
+            fire();
             assert_eq!(clipboard(), ("UTF8_STRING".into(), USERS.to_vec()));
         }
 
@@ -3693,7 +3713,7 @@ mod tests {
             let app = dictate(&runtime, WORDS, Duration::from_millis(50));
             assert_eq!(app.join().unwrap(), WORDS.as_bytes());
             crate::inject::clipboard::set_clipboard("Copied meanwhile.").unwrap();
-            std::thread::sleep(SETTLED);
+            fire();
             assert_eq!(clipboard(), text(b"Copied meanwhile."));
         }
 
@@ -3718,7 +3738,7 @@ mod tests {
             assert_eq!(injected.method, "paste");
             assert_eq!(clipboard(), text(WORDS.as_bytes()));
             crate::inject::clipboard::set_clipboard("Copied meanwhile.").unwrap();
-            std::thread::sleep(SETTLED);
+            fire();
             failing("wl-paste", false);
             assert_eq!(clipboard(), text(b"Copied meanwhile."));
         }
@@ -3737,7 +3757,7 @@ mod tests {
             assert_eq!(first.join().unwrap(), b"First words.");
             let second = dictate(&runtime, WORDS, BUSY);
             assert_eq!(second.join().unwrap(), WORDS.as_bytes());
-            std::thread::sleep(SETTLED);
+            fire();
             assert_eq!(clipboard(), text(USERS));
         }
 
@@ -3754,7 +3774,7 @@ mod tests {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let app = dictate(&runtime, WORDS, Duration::from_millis(50));
             assert_eq!(app.join().unwrap(), WORDS.as_bytes());
-            std::thread::sleep(SETTLED);
+            fire();
             assert_eq!(clipboard(), ("image/png".into(), PNG.to_vec()));
         }
 

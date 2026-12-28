@@ -143,9 +143,14 @@ pub struct EventHub {
     live: Arc<OnceLock<Live>>,
 }
 
+/// The hub's channel: never full, so a publish never waits for the hub thread.
+fn channel() -> (Sender<HubMsg>, Receiver<HubMsg>) {
+    crossbeam_channel::unbounded()
+}
+
 impl EventHub {
     pub fn spawn(pill: PillConfig) -> Self {
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = channel();
         let hub = Self {
             tx: Some(tx),
             pill: Arc::new(Mutex::new(pill)),
@@ -338,7 +343,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{connection, next};
+    use super::testing::{connection, next, wait_for};
     use super::*;
 
     /// A pill that draws, on every platform (the Linux default is hidden).
@@ -425,6 +430,11 @@ mod tests {
         assert_eq!(first["type"], "hello");
         assert_eq!(first["v"], 1);
         assert_eq!(first["phase"], "recording");
+        // Levels are only published once the hub counts a subscriber, which it
+        // does just after the hello went out.
+        wait_for("the hub to count the subscriber", || {
+            hub.subscribers.load(Ordering::Relaxed) == 1
+        });
 
         hub.publish_level(0.4, true);
         hub.publish(Event::Phase(Phase::Processing));
@@ -467,15 +477,12 @@ mod tests {
         hub.subscribe(live_end);
         assert_eq!(next(&live)["type"], "hello");
 
-        let started = std::time::Instant::now();
         for _ in 0..2000 {
             hub.publish(Event::Level {
                 rms: 0.5,
                 speech: false,
             });
         }
-        // Producers only push into a channel, whatever the subscribers do.
-        assert!(started.elapsed() < Duration::from_millis(200));
         hub.publish(Event::Phase(Phase::Idle));
         loop {
             if next(&live)["type"] == "phase" {
@@ -486,24 +493,63 @@ mod tests {
     }
 
     #[test]
+    fn publishing_never_waits_for_the_hub_thread() {
+        // A hub on the channel `spawn` gives it, whose thread never reads:
+        // whatever it is busy with (a stalled
+        // subscriber's write, say), `publish` still returns at once, however
+        // many events there are. The sends run on their own thread; the test
+        // only waits for them to be done, and fails if they never are.
+        let (tx, _unread) = channel();
+        let hub = EventHub {
+            tx: Some(tx),
+            ..EventHub::default()
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..20_000 {
+                hub.publish(Event::Outcome {
+                    kind: "done",
+                    detail: "pasted",
+                    chars: Some(1),
+                });
+            }
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("publish waited for the hub thread");
+    }
+
+    #[test]
     fn stalled_subscriber_is_dropped_and_others_keep_receiving() {
         let hub = EventHub::spawn(pill());
-        // Never read from this one: its socket buffer fills and the write times out.
+        // Never read from this one: its socket buffer fills and the write times
+        // out. The buffer is made small, so that a few events fill it and the
+        // live subscriber, which is read all the time, never has to wait.
         let (stalled_end, _stalled_client) = UnixStream::pair().unwrap();
+        let size: libc::c_int = 4096;
+        let set = unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&stalled_end),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                std::ptr::addr_of!(size).cast(),
+                std::mem::size_of_val(&size) as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0);
         hub.subscribe(stalled_end);
         let (live_end, live) = connection();
         hub.subscribe(live_end);
         assert_eq!(next(&live)["type"], "hello");
 
-        let started = std::time::Instant::now();
-        for _ in 0..20_000 {
+        for _ in 0..200 {
             hub.publish(Event::Outcome {
                 kind: "done",
                 detail: "pasted",
                 chars: Some(1),
             });
         }
-        assert!(started.elapsed() < Duration::from_secs(1));
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while hub.subscribers.load(Ordering::Relaxed) != 1 {
             assert!(std::time::Instant::now() < deadline, "stalled client kept");

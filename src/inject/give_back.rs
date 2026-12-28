@@ -161,10 +161,76 @@ pub fn words_not_copied(users: Users) -> Option<u64> {
 /// Gives the user's clipboard back `after` from now, unless a later dictation
 /// took over from dictation `id`.
 pub fn give_back_in(after: Duration, id: u64) {
-    std::thread::spawn(move || {
-        std::thread::sleep(after);
+    let timer = std::thread::spawn(move || {
+        sleep(after);
         give_back(id);
     });
+    #[cfg(test)]
+    manual::started(timer);
+    // Outside tests the timer runs on its own.
+    #[cfg(not(test))]
+    drop(timer);
+}
+
+fn sleep(after: Duration) {
+    #[cfg(test)]
+    if manual::ON.load(Ordering::Relaxed) {
+        return manual::sleep(after);
+    }
+    std::thread::sleep(after);
+}
+
+/// The clock of a test that says itself when the time of the give-backs has
+/// come, instead of waiting for it: a busy machine cannot change the order.
+#[cfg(test)]
+pub(crate) mod manual {
+    use super::{Duration, Mutex, Ordering};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Condvar;
+    use std::thread::{JoinHandle, ThreadId};
+
+    /// Set by a test process: a give-back timer then sleeps until `fire`.
+    pub(crate) static ON: AtomicBool = AtomicBool::new(false);
+    /// The timers set and not fired yet.
+    static TIMERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+    /// The timers fired, with the time that has come for them.
+    static FIRED: Mutex<Vec<(ThreadId, Duration)>> = Mutex::new(Vec::new());
+    static RANG: Condvar = Condvar::new();
+
+    pub(super) fn started(timer: JoinHandle<()>) {
+        if ON.load(Ordering::Relaxed) {
+            TIMERS.lock().unwrap().push(timer);
+        }
+    }
+
+    /// Sleeps until `fire`, and checks that the timer was set for the time
+    /// that has come.
+    pub(super) fn sleep(after: Duration) {
+        let me = std::thread::current().id();
+        let mut fired = FIRED.lock().unwrap();
+        loop {
+            if let Some(i) = fired.iter().position(|(id, _)| *id == me) {
+                let (_, now) = fired.swap_remove(i);
+                assert_eq!(after, now, "the give-back was set for the wrong time");
+                return;
+            }
+            fired = RANG.wait(fired).unwrap();
+        }
+    }
+
+    /// `after` has passed: wakes every timer set so far, and waits until
+    /// their give-backs are done.
+    pub(crate) fn fire(after: Duration) {
+        let timers = std::mem::take(&mut *TIMERS.lock().unwrap());
+        FIRED
+            .lock()
+            .unwrap()
+            .extend(timers.iter().map(|t| (t.thread().id(), after)));
+        RANG.notify_all();
+        for timer in timers {
+            timer.join().expect("a give-back timer failed");
+        }
+    }
 }
 
 fn give_back(id: u64) {
