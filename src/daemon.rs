@@ -2844,11 +2844,13 @@ mod tests {
             assert_eq!(held, 0);
         }
 
-        /// Plays the hold while another thread owns the daemon's state from
-        /// just before the Control press: the listener cannot tell the phase
-        /// and sends the command, which the daemon answers only afterwards.
+        /// Plays the hold while another thread owns the daemon's state for
+        /// `lock_for` from just before the Control press: the listener cannot
+        /// tell the phase and sends the command, which the daemon answers only
+        /// afterwards.
         fn hold_while_daemon_busy(
             link: &Link,
+            lock_for: Duration,
             busy: impl FnOnce(&mut Shared) + Send + 'static,
         ) -> usize {
             let shared = Arc::clone(&link.shared);
@@ -2862,7 +2864,7 @@ mod tests {
                     owner = Some(std::thread::spawn(move || {
                         let mut s = shared.lock().unwrap();
                         locked_tx.send(()).unwrap();
-                        std::thread::sleep(Duration::from_millis(300));
+                        std::thread::sleep(lock_for);
                         busy(&mut s);
                     }));
                     locked_rx.recv().unwrap();
@@ -2880,14 +2882,25 @@ mod tests {
         #[test]
         fn a_phase_change_racing_the_press_holds_nothing_back() {
             let link = Link::new(blank_grab);
-            let held = hold_while_daemon_busy(&link, |s| s.set_phase(Phase::Processing));
+            // Short enough that the reply still comes inside the tap's wait, so
+            // only the daemon's own phase check can refuse the hold.
+            let held = hold_while_daemon_busy(&link, Duration::from_millis(50), |s| {
+                s.set_phase(Phase::Processing)
+            });
             assert_eq!(held, 0);
+            // The held moves are 0 either way (a Processing daemon refuses
+            // every `mouse` command), so only what the daemon kept shows
+            // whether `freeze` checked the phase.
+            assert!(
+                link.shared.lock().unwrap().frozen.is_none(),
+                "the daemon froze the screen after the phase had changed"
+            );
         }
 
         #[test]
         fn a_daemon_too_slow_to_confirm_holds_nothing_back() {
             let link = Link::new(blank_grab);
-            let held = hold_while_daemon_busy(&link, |_| {});
+            let held = hold_while_daemon_busy(&link, HOTKEY_REPLY_TIMEOUT * 6 / 5, |_| {});
             assert_eq!(held, 0, "the reply came after the tap stopped waiting");
         }
 
