@@ -83,11 +83,16 @@ fn query_words(q: &str) -> Vec<String> {
         .collect()
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
-    let mut row: Vec<usize> = (0..=b.chars().count()).collect();
-    for (i, ac) in a.chars().enumerate() {
+/// Levenshtein distance (unit cost to insert, delete or change) between two
+/// sequences: the characters of two words, or the words of two texts.
+pub(crate) fn edit_distance<T: PartialEq, B>(a: impl IntoIterator<Item = T>, b: B) -> usize
+where
+    B: IntoIterator<Item = T> + Clone,
+{
+    let mut row: Vec<usize> = (0..=b.clone().into_iter().count()).collect();
+    for (i, ac) in a.into_iter().enumerate() {
         let mut next = vec![i + 1; row.len()];
-        for (j, bc) in b.chars().enumerate() {
+        for (j, bc) in b.clone().into_iter().enumerate() {
             next[j + 1] = (row[j + 1] + 1)
                 .min(next[j] + 1)
                 .min(row[j] + usize::from(ac != bc));
@@ -115,7 +120,7 @@ fn lexical_score(words: &[String], unit: &str) -> f32 {
         let tris: Vec<String> = chars.windows(3).map(|t| t.iter().collect()).collect();
         let cover = tokens
             .iter()
-            .filter(|token| edit_distance(w, token) <= 1)
+            .filter(|token| edit_distance(w.chars(), token.chars()) <= 1)
             .map(|token| {
                 let token_tris: HashSet<String> = token
                     .chars()
