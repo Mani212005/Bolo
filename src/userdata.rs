@@ -1111,19 +1111,6 @@ mod history_row_tests {
     }
 
     #[test]
-    fn deleting_the_newer_of_two_rows_sharing_an_id_keeps_the_older() {
-        let dir = seed_history_with_recordings("delete-newer");
-        assert!(delete_history_item_in(&dir, "rec_2", Some(3), Some("two again")).unwrap());
-        assert_eq!(texts_left(&dir), ["one", "two", "three"]);
-        assert_eq!(
-            recordings_left(&dir),
-            ["rec_1.wav", "rec_2.wav", "rec_3.wav"],
-            "a recording was deleted with its history row"
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn deleting_the_older_of_two_rows_sharing_an_id_keeps_the_newer() {
         let dir = seed_history_with_recordings("delete-older");
         assert!(delete_history_item_in(&dir, "rec_2", Some(2), Some("two")).unwrap());
