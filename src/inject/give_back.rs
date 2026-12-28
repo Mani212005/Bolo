@@ -167,6 +167,9 @@ pub fn give_back_in(after: Duration, id: u64) {
     });
     #[cfg(test)]
     manual::started(timer);
+    // Outside tests the timer runs on its own.
+    #[cfg(not(test))]
+    drop(timer);
 }
 
 fn sleep(after: Duration) {
