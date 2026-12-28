@@ -468,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn closed_subscriber_is_dropped_without_blocking_the_producer() {
+    fn closed_subscriber_is_dropped_and_others_keep_receiving() {
         let hub = EventHub::spawn(pill());
         let (dead_end, dead_client) = UnixStream::pair().unwrap();
         hub.subscribe(dead_end);
@@ -477,7 +477,9 @@ mod tests {
         hub.subscribe(live_end);
         assert_eq!(next(&live)["type"], "hello");
 
-        for _ in 0..2000 {
+        // Few enough to wait in the live client's socket buffer, so that a
+        // client that is slow to be scheduled is not a stalled one.
+        for _ in 0..20 {
             hub.publish(Event::Level {
                 rms: 0.5,
                 speech: false,
@@ -495,10 +497,10 @@ mod tests {
     #[test]
     fn publishing_never_waits_for_the_hub_thread() {
         // A hub on the channel `spawn` gives it, whose thread never reads:
-        // whatever it is busy with (a stalled
-        // subscriber's write, say), `publish` still returns at once, however
-        // many events there are. The sends run on their own thread; the test
-        // only waits for them to be done, and fails if they never are.
+        // whatever it is busy with (a stalled subscriber's write, say),
+        // `publish` still returns at once, however many events there are. The
+        // sends run on their own thread; the test only waits for them to be
+        // done, and fails if they never are.
         let (tx, _unread) = channel();
         let hub = EventHub {
             tx: Some(tx),
@@ -520,30 +522,36 @@ mod tests {
             .expect("publish waited for the hub thread");
     }
 
+    fn send_buffer(stream: &UnixStream, bytes: libc::c_int) {
+        let rc = unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(stream),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                std::ptr::addr_of!(bytes).cast(),
+                std::mem::size_of_val(&bytes) as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0);
+    }
+
     #[test]
     fn stalled_subscriber_is_dropped_and_others_keep_receiving() {
         let hub = EventHub::spawn(pill());
         // Never read from this one: its socket buffer fills and the write times
-        // out. The buffer is made small, so that a few events fill it and the
-        // live subscriber, which is read all the time, never has to wait.
+        // out. Its buffer is made small and the live subscriber's large, so that
+        // the events below fill the one and never the other.
         let (stalled_end, _stalled_client) = UnixStream::pair().unwrap();
-        let size: libc::c_int = 4096;
-        let set = unsafe {
-            libc::setsockopt(
-                std::os::fd::AsRawFd::as_raw_fd(&stalled_end),
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                std::ptr::addr_of!(size).cast(),
-                std::mem::size_of_val(&size) as libc::socklen_t,
-            )
-        };
-        assert_eq!(set, 0);
+        send_buffer(&stalled_end, 4096);
         hub.subscribe(stalled_end);
         let (live_end, live) = connection();
+        send_buffer(&live_end, 1 << 20);
         hub.subscribe(live_end);
         assert_eq!(next(&live)["type"], "hello");
 
-        for _ in 0..200 {
+        // The small buffer fills after a few dozen events on every platform;
+        // the live one never fills, however slowly its reader is scheduled.
+        for _ in 0..100 {
             hub.publish(Event::Outcome {
                 kind: "done",
                 detail: "pasted",
