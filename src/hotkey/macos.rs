@@ -924,14 +924,14 @@ mod tests {
         #[link(name = "CoreGraphics", kind = "framework")]
         extern "C" {
             fn CGEventCreateKeyboardEvent(
-                source: *const c_void,
+                source: *mut c_void,
                 keycode: u16,
                 key_down: bool,
             ) -> CGEventRef;
             fn CGEventSetFlags(event: CGEventRef, flags: u64);
         }
         unsafe {
-            let event = CGEventCreateKeyboardEvent(std::ptr::null(), keycode as u16, true);
+            let event = CGEventCreateKeyboardEvent(std::ptr::null_mut(), keycode as u16, true);
             assert!(!event.is_null(), "no key event");
             CGEventSetFlags(event, flags);
             event
