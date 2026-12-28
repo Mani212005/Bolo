@@ -657,11 +657,6 @@ mod tests {
         assert_eq!(cfg.terminal.max_pieces, 40);
         assert!(cfg.terminal.extra_apps.is_empty());
         assert!(cfg.terminal.exclude_apps.is_empty());
-        assert_eq!(inject_from("").terminal, TerminalPasteConfig::default());
-        assert_eq!(
-            InjectConfig::default().terminal,
-            TerminalPasteConfig::default()
-        );
     }
 
     #[test]

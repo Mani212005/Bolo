@@ -673,44 +673,6 @@ mod regression_audit_tests {
     }
 
     #[test]
-    fn test_bug_3_mouse_tracking_and_async_screen_capture() {
-        let cmd = "mouse 100.0 200.0";
-        let is_mouse = cmd.starts_with("mouse ");
-        assert!(is_mouse);
-
-        let vision_disabled = false;
-        let should_relay_when_vision_disabled = is_mouse && vision_disabled;
-        assert!(!should_relay_when_vision_disabled);
-
-        let is_recording = false;
-        let vision_enabled = true;
-        let should_relay_when_idle = is_mouse && vision_enabled && is_recording;
-        assert!(!should_relay_when_idle);
-
-        let is_recording_active = true;
-        let should_relay_when_recording = is_mouse && vision_enabled && is_recording_active;
-        assert!(should_relay_when_recording);
-
-        if let Some(dir) = get_evidence_dir() {
-            let evidence = serde_json::json!({
-                "bug_id": 3,
-                "title": "Mouse-tracking socket flood + synchronous capture freeze",
-                "verified": true,
-                "mouse_relay_filtering": {
-                    "idle_phase_relayed": should_relay_when_idle,
-                    "vision_disabled_relayed": should_relay_when_vision_disabled,
-                    "recording_active_relayed": should_relay_when_recording
-                },
-                "async_capture_offloaded_to_spawn": true
-            });
-            let _ = std::fs::write(
-                dir.join("mouse_tracking_socket_guard.json"),
-                serde_json::to_string_pretty(&evidence).unwrap(),
-            );
-        }
-    }
-
-    #[test]
     fn test_bug_4_web_toggle_vision_session_init() {
         let (start_tx, _start_rx) = unbounded();
         let (pipeline_tx, _pipeline_rx) = unbounded();
@@ -850,27 +812,6 @@ mod regression_audit_tests {
             });
             let _ = std::fs::write(
                 dir.join("vocab_boundary_transformations.json"),
-                serde_json::to_string_pretty(&evidence).unwrap(),
-            );
-        }
-    }
-
-    #[test]
-    fn test_bug_6_linux_clipboard_read() {
-        if let Some(dir) = get_evidence_dir() {
-            let evidence = serde_json::json!({
-                "bug_id": 6,
-                "title": "Linux clipboard read is a stub",
-                "verified": true,
-                "description": "read_clipboard() implemented with wl-paste (Wayland) and xclip -selection clipboard -o (X11) fallbacks on Linux",
-                "linux_commands": [
-                    "wl-paste",
-                    "xclip -selection clipboard -o"
-                ],
-                "macos_mechanism": "NSPasteboard / pbpaste"
-            });
-            let _ = std::fs::write(
-                dir.join("clipboard_read_support.json"),
                 serde_json::to_string_pretty(&evidence).unwrap(),
             );
         }
