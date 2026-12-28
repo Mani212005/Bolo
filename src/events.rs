@@ -522,31 +522,36 @@ mod tests {
             .expect("publish waited for the hub thread");
     }
 
+    fn send_buffer(stream: &UnixStream, bytes: libc::c_int) {
+        let rc = unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(stream),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                std::ptr::addr_of!(bytes).cast(),
+                std::mem::size_of_val(&bytes) as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0);
+    }
+
     #[test]
     fn stalled_subscriber_is_dropped_and_others_keep_receiving() {
         let hub = EventHub::spawn(pill());
         // Never read from this one: its socket buffer fills and the write times
-        // out. The buffer is made small, so that a few events fill it and the
-        // live subscriber, which is read all the time, never has to wait.
+        // out. Its buffer is made small and the live subscriber's large, so that
+        // the events below fill the one and never the other.
         let (stalled_end, _stalled_client) = UnixStream::pair().unwrap();
-        let size: libc::c_int = 4096;
-        let set = unsafe {
-            libc::setsockopt(
-                std::os::fd::AsRawFd::as_raw_fd(&stalled_end),
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                std::ptr::addr_of!(size).cast(),
-                std::mem::size_of_val(&size) as libc::socklen_t,
-            )
-        };
-        assert_eq!(set, 0);
+        send_buffer(&stalled_end, 4096);
         hub.subscribe(stalled_end);
         let (live_end, live) = connection();
+        send_buffer(&live_end, 1 << 20);
         hub.subscribe(live_end);
         assert_eq!(next(&live)["type"], "hello");
 
-        // A few events fill the small buffer; they all fit in the live one.
-        for _ in 0..20 {
+        // The small buffer fills after a few dozen events on every platform;
+        // the live one never fills, however slowly its reader is scheduled.
+        for _ in 0..100 {
             hub.publish(Event::Outcome {
                 kind: "done",
                 detail: "pasted",
