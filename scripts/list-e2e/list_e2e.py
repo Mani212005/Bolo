@@ -26,7 +26,6 @@ live Jev API; without it (or with --no-jev) the run checks the Jev-off fallback.
                                                         [--report out.md]
 """
 import argparse
-import json
 import os
 import re
 import shutil
