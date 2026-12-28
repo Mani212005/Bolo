@@ -560,7 +560,7 @@ mod start_tests {
 
     #[test]
     fn pill_settings_without_a_daemon_edit_the_config_file() {
-        let path = crate::testkit::scratch_config("pill");
+        let path = crate::testkit::scratch_config("pill-cli");
 
         // Usage errors never touch the file.
         assert!(pill_setting("pill-style", None, &path).is_err());
