@@ -560,15 +560,7 @@ mod start_tests {
 
     #[test]
     fn pill_settings_without_a_daemon_edit_the_config_file() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("bolo-main-test-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        std::fs::copy("config.toml", &path).unwrap();
+        let path = crate::testkit::scratch_config("pill-cli");
 
         // Usage errors never touch the file.
         assert!(pill_setting("pill-style", None, &path).is_err());
@@ -576,7 +568,7 @@ mod start_tests {
         assert!(pill_setting("pill-idle", Some("maybe"), &path).is_err());
         assert!(pill_setting("pill-words", Some("maybe"), &path).is_err());
         assert_eq!(Config::load(&path).unwrap().pill.style, PillStyle::Small);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
 
@@ -817,50 +809,28 @@ mod regression_audit_tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn test_bug_8_macos_hotkey_swallowing() {
-        #[cfg(target_os = "macos")]
-        {
-            use crate::hotkey::macos::*;
-            let flag_ctrl = 0x00040000;
-            let flag_opt = 0x00080000;
-            let flag_cmd = 0x00100000;
+        use crate::hotkey::macos::*;
+        let flag_ctrl = 0x00040000;
+        let flag_opt = 0x00080000;
+        let flag_cmd = 0x00100000;
 
-            let key_space = 49;
-            let key_v = 9;
-            let key_p = 35;
-            let key_i = 34;
+        let key_space = 49;
+        let key_v = 9;
+        let key_p = 35;
+        let key_i = 34;
 
-            assert_eq!(match_hotkey(key_space, flag_ctrl, 0), Some("toggle"));
-            assert_eq!(match_hotkey(key_v, flag_opt, 0), Some("quick-splice"));
-            assert_eq!(match_hotkey(key_p, flag_opt, 0), Some("pause"));
-            assert_eq!(match_hotkey(key_i, flag_opt, 0), Some("insert-last"));
+        assert_eq!(match_hotkey(key_space, flag_ctrl, 0), Some("toggle"));
+        assert_eq!(match_hotkey(key_v, flag_opt, 0), Some("quick-splice"));
+        assert_eq!(match_hotkey(key_p, flag_opt, 0), Some("pause"));
+        assert_eq!(match_hotkey(key_i, flag_opt, 0), Some("insert-last"));
 
-            // Command held -> ignore (None)
-            assert_eq!(match_hotkey(key_v, flag_opt | flag_cmd, 0), None);
-            // Autorepeat -> ignore (None)
-            assert_eq!(match_hotkey(key_space, flag_ctrl, 1), None);
-        }
-
-        if let Some(dir) = get_evidence_dir() {
-            let evidence = serde_json::json!({
-                "bug_id": 8,
-                "title": "macOS hotkeys leak characters into focused app",
-                "verified": true,
-                "event_tap_mode": "K_CG_EVENT_TAP_OPTION_DEFAULT (active/filtering) with fallback to LISTEN_ONLY",
-                "event_swallowing_return": "null_mut() on matched hotkey callback to consume keystroke",
-                "matched_hotkeys": [
-                    { "hotkey": "Ctrl+Space", "command": "toggle", "swallowed": true },
-                    { "hotkey": "Option+V", "command": "quick-splice", "swallowed": true },
-                    { "hotkey": "Option+P", "command": "pause", "swallowed": true },
-                    { "hotkey": "Option+I", "command": "insert-last", "swallowed": true }
-                ]
-            });
-            let _ = std::fs::write(
-                dir.join("macos_hotkey_swallowing.json"),
-                serde_json::to_string_pretty(&evidence).unwrap(),
-            );
-        }
+        // Command held -> ignore (None)
+        assert_eq!(match_hotkey(key_v, flag_opt | flag_cmd, 0), None);
+        // Autorepeat -> ignore (None)
+        assert_eq!(match_hotkey(key_space, flag_ctrl, 1), None);
     }
 
     #[cfg(target_os = "macos")]
