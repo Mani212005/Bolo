@@ -919,6 +919,68 @@ mod tests {
         );
     }
 
+    /// A key-down event built the way macOS hands one to the tap.
+    fn key_down(keycode: i64, flags: u64) -> CGEventRef {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGEventCreateKeyboardEvent(
+                source: *const c_void,
+                keycode: u16,
+                key_down: bool,
+            ) -> CGEventRef;
+            fn CGEventSetFlags(event: CGEventRef, flags: u64);
+        }
+        unsafe {
+            let event = CGEventCreateKeyboardEvent(std::ptr::null(), keycode as u16, true);
+            assert!(!event.is_null(), "no key event");
+            CGEventSetFlags(event, flags);
+            event
+        }
+    }
+
+    /// The tap's own callback, called with real key events: a matched hotkey
+    /// is taken from the apps (the callback returns no event), any other key
+    /// goes on to them (the same event comes back).
+    #[test]
+    fn the_tap_swallows_a_matched_hotkey_and_passes_any_other_key() {
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFRelease(cf: *const c_void);
+        }
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&seen);
+        let ctx = TapContext {
+            callback: Arc::new(move |cmd| {
+                log.lock().unwrap().push(cmd.to_string());
+                false
+            }),
+            keys: Keys::Tap,
+            port: std::ptr::null_mut(),
+            hold: Cell::new(ControlHold::default()),
+            paste_taken: Cell::new(false),
+        };
+        let user_info = &ctx as *const TapContext as *mut c_void;
+        let press = |keycode: i64, flags: u64| {
+            let event = key_down(keycode, flags);
+            let returned = unsafe {
+                event_tap_callback(std::ptr::null_mut(), K_CG_EVENT_KEY_DOWN, event, user_info)
+            };
+            (event, returned)
+        };
+
+        // Option+V is Bolo's: the command runs and the key never reaches the app.
+        let (event, returned) = press(KEY_V, K_CG_EVENT_FLAG_MASK_ALTERNATE);
+        assert!(returned.is_null(), "a matched hotkey must be swallowed");
+        assert_eq!(*seen.lock().unwrap(), ["quick-splice"]);
+        unsafe { CFRelease(event) };
+
+        // A plain "q" is not: the apps get the very event the tap was given.
+        let (event, returned) = press(12, 0);
+        assert_eq!(returned, event, "any other key must go on to the app");
+        assert_eq!(*seen.lock().unwrap(), ["quick-splice", "key"]);
+        unsafe { CFRelease(event) };
+    }
+
     #[test]
     fn macos_is_given_the_same_hotkeys_the_tap_matches() {
         const CARBON_CONTROL: u32 = 1 << 12;
