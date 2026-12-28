@@ -198,11 +198,13 @@ fn bgra_to_rgb(
 
 mod ffi {
     use super::Rect;
+    use crate::inject::focus::{
+        AXUIElementCopyAttributeValue, AXUIElementCreateSystemWide, CFRelease, Cf,
+    };
     use std::ffi::CString;
     use std::os::raw::{c_char, c_void};
 
     type CFTypeRef = *const c_void;
-    type CFStringRef = *const c_void;
     type AXUIElementRef = *const c_void;
 
     #[repr(C)]
@@ -226,7 +228,6 @@ mod ffi {
         size: CGSize,
     }
 
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     /// kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little: bytes B, G, R, A.
     const K_BGRA_PREMULTIPLIED_FIRST_LITTLE: u32 = 0x2002;
     const K_AX_VALUE_CG_POINT_TYPE: u32 = 1;
@@ -259,12 +260,6 @@ mod ffi {
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
-        fn CFStringCreateWithCString(
-            allocator: *const c_void,
-            c_str: *const c_char,
-            encoding: u32,
-        ) -> CFStringRef;
-        fn CFRelease(cf: CFTypeRef);
         fn CFDataGetLength(data: CFTypeRef) -> isize;
         fn CFDataGetBytePtr(data: CFTypeRef) -> *const u8;
     }
@@ -275,18 +270,12 @@ mod ffi {
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
-        fn AXUIElementCreateSystemWide() -> AXUIElementRef;
         fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_seconds: f32) -> i32;
         fn AXUIElementCopyElementAtPosition(
             application: AXUIElementRef,
             x: f32,
             y: f32,
             element: *mut AXUIElementRef,
-        ) -> i32;
-        fn AXUIElementCopyAttributeValue(
-            element: AXUIElementRef,
-            attribute: CFStringRef,
-            value: *mut CFTypeRef,
         ) -> i32;
         fn AXValueGetValue(value: CFTypeRef, the_type: u32, value_ptr: *mut c_void) -> bool;
     }
@@ -409,32 +398,14 @@ mod ffi {
         }
     }
 
-    struct CfString(CFStringRef);
-
-    impl CfString {
-        fn new(s: &str) -> Option<Self> {
-            let c = CString::new(s).ok()?;
-            let r = unsafe {
-                CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), K_CF_STRING_ENCODING_UTF8)
-            };
-            (!r.is_null()).then_some(Self(r))
-        }
-    }
-
-    impl Drop for CfString {
-        fn drop(&mut self) {
-            unsafe { CFRelease(self.0) }
-        }
-    }
-
     /// Copies an attribute; the caller releases the result.
-    unsafe fn copy_attribute(element: AXUIElementRef, name: &CfString) -> Option<CFTypeRef> {
+    unsafe fn copy_attribute(element: AXUIElementRef, name: &Cf) -> Option<CFTypeRef> {
         let mut value: CFTypeRef = std::ptr::null();
         let err = AXUIElementCopyAttributeValue(element, name.0, &mut value);
         (err == K_AX_ERROR_SUCCESS && !value.is_null()).then_some(value)
     }
 
-    unsafe fn frame_of(element: AXUIElementRef, pos: &CfString, size: &CfString) -> Option<Rect> {
+    unsafe fn frame_of(element: AXUIElementRef, pos: &Cf, size: &Cf) -> Option<Rect> {
         let pos_value = copy_attribute(element, pos)?;
         let mut origin = CGPoint::default();
         let ok_pos = AXValueGetValue(
@@ -460,9 +431,9 @@ mod ffi {
     pub fn element_frames_at(p: (f64, f64)) -> Vec<Rect> {
         let mut frames = Vec::new();
         let (Some(pos), Some(size), Some(parent)) = (
-            CfString::new("AXPosition"),
-            CfString::new("AXSize"),
-            CfString::new("AXParent"),
+            Cf::string(c"AXPosition"),
+            Cf::string(c"AXSize"),
+            Cf::string(c"AXParent"),
         ) else {
             return frames;
         };

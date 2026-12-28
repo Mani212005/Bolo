@@ -1123,17 +1123,10 @@ mod tests {
             .copied()
             .filter(|e| e.1 != K_CG_EVENT_FLAGS_CHANGED)
             .collect();
-        let tail = replay_into_moves(&mut state, &rest);
-        assert!(!tail.contains(&PointerMove::WatchAndHold));
+        let mut tail = Replay::default();
+        replay_into(&mut state, &rest, true, &mut tail);
+        assert!(!tail.moves.contains(&PointerMove::WatchAndHold));
         assert!(!ControlHold::default().tap_disabled(), "nothing to thaw");
-    }
-
-    fn replay_into_moves(state: &mut ControlHold, events: &[Recorded]) -> Vec<PointerMove> {
-        let start = Instant::now();
-        events
-            .iter()
-            .map(|&(ms, _, f)| state.pointer_moved(f, start + Duration::from_millis(ms)).0)
-            .collect()
     }
 
     #[test]

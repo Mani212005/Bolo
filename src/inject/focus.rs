@@ -24,7 +24,7 @@ use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-pub(super) type CfRef = *const c_void;
+pub(crate) type CfRef = *const c_void;
 
 /// How long a check waits for the apps to answer.
 const ANSWER: Duration = Duration::from_micros(2500);
@@ -278,7 +278,7 @@ pub fn front_pid() -> Option<i32> {
 
 /// An owned Core Foundation reference.
 #[derive(Debug)]
-pub(super) struct Cf(pub(super) CfRef);
+pub(crate) struct Cf(pub(crate) CfRef);
 
 // SAFETY: Core Foundation objects are reference counted atomically, and an
 // AXUIElement is an immutable token that any thread may use.
@@ -290,7 +290,7 @@ impl Cf {
         (!created.is_null()).then(|| Self(created))
     }
 
-    pub(super) fn string(s: &std::ffi::CStr) -> Option<Self> {
+    pub(crate) fn string(s: &std::ffi::CStr) -> Option<Self> {
         const UTF8: u32 = 0x0800_0100;
         Self::new(unsafe { CFStringCreateWithCString(std::ptr::null(), s.as_ptr(), UTF8) })
     }
@@ -385,7 +385,7 @@ extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
-    fn CFRelease(cf: CfRef);
+    pub(crate) fn CFRelease(cf: CfRef);
     fn CFEqual(a: CfRef, b: CfRef) -> u8;
     fn CFGetTypeID(cf: CfRef) -> usize;
     fn CFStringCreateWithCString(
@@ -413,9 +413,13 @@ extern "C" {
     fn AXIsProcessTrusted() -> bool;
     fn AXUIElementGetTypeID() -> usize;
     fn AXUIElementCreateApplication(pid: i32) -> CfRef;
-    fn AXUIElementCreateSystemWide() -> CfRef;
+    pub(crate) fn AXUIElementCreateSystemWide() -> CfRef;
     fn AXUIElementGetPid(element: CfRef, pid: *mut i32) -> i32;
-    fn AXUIElementCopyAttributeValue(element: CfRef, attribute: CfRef, value: *mut CfRef) -> i32;
+    pub(crate) fn AXUIElementCopyAttributeValue(
+        element: CfRef,
+        attribute: CfRef,
+        value: *mut CfRef,
+    ) -> i32;
 }
 
 #[cfg(test)]
