@@ -214,6 +214,22 @@ pub mod macos_pasteboard {
         fn objc_autoreleasePoolPop(pool: *mut c_void);
     }
 
+    // Each selector must use the matching Objective-C message signature.
+    const MSG_SEND_ID: unsafe extern "C" fn(Id, Sel) -> Id =
+        unsafe { transmute(objc_msgSend as unsafe extern "C" fn()) };
+    const MSG_SEND_VOID: unsafe extern "C" fn(Id, Sel) =
+        unsafe { transmute(objc_msgSend as unsafe extern "C" fn()) };
+    const MSG_SEND_ID_ARG: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+        unsafe { transmute(objc_msgSend as unsafe extern "C" fn()) };
+    const MSG_SEND_INT: unsafe extern "C" fn(Id, Sel) -> isize =
+        unsafe { transmute(objc_msgSend as unsafe extern "C" fn()) };
+    const MSG_SEND_SET: unsafe extern "C" fn(Id, Sel, Id, Id) -> bool =
+        unsafe { transmute(objc_msgSend as unsafe extern "C" fn()) };
+    const MSG_SEND_DATA: unsafe extern "C" fn(Id, Sel, *const u8, usize) -> Id =
+        unsafe { transmute(objc_msgSend as unsafe extern "C" fn()) };
+    const MSG_SEND_BOOL_ARG: unsafe extern "C" fn(Id, Sel, Id) -> bool =
+        unsafe { transmute(objc_msgSend as unsafe extern "C" fn()) };
+
     /// RAII Objective-C autorelease pool so FFI calls on Rust worker threads
     /// never leak autoreleased AppKit/Foundation objects.
     pub(crate) struct AutoreleasePool(*mut c_void);
@@ -233,9 +249,7 @@ pub mod macos_pasteboard {
     unsafe fn general_pasteboard() -> Id {
         let cls_pb = objc_getClass(c"NSPasteboard".as_ptr());
         let sel_gen = sel_registerName(c"generalPasteboard".as_ptr());
-        let msg_send_id: unsafe extern "C" fn(Id, Sel) -> Id =
-            transmute(objc_msgSend as unsafe extern "C" fn());
-        msg_send_id(cls_pb, sel_gen)
+        MSG_SEND_ID(cls_pb, sel_gen)
     }
 
     /// Allocates an owned `NSString` from arbitrary UTF-8 bytes (handles interior NULs).
@@ -244,11 +258,9 @@ pub mod macos_pasteboard {
         let cls_nsstr = objc_getClass(c"NSString".as_ptr());
         let sel_alloc = sel_registerName(c"alloc".as_ptr());
         let sel_init = sel_registerName(c"initWithBytes:length:encoding:".as_ptr());
-        let msg_send_id: unsafe extern "C" fn(Id, Sel) -> Id =
-            transmute(objc_msgSend as unsafe extern "C" fn());
         let msg_send_init: unsafe extern "C" fn(Id, Sel, *const u8, usize, usize) -> Id =
             transmute(objc_msgSend as unsafe extern "C" fn());
-        let alloc = msg_send_id(cls_nsstr, sel_alloc);
+        let alloc = MSG_SEND_ID(cls_nsstr, sel_alloc);
         if alloc.is_null() {
             return std::ptr::null_mut();
         }
@@ -264,9 +276,7 @@ pub mod macos_pasteboard {
     unsafe fn release_obj(obj: Id) {
         if !obj.is_null() {
             let sel_release = sel_registerName(c"release".as_ptr());
-            let msg_send_void: unsafe extern "C" fn(Id, Sel) =
-                transmute(objc_msgSend as unsafe extern "C" fn());
-            msg_send_void(obj, sel_release);
+            MSG_SEND_VOID(obj, sel_release);
         }
     }
 
@@ -303,9 +313,7 @@ pub mod macos_pasteboard {
             return None;
         }
         let sel_str_for_type = sel_registerName(c"stringForType:".as_ptr());
-        let msg_send_id_arg: unsafe extern "C" fn(Id, Sel, Id) -> Id =
-            transmute(objc_msgSend as unsafe extern "C" fn());
-        let nsstr = msg_send_id_arg(pb, sel_str_for_type, type_ns);
+        let nsstr = MSG_SEND_ID_ARG(pb, sel_str_for_type, type_ns);
         release_obj(type_ns);
         nsstring_to_rust(nsstr)
     }
@@ -321,9 +329,7 @@ pub mod macos_pasteboard {
 
     unsafe fn clear(pb: Id) {
         let sel_clear = sel_registerName(c"clearContents".as_ptr());
-        let msg_send_int: unsafe extern "C" fn(Id, Sel) -> isize =
-            transmute(objc_msgSend as unsafe extern "C" fn());
-        msg_send_int(pb, sel_clear);
+        MSG_SEND_INT(pb, sel_clear);
     }
 
     unsafe fn set_string_on(pb: Id, text: &str) -> bool {
@@ -340,9 +346,7 @@ pub mod macos_pasteboard {
             return false;
         }
         let sel_set_str = sel_registerName(c"setString:forType:".as_ptr());
-        let msg_send_set: unsafe extern "C" fn(Id, Sel, Id, Id) -> bool =
-            transmute(objc_msgSend as unsafe extern "C" fn());
-        let ok = msg_send_set(pb, sel_set_str, val_ns, type_ns);
+        let ok = MSG_SEND_SET(pb, sel_set_str, val_ns, type_ns);
         release_obj(val_ns);
         release_obj(type_ns);
         ok
@@ -370,17 +374,13 @@ pub mod macos_pasteboard {
         }
         let cls_nsdata = objc_getClass(c"NSData".as_ptr());
         let sel_data_bytes = sel_registerName(c"dataWithBytes:length:".as_ptr());
-        let msg_send_data: unsafe extern "C" fn(Id, Sel, *const u8, usize) -> Id =
-            transmute(objc_msgSend as unsafe extern "C" fn());
-        let data_ns = msg_send_data(cls_nsdata, sel_data_bytes, bytes.as_ptr(), bytes.len());
+        let data_ns = MSG_SEND_DATA(cls_nsdata, sel_data_bytes, bytes.as_ptr(), bytes.len());
         if data_ns.is_null() {
             release_obj(type_ns);
             return false;
         }
         let sel_set_data = sel_registerName(c"setData:forType:".as_ptr());
-        let msg_send_set: unsafe extern "C" fn(Id, Sel, Id, Id) -> bool =
-            transmute(objc_msgSend as unsafe extern "C" fn());
-        let ok = msg_send_set(pb, sel_set_data, data_ns, type_ns);
+        let ok = MSG_SEND_SET(pb, sel_set_data, data_ns, type_ns);
         release_obj(type_ns);
         ok
     }
@@ -413,10 +413,8 @@ pub mod macos_pasteboard {
             if app.is_null() {
                 return (None, None);
             }
-            let msg_send_id: unsafe extern "C" fn(Id, Sel) -> Id =
-                transmute(objc_msgSend as unsafe extern "C" fn());
             let text = |property: &CStr| {
-                nsstring_to_rust(msg_send_id(app, sel_registerName(property.as_ptr())))
+                nsstring_to_rust(MSG_SEND_ID(app, sel_registerName(property.as_ptr())))
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
             };
@@ -434,16 +432,12 @@ pub mod macos_pasteboard {
         if pb.is_null() {
             return false;
         }
-        let msg_send_id: unsafe extern "C" fn(Id, Sel) -> Id =
-            transmute(objc_msgSend as unsafe extern "C" fn());
-        let msg_send_has: unsafe extern "C" fn(Id, Sel, Id) -> bool =
-            transmute(objc_msgSend as unsafe extern "C" fn());
-        let types = msg_send_id(pb, sel_registerName(c"types".as_ptr()));
+        let types = MSG_SEND_ID(pb, sel_registerName(c"types".as_ptr()));
         let has = |uti: &str| {
             let uti = new_nsstring(uti);
             let has = !types.is_null()
                 && !uti.is_null()
-                && msg_send_has(types, sel_registerName(c"containsObject:".as_ptr()), uti);
+                && MSG_SEND_BOOL_ARG(types, sel_registerName(c"containsObject:".as_ptr()), uti);
             release_obj(uti);
             has
         };
@@ -462,9 +456,7 @@ pub mod macos_pasteboard {
         if pb.is_null() {
             return None;
         }
-        let msg_send_int: unsafe extern "C" fn(Id, Sel) -> isize =
-            transmute(objc_msgSend as unsafe extern "C" fn());
-        Some(msg_send_int(pb, sel_registerName(c"changeCount".as_ptr())) as i64)
+        Some(MSG_SEND_INT(pb, sel_registerName(c"changeCount".as_ptr())) as i64)
     }
 
     pub fn snapshot() -> Option<ClipboardSnapshot> {
@@ -479,10 +471,8 @@ pub mod macos_pasteboard {
 
         let change_count = change_count_of(pb);
 
-        let msg_send_id: unsafe extern "C" fn(Id, Sel) -> Id =
-            transmute(objc_msgSend as unsafe extern "C" fn());
         let sel_items = sel_registerName(c"pasteboardItems".as_ptr());
-        let items_arr: Id = msg_send_id(pb, sel_items);
+        let items_arr: Id = MSG_SEND_ID(pb, sel_items);
         if items_arr.is_null() {
             return None;
         }
@@ -503,8 +493,6 @@ pub mod macos_pasteboard {
 
         let msg_send_obj_at: unsafe extern "C" fn(Id, Sel, usize) -> Id =
             transmute(objc_msgSend as unsafe extern "C" fn());
-        let msg_send_id_arg: unsafe extern "C" fn(Id, Sel, Id) -> Id =
-            transmute(objc_msgSend as unsafe extern "C" fn());
         let msg_send_bytes: unsafe extern "C" fn(Id, Sel) -> *const u8 =
             transmute(objc_msgSend as unsafe extern "C" fn());
 
@@ -516,7 +504,7 @@ pub mod macos_pasteboard {
                 continue;
             }
 
-            let types_arr: Id = msg_send_id(item, sel_types);
+            let types_arr: Id = MSG_SEND_ID(item, sel_types);
             if types_arr.is_null() {
                 continue;
             }
@@ -529,7 +517,7 @@ pub mod macos_pasteboard {
                     continue;
                 };
 
-                let data_obj: Id = msg_send_id_arg(item, sel_data_for_type, type_obj);
+                let data_obj: Id = MSG_SEND_ID_ARG(item, sel_data_for_type, type_obj);
                 if data_obj.is_null() {
                     continue;
                 }
@@ -569,8 +557,6 @@ pub mod macos_pasteboard {
             return false;
         }
 
-        let msg_send_id: unsafe extern "C" fn(Id, Sel) -> Id =
-            transmute(objc_msgSend as unsafe extern "C" fn());
         clear(pb);
 
         let cls_item = objc_getClass(c"NSPasteboardItem".as_ptr());
@@ -581,13 +567,8 @@ pub mod macos_pasteboard {
         let sel_data_bytes = sel_registerName(c"dataWithBytes:length:".as_ptr());
         let sel_set_data = sel_registerName(c"setData:forType:".as_ptr());
 
-        let item_alloc = msg_send_id(cls_item, sel_alloc);
-        let pb_item: Id = msg_send_id(item_alloc, sel_init);
-
-        let msg_send_data: unsafe extern "C" fn(Id, Sel, *const u8, usize) -> Id =
-            transmute(objc_msgSend as unsafe extern "C" fn());
-        let msg_send_set_data: unsafe extern "C" fn(Id, Sel, Id, Id) -> bool =
-            transmute(objc_msgSend as unsafe extern "C" fn());
+        let item_alloc = MSG_SEND_ID(cls_item, sel_alloc);
+        let pb_item: Id = MSG_SEND_ID(item_alloc, sel_init);
 
         for item in &snapshot.items {
             let type_nsstr = new_nsstring(&item.mime_type);
@@ -595,20 +576,20 @@ pub mod macos_pasteboard {
                 continue;
             }
 
-            let data_ns: Id = msg_send_data(
+            let data_ns: Id = MSG_SEND_DATA(
                 cls_nsdata,
                 sel_data_bytes,
                 item.data.as_ptr(),
                 item.data.len(),
             );
 
-            msg_send_set_data(pb_item, sel_set_data, data_ns, type_nsstr);
+            MSG_SEND_SET(pb_item, sel_set_data, data_ns, type_nsstr);
             release_obj(type_nsstr);
         }
 
         let cls_arr = objc_getClass(c"NSMutableArray".as_ptr());
         let sel_arr = sel_registerName(c"array".as_ptr());
-        let arr: Id = msg_send_id(cls_arr, sel_arr);
+        let arr: Id = MSG_SEND_ID(cls_arr, sel_arr);
 
         let sel_add = sel_registerName(c"addObject:".as_ptr());
         let msg_send_add: unsafe extern "C" fn(Id, Sel, Id) =
@@ -616,9 +597,7 @@ pub mod macos_pasteboard {
         msg_send_add(arr, sel_add, pb_item);
 
         let sel_write = sel_registerName(c"writeObjects:".as_ptr());
-        let msg_send_write: unsafe extern "C" fn(Id, Sel, Id) -> bool =
-            transmute(objc_msgSend as unsafe extern "C" fn());
-        let ok: bool = msg_send_write(pb, sel_write, arr);
+        let ok: bool = MSG_SEND_BOOL_ARG(pb, sel_write, arr);
         release_obj(pb_item);
 
         ok
@@ -635,9 +614,7 @@ pub mod macos_pasteboard {
         impl Scratch {
             fn new() -> Self {
                 unsafe {
-                    let msg_send_id: unsafe extern "C" fn(Id, Sel) -> Id =
-                        transmute(objc_msgSend as unsafe extern "C" fn());
-                    let pb = msg_send_id(
+                    let pb = MSG_SEND_ID(
                         objc_getClass(c"NSPasteboard".as_ptr()),
                         sel_registerName(c"pasteboardWithUniqueName".as_ptr()),
                     );
@@ -650,9 +627,7 @@ pub mod macos_pasteboard {
         impl Drop for Scratch {
             fn drop(&mut self) {
                 unsafe {
-                    let msg_send_void: unsafe extern "C" fn(Id, Sel) =
-                        transmute(objc_msgSend as unsafe extern "C" fn());
-                    msg_send_void(self.0, sel_registerName(c"releaseGlobally".as_ptr()));
+                    MSG_SEND_VOID(self.0, sel_registerName(c"releaseGlobally".as_ptr()));
                 }
             }
         }
