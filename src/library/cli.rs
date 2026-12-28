@@ -188,10 +188,10 @@ fn print_sync_report(v: &serde_json::Value) {
     }
     println!("prompts in library:    {}", v["prompts"]);
     if v["dry_run"].as_bool() != Some(true) {
-        match v["model_work"].as_str() {
-            Some(work) => println!("model work:            {work}"),
-            None => println!("model work:            {}", v["model_work"]),
-        }
+        println!(
+            "model work:            {}",
+            v["model_work"].as_str().unwrap_or_default()
+        );
         println!("chapters sealed:       {}", v["sealed_chapters"]);
     }
     if let Some(reason) = v["deferred"].as_str() {
