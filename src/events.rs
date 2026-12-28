@@ -486,6 +486,33 @@ mod tests {
     }
 
     #[test]
+    fn publishing_never_waits_for_the_hub_thread() {
+        // A hub whose thread never reads: whatever it is busy with (a stalled
+        // subscriber's write, say), `publish` still returns at once, however
+        // many events there are. The sends run on their own thread; the test
+        // only waits for them to be done, and fails if they never are.
+        let (tx, _unread) = crossbeam_channel::unbounded();
+        let hub = EventHub {
+            tx: Some(tx),
+            ..EventHub::default()
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..20_000 {
+                hub.publish(Event::Outcome {
+                    kind: "done",
+                    detail: "pasted",
+                    chars: Some(1),
+                });
+            }
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("publish waited for the hub thread");
+    }
+
+    #[test]
     fn stalled_subscriber_is_dropped_and_others_keep_receiving() {
         let hub = EventHub::spawn(pill());
         // Never read from this one: its socket buffer fills and the write times out.
@@ -495,7 +522,6 @@ mod tests {
         hub.subscribe(live_end);
         assert_eq!(next(&live)["type"], "hello");
 
-        let started = std::time::Instant::now();
         for _ in 0..20_000 {
             hub.publish(Event::Outcome {
                 kind: "done",
@@ -503,7 +529,6 @@ mod tests {
                 chars: Some(1),
             });
         }
-        assert!(started.elapsed() < Duration::from_secs(1));
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while hub.subscribers.load(Ordering::Relaxed) != 1 {
             assert!(std::time::Instant::now() < deadline, "stalled client kept");

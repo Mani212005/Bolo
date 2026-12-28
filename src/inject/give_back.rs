@@ -161,10 +161,35 @@ pub fn words_not_copied(users: Users) -> Option<u64> {
 /// Gives the user's clipboard back `after` from now, unless a later dictation
 /// took over from dictation `id`.
 pub fn give_back_in(after: Duration, id: u64) {
+    #[cfg(test)]
+    if manual::ON.load(Ordering::Relaxed) {
+        manual::PENDING.lock().unwrap().push(id);
+        return;
+    }
     std::thread::spawn(move || {
         std::thread::sleep(after);
         give_back(id);
     });
+}
+
+/// The timers of a test that fires them itself, when it says so, instead of
+/// after a wait on the clock: a busy machine cannot change their order.
+#[cfg(test)]
+pub(crate) mod manual {
+    use super::{give_back, Mutex};
+    use std::sync::atomic::AtomicBool;
+
+    /// Set by a test process: `give_back_in` then only notes the dictation.
+    pub(crate) static ON: AtomicBool = AtomicBool::new(false);
+    pub(crate) static PENDING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+    /// Fires every timer that is waiting, in the order they were set.
+    pub(crate) fn fire() {
+        let ids: Vec<u64> = std::mem::take(&mut *PENDING.lock().unwrap());
+        for id in ids {
+            give_back(id);
+        }
+    }
 }
 
 fn give_back(id: u64) {
