@@ -221,7 +221,7 @@ jobs:
       - name: Run the pill end-to-end script's own tests
         if: needs.changes.outputs.pill == 'true'
         run: python3 -m unittest discover -s scripts/pill-e2e
-      # The app window is built by install.sh on the user's Mac and nowhere else.
+      # Besides this step, only install.sh builds the app window, on the user's Mac: same command.
       - name: Build the macOS app window
         if: needs.changes.outputs.app == 'true'
         shell: bash
