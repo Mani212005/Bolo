@@ -26,13 +26,15 @@ import json
 import os
 import re
 import shutil
-import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from e2e_daemon import LoggedDaemon, free_port, offline_env  # noqa: E402
 
 MAX_MS = 30.0
 CAPTURE_MAX_MS = 80.0
@@ -46,7 +48,10 @@ def check(ok, what):
         failures += 1
 
 
-class Daemon:
+class Daemon(LoggedDaemon):
+    ready_timeout = 15
+    log_timeout = 6
+
     def __init__(self, bolo, failing_capture=False):
         self.home = tempfile.mkdtemp(prefix="bse-", dir="/tmp")  # short: unix socket path limit
         self.conf = os.path.join(self.home, ".config", "bolo")
@@ -69,15 +74,8 @@ class Daemon:
             # Force the `screencapture` path (the in-process grab would succeed), and make it fail.
             self.env["PATH"] = self.stub + ":" + self.env["PATH"]
             self.env["BOLO_CAPTURE_FALLBACK"] = "1"
-        for key in ("GROQ_API_KEY", "TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "NO_PROXY", "no_proxy"):
-            self.env.pop(key, None)
-        self.env["GROQ_API_KEY"] = "e2e-" + "placeholder"
-        for var in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
-            self.env[var] = "http://127.0.0.1:9"
-        s = socket.socket()
-        s.bind(("127.0.0.1", 0))
-        self.port = s.getsockname()[1]
-        s.close()
+        offline_env(self.env)
+        self.port = free_port()
         with open("config.toml") as f:
             cfg = f.read()
         cfg = cfg.replace('provider = "faster-whisper"', 'provider = "groq"')
@@ -93,35 +91,6 @@ class Daemon:
             cwd=self.work, env=self.env, stdout=self.log, stderr=self.log,
         )
 
-    def wait_ready(self):
-        end = time.time() + 15
-        while time.time() < end:
-            try:
-                c = socket.socket(socket.AF_UNIX)
-                c.connect(self.sock)
-                c.close()
-                return True
-            except OSError:
-                time.sleep(0.1)
-        return False
-
-    def command(self, cmd):
-        c = socket.socket(socket.AF_UNIX)
-        c.settimeout(5)
-        c.connect(self.sock)
-        c.sendall((cmd + "\n").encode())
-        reply = b""
-        try:
-            while not reply.endswith(b"\n"):
-                chunk = c.recv(256)
-                if not chunk:
-                    break
-                reply += chunk
-        except OSError:
-            pass
-        c.close()
-        return reply.decode().strip()
-
     def post(self, path, body):
         req = urllib.request.Request(
             f"http://127.0.0.1:{self.port}{path}", json.dumps(body).encode(),
@@ -133,35 +102,6 @@ class Daemon:
                 return r.status, json.loads(r.read())
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode()
-
-    def lines(self):
-        with open(self.log_path) as f:
-            return f.read().splitlines()
-
-    def since(self, mark):
-        return self.lines()[mark:]
-
-    def wait_for(self, pattern, mark, timeout=6):
-        end = time.time() + timeout
-        while time.time() < end:
-            for line in self.since(mark):
-                if re.search(pattern, line):
-                    return line
-            time.sleep(0.05)
-        return None
-
-    def quit(self):
-        try:
-            self.command("quit")
-        except OSError:
-            pass
-        try:
-            self.proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-        self.log.close()
-        if os.environ.get("KEEP_E2E_HOME") is None:
-            shutil.rmtree(self.home, ignore_errors=True)
 
 
 def cue_ms(line):

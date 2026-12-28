@@ -462,14 +462,11 @@ fn opens_new_thought(sentence: &str) -> bool {
 /// Breaks long dictated prose into paragraphs: a new one starts at a
 /// transition word once the current paragraph has 2+ sentences, or after 4
 /// sentences regardless. Short dictations (under 4 sentences) are unchanged.
-pub fn paragraphize(text: &str) -> String {
-    paragraphize_keeping(text, false)
-}
-
-/// `paragraphize`, but with `keep_enumeration` the sentences from the first
-/// to the last one that opens with an enumerator ("Secondly", "Then",
-/// "Number two") stay in one paragraph, so a spoken list that was not laid
-/// out as a list is not cut apart.
+///
+/// With `keep_enumeration` the sentences from the first to the last one that
+/// opens with an enumerator ("Secondly", "Then", "Number two") stay in one
+/// paragraph, so a spoken list that was not laid out as a list is not cut
+/// apart.
 fn paragraphize_keeping(text: &str, keep_enumeration: bool) -> String {
     let trimmed = text.trim();
     if trimmed.contains('\n') {
@@ -1035,7 +1032,7 @@ impl Plan {
         if self.options.list_cues {
             if let Some((style, start)) = explicit_list(text) {
                 if let Some(layout) = explicit_layout(text, start) {
-                    return layout.render(style, |t| self.prose(t));
+                    return layout.render(style, |t| self.prose(t, false));
                 }
             }
             if let Some(q) = list_question {
@@ -1044,19 +1041,15 @@ impl Plan {
                 }
                 // A possible list that stays prose keeps its enumeration in
                 // one paragraph.
-                return if self.options.paragraphs {
-                    paragraphize_keeping(text, true)
-                } else {
-                    text.to_string()
-                };
+                return self.prose(text, true);
             }
         }
-        self.prose(text)
+        self.prose(text, false)
     }
 
-    fn prose(&self, text: &str) -> String {
+    fn prose(&self, text: &str, keep_enumeration: bool) -> String {
         if self.options.paragraphs {
-            paragraphize(text)
+            paragraphize_keeping(text, keep_enumeration)
         } else {
             text.to_string()
         }
@@ -1082,7 +1075,7 @@ impl Plan {
         } else {
             Style::Bullets
         };
-        Some(layout.render(style, |t| self.prose(t)))
+        Some(layout.render(style, |t| self.prose(t, false)))
     }
 
     /// One-line summary for the daemon log.
@@ -1452,7 +1445,7 @@ else:
             "I want you to work on aideos. There are a few things left. The editor needs work. \
                     So the first thing is the timeline. It drops frames. It also lags. \
                     Also check the audio sync. It drifts after a minute.";
-        let out = paragraphize(text);
+        let out = paragraphize_keeping(text, false);
         assert_eq!(out.matches("\n\n").count(), 2, "{out}");
         assert!(out.contains("The editor needs work.\n\nSo the first thing"));
         assert!(out.contains("It also lags.\n\nAlso check"));
@@ -1461,7 +1454,7 @@ else:
     #[test]
     fn short_speech_is_untouched() {
         let text = "Yeah, run No Mistakes pipeline. And open up the PR.";
-        assert_eq!(paragraphize(text), text);
+        assert_eq!(paragraphize_keeping(text, false), text);
         // Version numbers and abbreviations do not split sentences.
         assert_eq!(
             split_sentences("Update to v1.79 now. Then e.g. restart it.").len(),
@@ -1549,7 +1542,7 @@ else:
             ),
             "{kept}"
         );
-        assert!(paragraphize(text).contains("\n\nSecondly"));
+        assert!(paragraphize_keeping(text, false).contains("\n\nSecondly"));
     }
 
     #[test]

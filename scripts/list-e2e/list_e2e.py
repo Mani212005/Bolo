@@ -26,16 +26,17 @@ live Jev API; without it (or with --no-jev) the run checks the Jev-off fallback.
                                                         [--report out.md]
 """
 import argparse
-import json
 import os
 import re
 import shutil
-import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from e2e_daemon import LoggedDaemon, free_port  # noqa: E402
 
 CASES = [
     {
@@ -118,7 +119,10 @@ def write_exec(path, body):
     os.chmod(path, os.stat(path).st_mode | stat.S_IEXEC)
 
 
-class Daemon:
+class Daemon(LoggedDaemon):
+    ready_timeout = 30
+    log_timeout = 15
+
     def __init__(self, bolo, use_jev, timeout_ms, config_src):
         self.home = tempfile.mkdtemp(prefix="ble-", dir="/tmp")  # short: unix socket path limit
         self.conf = os.path.join(self.home, ".config", "bolo")
@@ -143,10 +147,7 @@ class Daemon:
         if not use_jev:
             self.env.pop("TYPESAFE_API_KEY", None)
 
-        s = socket.socket()
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-        s.close()
+        port = free_port()
         with open(config_src) as f:
             cfg = f.read()
         cfg = re.sub(r'(?m)^provider = "[\w-]+"', 'provider = "faster-whisper"', cfg, count=1)
@@ -168,48 +169,6 @@ class Daemon:
             cwd=work, env=self.env, stdout=self.log, stderr=self.log,
         )
 
-    def wait_ready(self):
-        end = time.time() + 30
-        while time.time() < end:
-            try:
-                c = socket.socket(socket.AF_UNIX)
-                c.connect(self.sock)
-                c.close()
-                return True
-            except OSError:
-                time.sleep(0.1)
-        return False
-
-    def command(self, cmd):
-        c = socket.socket(socket.AF_UNIX)
-        c.settimeout(5)
-        c.connect(self.sock)
-        c.sendall((cmd + "\n").encode())
-        reply = b""
-        try:
-            while not reply.endswith(b"\n"):
-                chunk = c.recv(256)
-                if not chunk:
-                    break
-                reply += chunk
-        except OSError:
-            pass
-        c.close()
-        return reply.decode().strip()
-
-    def lines(self):
-        with open(self.log_path) as f:
-            return f.read().splitlines()
-
-    def wait_for(self, pattern, mark, timeout=15):
-        end = time.time() + timeout
-        while time.time() < end:
-            for line in self.lines()[mark:]:
-                if re.search(pattern, line):
-                    return line
-            time.sleep(0.05)
-        return None
-
     def dictate(self, spoken):
         """One dictation through the socket; returns (pasted text, jev log line)."""
         with open(os.path.join(self.home, "stt-next.txt"), "w") as f:
@@ -228,19 +187,6 @@ class Daemon:
         jev = self.wait_for(r"^\[jev\]", mark, timeout=1) or ""
         with open(pasted) as f:
             return f.read(), jev
-
-    def quit(self):
-        try:
-            self.command("quit")
-        except OSError:
-            pass
-        try:
-            self.proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-        self.log.close()
-        if os.environ.get("KEEP_E2E_HOME") is None:
-            shutil.rmtree(self.home, ignore_errors=True)
 
 
 def same_text(a, b):
