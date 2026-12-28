@@ -3108,7 +3108,6 @@ mod tests {
             samples_16k,
             native_samples: 16_000,
             speech_ms: 1_000,
-            total_ms: 1_000,
             reason,
         }
     }

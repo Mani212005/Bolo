@@ -48,8 +48,6 @@ pub struct Utterance {
     /// [capture] evidence line.
     pub native_samples: u64,
     pub speech_ms: u64,
-    #[allow(dead_code)]
-    pub total_ms: u64,
     pub reason: StopReason,
 }
 
@@ -66,16 +64,6 @@ enum State {
     WaitingForSpeech,
     Speaking,
     TrailingSilence,
-}
-
-impl State {
-    fn as_str(self) -> &'static str {
-        match self {
-            State::WaitingForSpeech => "WaitingForSpeech",
-            State::Speaking => "Speaking",
-            State::TrailingSilence => "TrailingSilence",
-        }
-    }
 }
 
 /// Silero VAD v5, <https://github.com/snakers4/silero-vad>.
@@ -299,10 +287,10 @@ fn endpoint(
 
     let trace = |t_ms: u64, prob: f32, state: State, speech_ms: u64, silence_ms: u64| {
         eprintln!(
-            "[vad] t={:.2}s prob={:.2} state={} speech_ms={} silence_ms={}",
+            "[vad] t={:.2}s prob={:.2} state={:?} speech_ms={} silence_ms={}",
             t_ms as f64 / 1000.0,
             prob,
-            state.as_str(),
+            state,
             speech_ms,
             silence_ms
         );
@@ -310,7 +298,7 @@ fn endpoint(
 
     let finish = |reason: StopReason,
                   native_samples: u64,
-                  mut preroll: Vec<i16>,
+                  preroll: Vec<i16>,
                   utterance: Vec<i16>,
                   speech_ms: u64,
                   total_ms: u64| {
@@ -318,11 +306,7 @@ fn endpoint(
         let samples_16k = if utterance.is_empty() {
             preroll
         } else {
-            let mut all = std::mem::take(&mut preroll);
-            all.extend_from_slice(&utterance);
-            // preroll was already folded in at speech onset; `preroll` is
-            // empty here, this just avoids a clone.
-            all
+            utterance
         };
         eprintln!(
             "[endpoint] reason={} total_ms={} speech_ms={}",
@@ -334,7 +318,6 @@ fn endpoint(
             samples_16k,
             native_samples,
             speech_ms,
-            total_ms,
             reason,
         }
     };
@@ -367,10 +350,6 @@ fn endpoint(
                 native_samples += native.len() as u64;
                 resampled_buf.clear();
                 resampler.process_into(&native, resampled_buf)?;
-                if chunk_pos == chunk_buf.len() {
-                    chunk_buf.clear();
-                    chunk_pos = 0;
-                }
                 chunk_buf.extend(resampled_buf.iter().map(|&s| {
                     (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
                 }));
