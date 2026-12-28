@@ -3468,7 +3468,7 @@ mod tests {
 
         /// The time of the give-back has come: fires the timers that wait.
         fn fire() {
-            crate::inject::give_back::manual::fire();
+            crate::inject::give_back::manual::fire(GIVE_BACK);
         }
 
         /// Runs test `name` again in a child whose clipboard holds `users` as

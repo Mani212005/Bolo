@@ -163,7 +163,7 @@ pub fn words_not_copied(users: Users) -> Option<u64> {
 pub fn give_back_in(after: Duration, id: u64) {
     #[cfg(test)]
     if manual::ON.load(Ordering::Relaxed) {
-        manual::PENDING.lock().unwrap().push(id);
+        manual::PENDING.lock().unwrap().push((id, after));
         return;
     }
     std::thread::spawn(move || {
@@ -176,17 +176,19 @@ pub fn give_back_in(after: Duration, id: u64) {
 /// after a wait on the clock: a busy machine cannot change their order.
 #[cfg(test)]
 pub(crate) mod manual {
-    use super::{give_back, Mutex};
+    use super::{give_back, Duration, Mutex};
     use std::sync::atomic::AtomicBool;
 
     /// Set by a test process: `give_back_in` then only notes the dictation.
     pub(crate) static ON: AtomicBool = AtomicBool::new(false);
-    pub(crate) static PENDING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    pub(crate) static PENDING: Mutex<Vec<(u64, Duration)>> = Mutex::new(Vec::new());
 
-    /// Fires every timer that is waiting, in the order they were set.
-    pub(crate) fn fire() {
-        let ids: Vec<u64> = std::mem::take(&mut *PENDING.lock().unwrap());
-        for id in ids {
+    /// Fires every timer that is waiting, in the order they were set, after
+    /// checking that each was set for `after`: the time a real one waits.
+    pub(crate) fn fire(after: Duration) {
+        let timers = std::mem::take(&mut *PENDING.lock().unwrap());
+        for (id, set_for) in timers {
+            assert_eq!(set_for, after, "the give-back was set for the wrong time");
             give_back(id);
         }
     }
