@@ -12,7 +12,7 @@ use anyhow::Context;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::fs::File;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const SCHEMA_VERSION: i64 = 1;
@@ -155,20 +155,6 @@ CREATE TABLE IF NOT EXISTS ignore_window (
 );
 ";
 
-fn private_dir(dir: &Path) -> anyhow::Result<()> {
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        }
-        Err(e) => return Err(e.into()),
-    }
-    Ok(())
-}
-
 /// Held while a sync runs, see [`Store::sync_lock`].
 pub struct SyncLock(File);
 
@@ -186,7 +172,7 @@ impl Store {
     }
 
     pub fn open(dir: &Path) -> anyhow::Result<Store> {
-        private_dir(dir)?;
+        crate::userdata::ensure_private_dir(dir)?;
         let path = Self::db_path(dir);
         // Created 0600 before SQLite opens it; its -wal and -shm files copy the mode.
         std::fs::OpenOptions::new()

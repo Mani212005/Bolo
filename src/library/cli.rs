@@ -219,28 +219,10 @@ fn print_sync_report(v: &serde_json::Value) {
     }
 }
 
-fn print_eval(label: &str, r: &super::eval::Report) {
-    let m = &r.metrics;
-    println!(
-        "{label}: {} gold prompts ({} spanning several projects), {} characters",
-        m.gold_prompts, m.multi_project_prompts, m.chars
-    );
-    for c in &r.checks {
-        println!(
-            "  [{}] {:<42} {:>5.1}%  (target {:.0}%)",
-            if c.pass { "pass" } else { "FAIL" },
-            c.name,
-            c.value * 100.0,
-            c.target * 100.0
-        );
-    }
-    println!("  calibration error {:.3}", m.ece);
-}
-
 fn eval(cfg: &Config, synthetic: bool, tune: bool) -> anyhow::Result<()> {
     if synthetic {
         let r = super::eval_synthetic(20260101);
-        print_eval("synthetic corpus", &r);
+        print_eval_value("synthetic corpus", &serde_json::to_value(&r)?);
         println!("\nThese numbers prove the plumbing and guard against regressions. They say nothing about your real accuracy: label prompts in the Library tab's Gold mode, then run `bolo library eval`.");
         if !r.passed {
             anyhow::bail!("synthetic targets missed");
@@ -269,10 +251,10 @@ fn eval(cfg: &Config, synthetic: bool, tune: bool) -> anyhow::Result<()> {
         println!("Open the Library tab, choose Gold, and label some.");
         return Ok(());
     }
-    print_eval("current weights", &now);
+    print_eval_value("current weights", &serde_json::to_value(&now)?);
     if let Some(t) = tuned {
         println!();
-        print_eval("after tuning", &t);
+        print_eval_value("after tuning", &serde_json::to_value(&t)?);
     }
     Ok(())
 }
@@ -281,33 +263,18 @@ fn sync_serving_instance(
     cfg: &Config,
     scheduled: bool,
 ) -> anyhow::Result<Option<serde_json::Value>> {
-    let socket = super::Paths::from_config(&cfg.library).socket();
-    let request = |method: &str, path: &str, body: &[u8]| {
-        super::client::request(&socket, method, path, body, Duration::from_secs(30))
-    };
     let payload = if scheduled {
         br#"{"scheduled":true}"#.as_slice()
     } else {
         b"{}"
     };
-    let (status, body) = match request("POST", "/sync", payload) {
-        Ok(reply) => reply,
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            return Ok(None)
-        }
-        Err(e) => return Err(e.into()),
-    };
-    if status != 200 {
-        anyhow::bail!(
-            "library sync request failed: {}",
-            String::from_utf8_lossy(&body)
-        );
+    if post_to_serving(cfg, "/sync", payload, "sync")?.is_none() {
+        return Ok(None);
     }
+    let socket = super::Paths::from_config(&cfg.library).socket();
+    let request = |method: &str, path: &str, body: &[u8]| {
+        super::client::request(&socket, method, path, body, Duration::from_secs(30))
+    };
     loop {
         let (status, body) = request("GET", "/status", b"")?;
         if status != 200 {
@@ -328,33 +295,44 @@ fn sync_serving_instance(
 }
 
 fn eval_serving_instance(cfg: &Config, tune: bool) -> anyhow::Result<Option<serde_json::Value>> {
-    let socket = super::Paths::from_config(&cfg.library).socket();
-    let reply = super::client::request(
-        &socket,
-        "POST",
+    post_to_serving(
+        cfg,
         "/eval",
         &serde_json::to_vec(&serde_json::json!({"tune": tune}))?,
-        Duration::from_secs(30),
-    );
-    let (status, body) = match reply {
-        Ok(reply) => reply,
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            return Ok(None)
-        }
-        Err(e) => return Err(e.into()),
-    };
+        "eval",
+    )
+}
+
+/// POSTs to the library process that is serving. `None` when nobody listens;
+/// an error when the answer is not 200 (`what` names the request); otherwise
+/// the JSON reply.
+fn post_to_serving(
+    cfg: &Config,
+    path: &str,
+    body: &[u8],
+    what: &str,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let socket = super::Paths::from_config(&cfg.library).socket();
+    let (status, reply) =
+        match super::client::request(&socket, "POST", path, body, Duration::from_secs(30)) {
+            Ok(reply) => reply,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(None)
+            }
+            Err(e) => return Err(e.into()),
+        };
     if status != 200 {
         anyhow::bail!(
-            "library eval request failed: {}",
-            String::from_utf8_lossy(&body)
+            "library {what} request failed: {}",
+            String::from_utf8_lossy(&reply)
         );
     }
-    Ok(Some(serde_json::from_slice(&body)?))
+    Ok(Some(serde_json::from_slice(&reply)?))
 }
 
 fn print_eval_value(label: &str, report: &serde_json::Value) {

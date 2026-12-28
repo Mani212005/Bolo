@@ -7,9 +7,12 @@
 //! Corrections made in the inbox are not used as the test set: they are mostly the
 //! hard, low-confidence segments, so measuring on them alone would be biased.
 
-use super::engine::{label_corpus, Corpus, AUTO_ACCEPT};
+use super::embed::HashEmbedder;
+use super::engine::{label_corpus, prepare, Corpus, AUTO_ACCEPT};
+use super::fixture::generate;
 use super::label::Weights;
 use super::owner::{Origin, OwnerState, Pin};
+use super::registry::{parse_projects_md, OwnerRegistry, Registry};
 use super::types::{Label, PromptId, Span};
 use serde::Serialize;
 
@@ -163,11 +166,6 @@ pub fn cross_validate(
             };
             let text = &corpus.prompts[pi].row.text;
             let segs = &labelled.segs[pi];
-            let predicted_at = |byte: u32| {
-                segs.iter()
-                    .find(|s| s.span.start <= byte && byte < s.span.end)
-                    .map(|s| &s.label)
-            };
             let mut seg_right = vec![0usize; segs.len()];
             let mut seg_chars = vec![0usize; segs.len()];
             for (byte, c) in text.char_indices() {
@@ -176,15 +174,15 @@ pub fn cross_validate(
                 }
                 chars += 1;
                 let truth = truth_at(&g.truth, byte as u32);
-                let pred = predicted_at(byte as u32);
+                let in_segment = segs
+                    .iter()
+                    .position(|s| s.span.start <= byte as u32 && (byte as u32) < s.span.end);
+                let pred = in_segment.map(|si| &segs[si].label);
                 let ok = truth.is_some() && truth == pred;
                 if ok {
                     right += 1;
                 }
-                if let Some(si) = segs
-                    .iter()
-                    .position(|s| s.span.start <= byte as u32 && (byte as u32) < s.span.end)
-                {
+                if let Some(si) = in_segment {
                     seg_chars[si] += 1;
                     if ok {
                         seg_right[si] += 1;
@@ -312,13 +310,7 @@ pub fn gold_from_owner(corpus: &Corpus, owner: &OwnerState) -> (Vec<GoldPrompt>,
             continue;
         };
         let p = &corpus.prompts[pi];
-        let covered = !p.spans.is_empty()
-            && p.spans.iter().all(|sp| {
-                owner
-                    .pin_for(id, *sp)
-                    .is_some_and(|pin| pin.origin == Origin::Gold)
-            });
-        if !covered {
+        if !owner.gold_covers(id, &p.spans) {
             continue;
         }
         let mut truth: Vec<(Span, Label)> = Vec::new();
@@ -348,35 +340,33 @@ pub fn gold_from_owner(corpus: &Corpus, owner: &OwnerState) -> (Vec<GoldPrompt>,
     (gold, rest)
 }
 
+/// A generated corpus with known labels and the first `gold_n` of its prompts
+/// (in byte order of their ids) as the gold set.
+pub(super) fn synthetic(seed: u64, n: usize, gold_n: usize) -> (Corpus, Vec<GoldPrompt>) {
+    let s = generate(seed, n);
+    let reg = Registry::build(
+        parse_projects_md(&s.projects_md, &s.routers),
+        &OwnerRegistry::default(),
+    );
+    let e = HashEmbedder::default();
+    let corpus = prepare(&s.rows, reg, &|t| e.vector(t));
+    // a deterministic spread of prompts, not the first ones
+    let mut ids: Vec<PromptId> = s.rows.iter().map(|r| r.id).collect();
+    ids.sort_by_key(|id| *id.as_bytes());
+    let gold = ids
+        .into_iter()
+        .take(gold_n)
+        .map(|id| GoldPrompt {
+            id,
+            truth: s.truth[&id].clone(),
+        })
+        .collect();
+    (corpus, gold)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::embed::HashEmbedder;
-    use crate::library::engine::prepare;
-    use crate::library::fixture::generate;
-    use crate::library::registry::{parse_projects_md, OwnerRegistry, Registry};
-
-    pub(crate) fn synthetic(seed: u64, n: usize, gold_n: usize) -> (Corpus, Vec<GoldPrompt>) {
-        let s = generate(seed, n);
-        let reg = Registry::build(
-            parse_projects_md(&s.projects_md, &s.routers),
-            &OwnerRegistry::default(),
-        );
-        let e = HashEmbedder::default();
-        let corpus = prepare(&s.rows, reg, &|t| e.vector(t));
-        // a deterministic spread of prompts, not the first ones
-        let mut ids: Vec<PromptId> = s.rows.iter().map(|r| r.id).collect();
-        ids.sort_by_key(|id| *id.as_bytes());
-        let gold = ids
-            .into_iter()
-            .take(gold_n)
-            .map(|id| GoldPrompt {
-                id,
-                truth: s.truth[&id].clone(),
-            })
-            .collect();
-        (corpus, gold)
-    }
 
     /// The slice 1 success measures, on a synthetic gold set. The labeller must reach
     /// them honestly: the thresholds are the plan's, not tuned to the fixture.

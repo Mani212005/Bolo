@@ -754,12 +754,7 @@ impl Engine {
             .filter_map(|(id, _)| {
                 let pi = self.prompt_index(id)?;
                 let p = &self.corpus.prompts[pi];
-                let done = !p.spans.is_empty()
-                    && p.spans.iter().all(|sp| {
-                        self.owner
-                            .pin_for(id, *sp)
-                            .is_some_and(|pin| pin.origin == super::owner::Origin::Gold)
-                    });
+                let done = self.owner.gold_covers(id, &p.spans);
                 Some(GoldItem { prompt: *id, done })
             })
             .collect()

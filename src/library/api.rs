@@ -89,13 +89,19 @@ fn route(
         }
         serde_json::from_slice(body).map_err(|e| err(400, format!("bad JSON body: {e}")))
     };
+    // The JSON body of a POST, or the 400 reply for a bad one.
+    macro_rules! posted {
+        () => {
+            match json_body() {
+                Ok(v) => v,
+                Err(r) => return Ok(r),
+            }
+        };
+    }
     Ok(match (method, path) {
         ("GET", "/status") => ok(status(lib)?),
         ("POST", "/sync") => {
-            let v = match json_body() {
-                Ok(v) => v,
-                Err(r) => return Ok(r),
-            };
+            let v = posted!();
             if v["dry_run"].as_bool() == Some(true) {
                 let report = super::dry_run(&lib.cfg)?;
                 ok(json!({ "dry_run": true, "report": report }))
@@ -113,11 +119,16 @@ fn route(
             let e = lib.engine();
             ok(serde_json::to_value(e.overview(now, 30))?)
         }
-        ("GET", p) if p.starts_with("/analysis/") || p.starts_with("/prd/") => {
+        ("GET", p)
+            if p.starts_with("/analysis/")
+                || p.starts_with("/prd/")
+                || p.starts_with("/project/") =>
+        {
             let (view, id) = p[1..].split_once('/').expect("route prefix includes slash");
             let e = lib.engine();
             let seals = lib.read_store(|s| s.seals())?;
             match e.project_story(&percent_decode(id), &seals, lib.chapter_rule(), now) {
+                Some(story) if view == "project" => ok(serde_json::to_value(story)?),
                 Some(story) => {
                     let analysis = e.analyze_project(&story, now);
                     if view == "prd" {
@@ -126,15 +137,6 @@ fn route(
                         ok(serde_json::to_value(analysis)?)
                     }
                 }
-                None => err(404, "no such project"),
-            }
-        }
-        ("GET", p) if p.starts_with("/project/") => {
-            let id = percent_decode(&p["/project/".len()..]);
-            let e = lib.engine();
-            let seals = lib.read_store(|s| s.seals())?;
-            match e.project_story(&id, &seals, lib.chapter_rule(), now) {
-                Some(story) => ok(serde_json::to_value(story)?),
                 None => err(404, "no such project"),
             }
         }
@@ -177,10 +179,7 @@ fn route(
             }
         }
         ("POST", "/action") => {
-            let v = match json_body() {
-                Ok(v) => v,
-                Err(r) => return Ok(r),
-            };
+            let v = posted!();
             let origin = Origin::parse(v["origin"].as_str().unwrap_or("inbox"));
             let req: ActionRequest = match serde_json::from_value(v) {
                 Ok(r) => r,
@@ -198,10 +197,7 @@ fn route(
             ok(json!({ "q": raw, "hits": hits }))
         }
         ("POST", "/focus") => {
-            let v = match json_body() {
-                Ok(v) => v,
-                Err(r) => return Ok(r),
-            };
+            let v = posted!();
             lib.focus(v["on"].as_bool().unwrap_or(false))?;
             ok(json!({ "ok": true }))
         }
@@ -210,10 +206,7 @@ fn route(
             ok(serde_json::to_value(report)?)
         }
         ("POST", "/eval") => {
-            let v = match json_body() {
-                Ok(v) => v,
-                Err(r) => return Ok(r),
-            };
+            let v = posted!();
             let (report, tuned) = lib.eval(v["tune"].as_bool() == Some(true))?;
             ok(json!({ "report": report, "tuned": tuned }))
         }
