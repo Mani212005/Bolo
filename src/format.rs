@@ -463,10 +463,10 @@ fn opens_new_thought(sentence: &str) -> bool {
 /// transition word once the current paragraph has 2+ sentences, or after 4
 /// sentences regardless. Short dictations (under 4 sentences) are unchanged.
 ///
-/// With `keep_enumeration` the sentences from the first
-/// to the last one that opens with an enumerator ("Secondly", "Then",
-/// "Number two") stay in one paragraph, so a spoken list that was not laid
-/// out as a list is not cut apart.
+/// With `keep_enumeration` the sentences from the first to the last one that
+/// opens with an enumerator ("Secondly", "Then", "Number two") stay in one
+/// paragraph, so a spoken list that was not laid out as a list is not cut
+/// apart.
 fn paragraphize_keeping(text: &str, keep_enumeration: bool) -> String {
     let trimmed = text.trim();
     if trimmed.contains('\n') {
