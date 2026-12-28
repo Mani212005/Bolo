@@ -476,7 +476,6 @@ final class PillLayer: CALayer {
     }
 
     private func layoutBars(_ a: PillAppearance, size: CGSize, left: CGFloat) {
-        let showsBars = a.state == .recording || a.state == .paused || a.state == .transcribing
         let large = a.isLarge
         let count = large ? largeBarCount : barCount
         let total = CGFloat(count) * barWidth + CGFloat(count - 1) * barGap
@@ -488,7 +487,7 @@ final class PillLayer: CALayer {
         let levels = Array(a.levels.suffix(count))
         let missing = count - levels.count
         for (i, bar) in bars.enumerated() {
-            bar.isHidden = !showsBars || i >= count
+            bar.isHidden = !a.isLive || i >= count
             guard !bar.isHidden else { continue }
             var height: CGFloat = 3
             var alpha: CGFloat = 0.92
@@ -861,13 +860,11 @@ struct PositionStore {
     }
 
     func position(for screen: NSScreen) -> (fx: Double, fy: Double)? {
-        guard let p = displays[screen.displayID], let fx = p["fx"], let fy = p["fy"] else { return nil }
-        return (fx, fy)
+        position(forDisplay: screen.displayID)
     }
 
     mutating func save(fx: Double, fy: Double, for screen: NSScreen) {
-        displays[screen.displayID] = ["fx": fx, "fy": fy]
-        persist()
+        setPosition(fx: fx, fy: fy, forDisplay: screen.displayID)
     }
 
     /// Forgets where the pill was on this display: it goes back to bottom center.
@@ -1560,6 +1557,17 @@ final class PillController {
 
 // MARK: - Snapshots
 
+private func scaledContext(_ size: CGSize, _ scale: CGFloat) -> CGContext? {
+    guard
+        let ctx = CGContext(
+            data: nil, width: Int(size.width * scale), height: Int(size.height * scale),
+            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { return nil }
+    ctx.scaleBy(x: scale, y: scale)
+    return ctx
+}
+
 /// One state of one style, drawn offscreen at `scale`.
 func renderImage(_ appearance: PillAppearance, scale: CGFloat) -> (image: CGImage, size: CGSize)? {
     let size = PillLayer.size(for: appearance)
@@ -1568,13 +1576,7 @@ func renderImage(_ appearance: PillAppearance, scale: CGFloat) -> (image: CGImag
     layer.frame = CGRect(origin: .zero, size: size)
     layer.apply(appearance)
     if appearance.state == .transcribing { layer.poseWave(reduceMotion: appearance.reduceMotion) }
-    guard
-        let ctx = CGContext(
-            data: nil, width: Int(size.width * scale), height: Int(size.height * scale),
-            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-    else { return nil }
-    ctx.scaleBy(x: scale, y: scale)
+    guard let ctx = scaledContext(size, scale) else { return nil }
     layer.render(in: ctx)
     guard let image = ctx.makeImage() else { return nil }
     return (image, size)
@@ -1671,13 +1673,7 @@ func renderSnapshots(to directory: String) {
     let rowHeights = images.map { $0.2.height + pad * 2 }
     let columnWidth: CGFloat = 600
     let sheetSize = CGSize(width: columnWidth * 2, height: rowHeights.reduce(0, +))
-    guard
-        let sheet = CGContext(
-            data: nil, width: Int(sheetSize.width * scale), height: Int(sheetSize.height * scale),
-            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-    else { exit(1) }
-    sheet.scaleBy(x: scale, y: scale)
+    guard let sheet = scaledContext(sheetSize, scale) else { exit(1) }
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = NSGraphicsContext(cgContext: sheet, flipped: false)
     for (column, backdrop) in [(0, 0x1b1c22 as UInt32), (1, 0xe9ebf0)] {

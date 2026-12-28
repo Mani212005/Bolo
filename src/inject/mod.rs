@@ -56,7 +56,6 @@ pub fn format_image_paths_for_cli(images: &[std::path::PathBuf]) -> String {
 
 /// `text` followed by the quoted image paths, the way a terminal agent
 /// (Claude Code) turns a pasted path into an attached image.
-#[allow(dead_code)] // used on Linux; macOS plans its pastes in inject::macos
 pub fn append_image_paths(text: &str, images: &[std::path::PathBuf]) -> String {
     if images.is_empty() {
         text.to_string()

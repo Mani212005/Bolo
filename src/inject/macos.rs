@@ -52,6 +52,7 @@ pub fn build_set_image_applescript(path: &Path) -> String {
     format!(r#"set the clipboard to (read (POSIX file "{escaped}") as «class PNGf»)"#)
 }
 
+#[cfg(test)]
 pub use super::format_image_paths_for_cli;
 
 /// Checks whether the frontmost application is a terminal emulator or CLI prompt.
@@ -183,13 +184,7 @@ pub enum Target {
 
 /// Today's single terminal paste: the text, with quoted screenshot paths after it.
 fn single_terminal_paste(text: &str, images: &[PathBuf]) -> Option<Paste> {
-    let full = if images.is_empty() {
-        text.to_string()
-    } else if text.trim().is_empty() {
-        format_image_paths_for_cli(images)
-    } else {
-        format!("{text} {}", format_image_paths_for_cli(images))
-    };
+    let full = super::append_image_paths(text, images);
     (!full.is_empty()).then_some(Paste::Text(full))
 }
 
@@ -922,7 +917,22 @@ mod tests {
     use crate::inject::restore::{ClipboardItem, ClipboardSnapshot, RestoreState};
     use std::sync::{Mutex, MutexGuard};
 
+    const TEST_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82";
     static CLIPBOARD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn seed_clipboard(initial_text: &str) {
+        let mut child = Command::new("pbcopy")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("pbcopy");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(initial_text.as_bytes())
+            .unwrap();
+        child.wait().unwrap();
+    }
 
     fn lock_live_paste_test() -> MutexGuard<'static, ()> {
         assert_eq!(
@@ -1583,7 +1593,6 @@ mod tests {
     #[ignore = "sends a real Cmd+V to the frontmost app and replaces the clipboard"]
     fn test_inject_macos_blocking_with_real_image_and_restore() {
         let _guard = lock_live_paste_test();
-        use std::io::Write;
 
         // Create a real minimal valid 1x1 PNG file in temp dir
         let temp_png = std::env::temp_dir().join(format!(
@@ -1594,22 +1603,11 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82";
-        std::fs::write(&temp_png, png_bytes).expect("write png");
+        std::fs::write(&temp_png, TEST_PNG).expect("write png");
 
         // Seed clipboard with known initial content
         let initial_text = format!("initial_user_clipboard_{}", std::process::id());
-        let mut child = Command::new("pbcopy")
-            .stdin(Stdio::piped())
-            .spawn()
-            .expect("pbcopy");
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(initial_text.as_bytes())
-            .unwrap();
-        child.wait().unwrap();
+        seed_clipboard(&initial_text);
 
         // Perform injection with image and restore enabled
         let res = inject_macos_blocking(
@@ -1636,7 +1634,6 @@ mod tests {
     #[ignore = "sends a real Cmd+V to the frontmost app and replaces the clipboard"]
     fn test_inject_macos_blocking_with_multiple_images_and_restore() {
         let _guard = lock_live_paste_test();
-        use std::io::Write;
 
         let temp_png1 = std::env::temp_dir().join(format!(
             "bolo_test_img1_{}_{}.png",
@@ -1654,23 +1651,12 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82";
-        std::fs::write(&temp_png1, png_bytes).expect("write png1");
-        std::fs::write(&temp_png2, png_bytes).expect("write png2");
+        std::fs::write(&temp_png1, TEST_PNG).expect("write png1");
+        std::fs::write(&temp_png2, TEST_PNG).expect("write png2");
 
         // Seed clipboard with known initial content
         let initial_text = format!("initial_user_clipboard_multi_{}", std::process::id());
-        let mut child = Command::new("pbcopy")
-            .stdin(Stdio::piped())
-            .spawn()
-            .expect("pbcopy");
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(initial_text.as_bytes())
-            .unwrap();
-        child.wait().unwrap();
+        seed_clipboard(&initial_text);
 
         // Perform injection with multiple images and restore enabled
         let res = inject_macos_blocking(
