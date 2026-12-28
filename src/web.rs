@@ -1491,18 +1491,6 @@ mod tests {
     }
 
     #[test]
-    fn test_state_includes_enhance_and_smart_code() {
-        let shared = Arc::new(Mutex::new(Shared::default()));
-        let s = state(Path::new("config.toml"), &shared, &DummyStt).unwrap();
-        assert!(s.get("enhance_model").is_some());
-        assert!(s.get("has_groq_api_key").is_some());
-        assert!(s.get("smart_code").is_some());
-        assert!(s.get("jev_enabled").is_some());
-        assert!(s.get("jev_model").is_some());
-        assert!(s.get("jev_timeout_ms").is_some());
-    }
-
-    #[test]
     fn the_poll_carries_what_the_page_reads_from_it() {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let answer = poll(Path::new("config.toml"), &shared, &DummyStt, "").unwrap();
@@ -1528,9 +1516,20 @@ mod tests {
     }
 
     #[test]
-    fn test_state_includes_the_pill_settings() {
+    fn state_reports_the_shipped_formatting_and_pill_settings() {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let s = state(Path::new("config.toml"), &shared, &DummyStt).unwrap();
+        assert_eq!(s["enhance_model"], "llama-3.3-70b-versatile");
+        assert!(s["has_groq_api_key"].is_boolean());
+        assert_eq!(s["smart_code"], true);
+        assert_eq!(s["jev_enabled"], true);
+        assert_eq!(s["jev_timeout_ms"], 2500);
+        let model = if s["jev_provider"] == "openrouter" {
+            "typesafe/jev-1.13"
+        } else {
+            "jev-latest"
+        };
+        assert_eq!(s["jev_model"], model);
         assert_eq!(s["pill_style"], "small");
         assert_eq!(s["pill_show_when_idle"], true);
         assert_eq!(s["pill_live_words"], true);
