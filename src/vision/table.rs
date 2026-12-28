@@ -808,59 +808,25 @@ mod tests {
         let t = Table::new(20);
         let img = t.draw(2.0);
         let row = t.row(5);
+        let finds_nothing = |pointer, elements: &[Rect]| {
+            table_region(&img, DISPLAY, 2.0, pointer, elements, Budget::STANDARD).is_none()
+        };
         // Pointer outside the row.
-        assert!(table_region(
-            &img,
-            DISPLAY,
-            2.0,
+        assert!(finds_nothing(
             (row.x + 5.0, row.y - 40.0),
-            &[row, t.frame()],
-            Budget::STANDARD,
-        )
-        .is_none());
+            &[row, t.frame()]
+        ));
         // Not wide: a 150x24 box.
         let small = Rect::new(row.x, row.y, 150.0, row.h);
-        assert!(table_region(
-            &img,
-            DISPLAY,
-            2.0,
-            pointer_on(small),
-            &[small, t.frame()],
-            Budget::STANDARD
-        )
-        .is_none());
+        assert!(finds_nothing(pointer_on(small), &[small, t.frame()]));
         // No parent.
-        assert!(table_region(
-            &img,
-            DISPLAY,
-            2.0,
-            pointer_on(row),
-            &[row],
-            Budget::STANDARD
-        )
-        .is_none());
+        assert!(finds_nothing(pointer_on(row), &[row]));
         // A parent shorter than 4 rows.
         let short = Rect::new(t.x, row.y - 10.0, t.w, 3.0 * t.pitch);
-        assert!(table_region(
-            &img,
-            DISPLAY,
-            2.0,
-            pointer_on(row),
-            &[row, short],
-            Budget::STANDARD
-        )
-        .is_none());
+        assert!(finds_nothing(pointer_on(row), &[row, short]));
         // Tall rows are ordinary elements: choose_region handles them.
         let tall = Rect::new(t.x, 300.0, t.w, 70.0);
-        assert!(table_region(
-            &img,
-            DISPLAY,
-            2.0,
-            pointer_on(tall),
-            &[tall, t.frame()],
-            Budget::STANDARD
-        )
-        .is_none());
+        assert!(finds_nothing(pointer_on(tall), &[tall, t.frame()]));
     }
 
     #[test]

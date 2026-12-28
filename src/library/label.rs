@@ -854,8 +854,9 @@ mod tests {
         }
     }
 
-    fn labels_of(w: &World, p: &PromptData, carry: Option<Carry>) -> Vec<Label> {
-        let out = label_prompt(
+    /// Labels `p` with the default weights, no owner and no examples.
+    fn units_of(w: &World, p: &PromptData, carry: Option<Carry>) -> Vec<UnitLabel> {
+        label_prompt(
             p,
             &w.states,
             &w.reg,
@@ -863,8 +864,12 @@ mod tests {
             &OwnerState::default(),
             &Examples::default(),
             carry,
-        );
-        out.iter()
+        )
+    }
+
+    fn labels_of(w: &World, p: &PromptData, carry: Option<Carry>) -> Vec<Label> {
+        units_of(w, p, carry)
+            .iter()
             .map(|u| w.states.labels[u.state].clone())
             .collect()
     }
@@ -899,15 +904,7 @@ mod tests {
                 Label::Project("lumen".into())
             ]
         );
-        let out = label_prompt(
-            &p,
-            &w.states,
-            &w.reg,
-            &Weights::default(),
-            &OwnerState::default(),
-            &Examples::default(),
-            None,
-        );
+        let out = units_of(&w, &p, None);
         let segs = segments(&p, &out, &w.states, None);
         assert_eq!(segs.len(), 2);
         assert_eq!(segs[0].span.start, 0);
@@ -1050,15 +1047,7 @@ mod tests {
             1,
             "Fix the checkout totals in Orchard before the weekend release. Then rerun the tests.",
         );
-        let out = label_prompt(
-            &p,
-            &w.states,
-            &w.reg,
-            &Weights::default(),
-            &OwnerState::default(),
-            &Examples::default(),
-            None,
-        );
+        let out = units_of(&w, &p, None);
         let segs = segments(&p, &out, &w.states, None);
         assert_eq!(segs.len(), 1);
         assert!(segs[0].confidence > 0.5 && segs[0].confidence <= 1.0);
@@ -1073,15 +1062,7 @@ mod tests {
             2,
             "Compare how Orchard and Lumen handle the checkout totals.",
         );
-        let out2 = label_prompt(
-            &q,
-            &w.states,
-            &w.reg,
-            &Weights::default(),
-            &OwnerState::default(),
-            &Examples::default(),
-            None,
-        );
+        let out2 = units_of(&w, &q, None);
         let segs2 = segments(&q, &out2, &w.states, None);
         assert_eq!(segs2.len(), 1);
         let (alt, share) = segs2[0]
