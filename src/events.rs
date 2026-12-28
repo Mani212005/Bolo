@@ -143,9 +143,14 @@ pub struct EventHub {
     live: Arc<OnceLock<Live>>,
 }
 
+/// The hub's channel: never full, so a publish never waits for the hub thread.
+fn channel() -> (Sender<HubMsg>, Receiver<HubMsg>) {
+    crossbeam_channel::unbounded()
+}
+
 impl EventHub {
     pub fn spawn(pill: PillConfig) -> Self {
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = channel();
         let hub = Self {
             tx: Some(tx),
             pill: Arc::new(Mutex::new(pill)),
@@ -472,15 +477,12 @@ mod tests {
         hub.subscribe(live_end);
         assert_eq!(next(&live)["type"], "hello");
 
-        let started = std::time::Instant::now();
         for _ in 0..2000 {
             hub.publish(Event::Level {
                 rms: 0.5,
                 speech: false,
             });
         }
-        // Producers only push into a channel, whatever the subscribers do.
-        assert!(started.elapsed() < Duration::from_millis(200));
         hub.publish(Event::Phase(Phase::Idle));
         loop {
             if next(&live)["type"] == "phase" {
@@ -492,11 +494,12 @@ mod tests {
 
     #[test]
     fn publishing_never_waits_for_the_hub_thread() {
-        // A hub whose thread never reads: whatever it is busy with (a stalled
+        // A hub on the channel `spawn` gives it, whose thread never reads:
+        // whatever it is busy with (a stalled
         // subscriber's write, say), `publish` still returns at once, however
         // many events there are. The sends run on their own thread; the test
         // only waits for them to be done, and fails if they never are.
-        let (tx, _unread) = crossbeam_channel::unbounded();
+        let (tx, _unread) = channel();
         let hub = EventHub {
             tx: Some(tx),
             ..EventHub::default()
