@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -668,6 +668,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::stt::tests::{transcript, ScriptedStt};
     use crate::testkit::scratch_dir;
+    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     const CHILD: &str = "BOLO_TEST_RECOVERY_CHILD";
