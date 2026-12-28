@@ -560,15 +560,7 @@ mod start_tests {
 
     #[test]
     fn pill_settings_without_a_daemon_edit_the_config_file() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("bolo-main-test-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        std::fs::copy("config.toml", &path).unwrap();
+        let path = crate::testkit::scratch_config("pill");
 
         // Usage errors never touch the file.
         assert!(pill_setting("pill-style", None, &path).is_err());
@@ -576,7 +568,7 @@ mod start_tests {
         assert!(pill_setting("pill-idle", Some("maybe"), &path).is_err());
         assert!(pill_setting("pill-words", Some("maybe"), &path).is_err());
         assert_eq!(Config::load(&path).unwrap().pill.style, PillStyle::Small);
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
 
