@@ -29,7 +29,7 @@ mod owner;
 mod prd;
 mod registry;
 mod schedule;
-pub(crate) mod search;
+mod search;
 mod server;
 mod store;
 mod story;
@@ -38,6 +38,8 @@ mod topics;
 mod types;
 
 pub use embed::LoopbackUrl;
+#[cfg(test)]
+pub(crate) use search::edit_distance;
 
 /// For other modules' tests: a synthetic library served on its socket in a scratch dir.
 #[cfg(test)]

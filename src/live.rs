@@ -808,6 +808,6 @@ mod tests {
                 .collect()
         };
         let (a, b) = (words(a), words(b));
-        crate::library::search::edit_distance(&a, &b) as f64 / a.len().max(b.len()).max(1) as f64
+        crate::library::edit_distance(&a, &b) as f64 / a.len().max(b.len()).max(1) as f64
     }
 }
