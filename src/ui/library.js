@@ -596,8 +596,9 @@
     const now = directionShares(d.weeks.slice(-1));
     const previous = directionShares(d.weeks.slice(-5, -1));
     const priority = new Map(d.priorities.map((p) => [`project:${p.project}`, p.source]));
+    const byAttention = (a, b) => (now[b]?.attention || 0) - (now[a]?.attention || 0) || labelName(a).localeCompare(labelName(b));
     const labels = [...new Set([...Object.keys(now), ...Object.keys(previous), ...priority.keys()])]
-      .sort((a, b) => (now[b]?.attention || 0) - (now[a]?.attention || 0) || labelName(a).localeCompare(labelName(b)));
+      .sort(byAttention);
     const share = (v, total) => v?.share != null ? pct(v.share) : total ? "0%" : "–";
     const thisWeek = Object.values(now).some((v) => v.share != null);
     const priorWeeks = Object.values(previous).some((v) => v.share != null);
@@ -616,7 +617,7 @@
     });
     const weekly = h("div", {});
     const weeklyLabels = [...new Set(d.weeks.flatMap((week) => Object.keys(week.activity)))];
-    weeklyLabels.sort((a, b) => (now[b]?.attention || 0) - (now[a]?.attention || 0) || labelName(a).localeCompare(labelName(b)));
+    weeklyLabels.sort(byAttention);
     function showWeekly(label) {
       weekly.replaceChildren(table(["Week of", "Attention", "Attention share", "Speech"],
         [...d.weeks].reverse().map((w) => {

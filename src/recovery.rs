@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
@@ -31,16 +31,7 @@ pub fn dir() -> PathBuf {
 /// Creates the recovery directory, private to the user.
 fn private_dir() -> io::Result<PathBuf> {
     let dir = dir();
-    if let Some(parent) = dir.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    match fs::DirBuilder::new().mode(0o700).create(&dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-        }
-        Err(e) => return Err(e),
-    }
+    crate::userdata::ensure_private_dir(&dir)?;
     Ok(dir)
 }
 
@@ -236,10 +227,8 @@ impl Drop for Checkpoint {
 /// The segment's WAV is saved: its checkpoint is no longer needed.
 pub fn discard_checkpoint(audio_id: &str) {
     let path = checkpoint_path(audio_id);
-    match fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => eprintln!("[recovery] cannot remove checkpoint audio_id={audio_id}: {e}"),
+    if let Err(e) = crate::userdata::remove_if_present(&path) {
+        eprintln!("[recovery] cannot remove checkpoint audio_id={audio_id}: {e}");
     }
     disown(&path);
 }
@@ -377,10 +366,8 @@ impl Draft {
             self.release();
             return false;
         }
-        match fs::remove_file(self.path()) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("[recovery] cannot remove draft {}: {e}", self.id),
+        if let Err(e) = crate::userdata::remove_if_present(&self.path()) {
+            eprintln!("[recovery] cannot remove draft {}: {e}", self.id);
         }
         self.release_files();
         true

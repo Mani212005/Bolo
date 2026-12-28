@@ -594,7 +594,7 @@ fn stage_history_replacement(dir: &Path, rows: &[&str]) -> io::Result<PathBuf> {
     Ok(temp)
 }
 
-fn remove_if_present(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_if_present(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
