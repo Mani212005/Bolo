@@ -534,9 +534,11 @@ mod tests {
         };
         let (w, before, after) = tune(&corpus, &OwnerState::default(), &gold, &start, 1);
         assert!(after.char_accuracy >= before.char_accuracy);
-        if w != start {
-            assert!(after.char_accuracy > before.char_accuracy + 0.002);
-        }
+        assert!(
+            w != start,
+            "the search found nothing better than a poor start"
+        );
+        assert!(after.char_accuracy > before.char_accuracy + 0.002);
     }
 
     #[test]
