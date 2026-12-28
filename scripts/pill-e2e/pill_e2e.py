@@ -70,8 +70,8 @@ function pillWindows(pids) {
     pid: w.kCGWindowOwnerPID,
   }));
 }
-function post(type, x, y) {
-  const e = $.CGEventCreateMouseEvent($(), type, {x: x, y: y}, 0);
+function post(type, x, y, button = 0) {
+  const e = $.CGEventCreateMouseEvent($(), type, {x: x, y: y}, button);
   $.CGEventPost($.kCGHIDEventTap, e);
 }
 function run(argv) {
@@ -81,24 +81,16 @@ function run(argv) {
     return JSON.stringify({x: p.x, y: p.y});
   }
   if (argv[0] === 'move') { post($.kCGEventMouseMoved, +argv[1], +argv[2]); return 'ok'; }
-  if (argv[0] === 'rclick') {
+  if (argv[0] === 'click' || argv[0] === 'rclick') {
+    const right = argv[0] === 'rclick';
+    const button = right ? 1 : 0;
     const x = +argv[1], y = +argv[2];
     post($.kCGEventMouseMoved, x, y);
     delay(0.15);
-    for (const type of [$.kCGEventRightMouseDown, $.kCGEventRightMouseUp]) {
-      const e = $.CGEventCreateMouseEvent($(), type, {x: x, y: y}, 1);
-      $.CGEventPost($.kCGHIDEventTap, e);
-      delay(0.06);
-    }
-    return 'ok';
-  }
-  if (argv[0] === 'click') {
-    const x = +argv[1], y = +argv[2];
-    post($.kCGEventMouseMoved, x, y);
-    delay(0.15);
-    post($.kCGEventLeftMouseDown, x, y);
+    post(right ? $.kCGEventRightMouseDown : $.kCGEventLeftMouseDown, x, y, button);
     delay(0.06);
-    post($.kCGEventLeftMouseUp, x, y);
+    post(right ? $.kCGEventRightMouseUp : $.kCGEventLeftMouseUp, x, y, button);
+    if (right) delay(0.06);
     return 'ok';
   }
 }
