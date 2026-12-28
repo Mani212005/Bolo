@@ -143,17 +143,21 @@ impl JevConfig {
 
 /// Looks up a provider's key outside the config file.
 fn provider_key(provider: crate::jev::JevProvider) -> Option<String> {
-    let var = provider.api_key_env();
+    lookup_key(provider.api_key_env(), || match provider {
+        crate::jev::JevProvider::OpenRouter => crate::userdata::read_saved_openrouter_api_key(),
+        crate::jev::JevProvider::TypeSafe => None,
+    })
+}
+
+pub(crate) fn lookup_key(var: &str, saved: impl FnOnce() -> Option<String>) -> Option<String> {
     if let Ok(key) = std::env::var(var) {
         let trimmed = key.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
     }
-    if provider == crate::jev::JevProvider::OpenRouter {
-        if let Some(key) = crate::userdata::read_saved_openrouter_api_key() {
-            return Some(key);
-        }
+    if let Some(key) = saved() {
+        return Some(key);
     }
     let home = std::env::var_os("HOME")?;
     let content = std::fs::read_to_string(std::path::PathBuf::from(home).join(".env")).ok()?;

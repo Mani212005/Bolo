@@ -15,32 +15,8 @@ opinions, or pleasantries. Output ONLY the rewritten prompt, with no preamble or
 explanation.";
 
 pub fn get_groq_api_key() -> anyhow::Result<String> {
-    if let Ok(key) = std::env::var("GROQ_API_KEY") {
-        let trimmed = key.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
-    }
-    if let Some(key) = crate::userdata::read_saved_groq_api_key() {
-        return Ok(key);
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let env_path = std::path::PathBuf::from(home).join(".env");
-        if let Ok(content) = std::fs::read_to_string(&env_path) {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if let Some(val) = trimmed.strip_prefix("GROQ_API_KEY=") {
-                    let clean = val.trim_matches('"').trim_matches('\'').trim();
-                    if !clean.is_empty() {
-                        return Ok(clean.to_string());
-                    }
-                }
-            }
-        }
-    }
-    Err(anyhow!(
-        "GROQ_API_KEY is not set (configure it in Settings, ~/.env, or export GROQ_API_KEY)"
-    ))
+    crate::config::lookup_key("GROQ_API_KEY", crate::userdata::read_saved_groq_api_key)
+        .ok_or_else(|| anyhow!("GROQ_API_KEY is not set (configure it in Settings, ~/.env, or export GROQ_API_KEY)"))
 }
 
 /// Rewrite a transcript as a better LLM prompt via Groq's chat API.
