@@ -338,7 +338,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{connection, next};
+    use super::testing::{connection, next, wait_for};
     use super::*;
 
     /// A pill that draws, on every platform (the Linux default is hidden).
@@ -425,6 +425,11 @@ mod tests {
         assert_eq!(first["type"], "hello");
         assert_eq!(first["v"], 1);
         assert_eq!(first["phase"], "recording");
+        // Levels are only published once the hub counts a subscriber, which it
+        // does just after the hello went out.
+        wait_for("the hub to count the subscriber", || {
+            hub.subscribers.load(Ordering::Relaxed) == 1
+        });
 
         hub.publish_level(0.4, true);
         hub.publish(Event::Phase(Phase::Processing));
@@ -515,14 +520,27 @@ mod tests {
     #[test]
     fn stalled_subscriber_is_dropped_and_others_keep_receiving() {
         let hub = EventHub::spawn(pill());
-        // Never read from this one: its socket buffer fills and the write times out.
+        // Never read from this one: its socket buffer fills and the write times
+        // out. The buffer is made small, so that a few events fill it and the
+        // live subscriber, which is read all the time, never has to wait.
         let (stalled_end, _stalled_client) = UnixStream::pair().unwrap();
+        let size: libc::c_int = 4096;
+        let set = unsafe {
+            libc::setsockopt(
+                std::os::fd::AsRawFd::as_raw_fd(&stalled_end),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                std::ptr::addr_of!(size).cast(),
+                std::mem::size_of_val(&size) as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0);
         hub.subscribe(stalled_end);
         let (live_end, live) = connection();
         hub.subscribe(live_end);
         assert_eq!(next(&live)["type"], "hello");
 
-        for _ in 0..20_000 {
+        for _ in 0..200 {
             hub.publish(Event::Outcome {
                 kind: "done",
                 detail: "pasted",
