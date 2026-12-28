@@ -366,6 +366,8 @@ mod tests {
         w: f64,
         rows: usize,
         pitch: f64,
+        /// Column starts, in points from the left edge of the table.
+        columns: &'static [f64],
     }
 
     impl Table {
@@ -376,6 +378,7 @@ mod tests {
                 w: 600.0,
                 rows,
                 pitch: 24.0,
+                columns: &COLUMNS,
             }
         }
 
@@ -406,7 +409,7 @@ mod tests {
                 if r > 0 {
                     fill(&mut img, self.x, y, self.w, 1.0, s, RULE);
                 }
-                for (c, cx) in COLUMNS.iter().enumerate() {
+                for (c, cx) in self.columns.iter().enumerate() {
                     word(&mut img, self.x + cx, y, r, c, s);
                 }
             }
@@ -803,30 +806,91 @@ mod tests {
         assert_ne!(*shot.crop.get_pixel(left + 1, top + 12), BORDER_COLOR);
     }
 
+    /// Whether `table_region` finds a table row under `pointer`.
+    fn finds(img: &RgbImage, pointer: (f64, f64), elements: &[Rect]) -> bool {
+        table_region(img, DISPLAY, 2.0, pointer, elements, Budget::STANDARD).is_some()
+    }
+
+    // Each refusal below is made by one guard only, so removing that guard turns
+    // exactly that test red. A control in the same test shows that the input is
+    // a table row in every other way.
+
     #[test]
-    fn non_rows_and_non_tables_are_left_alone() {
+    fn a_pointer_outside_the_row_finds_no_table() {
         let t = Table::new(20);
-        let img = t.draw(2.0);
         let row = t.row(5);
-        let finds_nothing = |pointer, elements: &[Rect]| {
-            table_region(&img, DISPLAY, 2.0, pointer, elements, Budget::STANDARD).is_none()
-        };
-        // Pointer outside the row.
-        assert!(finds_nothing(
+        assert!(!finds(
+            &t.draw(2.0),
             (row.x + 5.0, row.y - 40.0),
             &[row, t.frame()]
         ));
-        // Not wide: a 150x24 box.
-        let small = Rect::new(row.x, row.y, 150.0, row.h);
-        assert!(finds_nothing(pointer_on(small), &[small, t.frame()]));
-        // No parent.
-        assert!(finds_nothing(pointer_on(row), &[row]));
-        // A parent shorter than 4 rows.
-        let short = Rect::new(t.x, row.y - 10.0, t.w, 3.0 * t.pitch);
-        assert!(finds_nothing(pointer_on(row), &[row, short]));
-        // Tall rows are ordinary elements: choose_region handles them.
+    }
+
+    #[test]
+    fn a_box_that_is_not_wide_enough_is_no_row() {
+        // A row 260 pt wide and 44 pt tall: under six times as wide as tall.
+        // It spans its whole table, which has three columns with gutters, so
+        // only the aspect guard refuses it.
+        let t = Table {
+            w: 260.0,
+            pitch: 44.0,
+            columns: &[6.0, 94.0, 182.0],
+            ..Table::new(10)
+        };
+        let row = t.row(4);
+        assert!(!finds(&t.draw(2.0), pointer_on(row), &[row, t.frame()]));
+        // The same table 264 pt wide (six times as wide as tall) is found.
+        let wide = Table { w: 264.0, ..t };
+        let row = wide.row(4);
+        assert!(finds(
+            &wide.draw(2.0),
+            pointer_on(row),
+            &[row, wide.frame()]
+        ));
+    }
+
+    #[test]
+    fn a_row_without_a_parent_is_no_table_row() {
+        let t = Table::new(20);
+        let row = t.row(5);
+        assert!(!finds(&t.draw(2.0), pointer_on(row), &[row]));
+    }
+
+    #[test]
+    fn a_parent_just_under_four_rows_tall_is_no_table() {
+        // 0.4 pt short of four rows: the pixels of it still round to four rows,
+        // so only the table frame's own height guard refuses it.
+        let t = Table::new(20);
+        let row = t.row(5);
+        let short = Rect::new(t.x, row.y - 2.0 * t.pitch, t.w, 4.0 * t.pitch - 0.4);
+        assert!(!finds(&t.draw(2.0), pointer_on(row), &[row, short]));
+        let four = Rect::new(t.x, row.y - 2.0 * t.pitch, t.w, 4.0 * t.pitch);
+        assert!(finds(&t.draw(2.0), pointer_on(row), &[row, four]));
+    }
+
+    #[test]
+    fn a_table_cut_to_under_four_rows_by_its_scroll_area_is_no_table() {
+        // The table is tall; the scroll area around the pointer shows 3 rows.
+        let t = Table::new(20);
+        let row = t.row(5);
+        let scroll = |rows: f64| Rect::new(t.x, row.y - t.pitch, t.w, rows * t.pitch);
+        assert!(!finds(
+            &t.draw(2.0),
+            pointer_on(row),
+            &[row, t.frame(), scroll(3.0)]
+        ));
+        assert!(finds(
+            &t.draw(2.0),
+            pointer_on(row),
+            &[row, t.frame(), scroll(5.0)]
+        ));
+    }
+
+    #[test]
+    fn tall_rows_are_ordinary_elements_that_choose_region_handles() {
+        let t = Table::new(20);
         let tall = Rect::new(t.x, 300.0, t.w, 70.0);
-        assert!(finds_nothing(pointer_on(tall), &[tall, t.frame()]));
+        assert!(!finds(&t.draw(2.0), pointer_on(tall), &[tall, t.frame()]));
     }
 
     #[test]
