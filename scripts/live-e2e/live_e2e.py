@@ -42,7 +42,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "focus-e2e"))
 sys.dont_write_bytecode = True
-from focus_e2e import idle_seconds, wait_for_quiet  # noqa: E402
+from focus_e2e import StreamingClient, idle_seconds, wait_for_quiet  # noqa: E402
 
 SENTENCE = (
     "Please open the project board and move the login task to review. Then write a short note for "
@@ -74,7 +74,7 @@ def words(text):
     return re.findall(r"\w+", text.lower())
 
 
-class Bolo:
+class Bolo(StreamingClient):
     def __init__(self, args, position):
         self.home = tempfile.mkdtemp(prefix="ble-", dir="/tmp")  # short: unix socket path limit
         conf = os.path.join(self.home, ".config", "bolo")
@@ -129,26 +129,9 @@ class Bolo:
                 [bolo, "daemon", "--config", path], cwd=work, env=env, stdout=log, stderr=log
             )
         self.events = []
-        wait(self.answers, 60, "the daemon to start")
+        wait(self.connects, 60, "the daemon to start")
         self.stream = self.connect("subscribe")
         threading.Thread(target=self.read_events, daemon=True).start()
-
-    def connect(self, command):
-        c = socket.socket(socket.AF_UNIX)
-        c.connect(self.sock)
-        c.sendall((command + "\n").encode())
-        return c
-
-    def answers(self):
-        try:
-            self.connect("status").close()
-            return True
-        except OSError:
-            return False
-
-    def command(self, command):
-        with self.connect(command) as c:
-            return c.makefile().readline().strip()
 
     def read_events(self):
         for line in self.stream.makefile():

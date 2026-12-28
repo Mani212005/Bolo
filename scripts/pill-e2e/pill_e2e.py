@@ -49,6 +49,9 @@ import tempfile
 import threading
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from e2e_daemon import CommandSocket, free_port, offline_env  # noqa: E402
+
 # Window-server queries and the one real click, through JXA (osascript), which needs no
 # third-party Python packages.
 JXA = r"""
@@ -115,7 +118,7 @@ def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
 
-class Lab:
+class Lab(CommandSocket):
     def __init__(self, bolo, pill):
         # A short path: unix socket paths are limited to ~100 bytes on macOS.
         self.home = tempfile.mkdtemp(prefix="bpe-", dir="/tmp")
@@ -137,11 +140,7 @@ class Lab:
             HOME=self.home,
             BOLO_NO_HOTKEYS="1",
         )
-        for key in ("GROQ_API_KEY", "TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "NO_PROXY", "no_proxy"):
-            self.env.pop(key, None)
-        self.env["GROQ_API_KEY"] = "e2e-" + "placeholder"
-        for proxy_var in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
-            self.env[proxy_var] = "http://127.0.0.1:9"
+        offline_env(self.env)
         self.daemon = None
         self.events_proc = None
         self.events = queue.Queue()
@@ -151,10 +150,7 @@ class Lab:
     def write_config(self):
         with open("config.toml") as f:
             cfg = f.read()
-        s = socket.socket()
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-        s.close()
+        port = free_port()
         cfg = cfg.replace('provider = "faster-whisper"', 'provider = "groq"')
         cfg = cfg.replace("notifications = true", "notifications = false")
         cfg = cfg.replace("sounds = true", "sounds = false")
@@ -214,23 +210,6 @@ class Lab:
             if ev and pred(ev):
                 return ev
         return None
-
-    def command(self, cmd):
-        c = socket.socket(socket.AF_UNIX)
-        c.settimeout(5)
-        c.connect(self.sock)
-        c.sendall((cmd + "\n").encode())
-        reply = b""
-        try:
-            while not reply.endswith(b"\n"):
-                chunk = c.recv(256)
-                if not chunk:
-                    break
-                reply += chunk
-        except OSError:
-            pass
-        c.close()
-        return reply.decode().strip()
 
     def jxa_run(self, *args):
         out = run(["osascript", "-l", "JavaScript", self.jxa, *map(str, args)])

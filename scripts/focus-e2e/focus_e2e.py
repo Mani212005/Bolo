@@ -94,7 +94,26 @@ class Scratch:
         self.proc.wait()
 
 
-class Daemon:
+class StreamingClient:
+    def connect(self, command):
+        c = socket.socket(socket.AF_UNIX)
+        c.connect(self.sock)
+        c.sendall((command + "\n").encode())
+        return c
+
+    def connects(self):
+        try:
+            self.connect("status").close()
+            return True
+        except OSError:
+            return False
+
+    def command(self, command):
+        with self.connect(command) as c:
+            return c.makefile().readline().strip()
+
+
+class Daemon(StreamingClient):
     def __init__(self, bolo, stub_paste=False, insert_library=None):
         self.home = tempfile.mkdtemp(prefix="bfe-", dir="/tmp")  # short: unix socket path limit
         conf = os.path.join(self.home, ".config", "bolo")
@@ -152,7 +171,7 @@ class Daemon:
             )
         self.events = []
         self.heard = 0
-        self.wait(lambda: self.connects(), 30, "the daemon to start")
+        self.wait(self.connects, 30, "the daemon to start")
         if "[test-sound]" not in self.log():
             self.proc.kill()
             sys.exit("The daemon would use the real microphone; nothing was tested")
@@ -163,19 +182,6 @@ class Daemon:
         """For checks that need more: puts it in place and returns further config changes."""
         return []
 
-    def connect(self, command):
-        c = socket.socket(socket.AF_UNIX)
-        c.connect(self.sock)
-        c.sendall((command + "\n").encode())
-        return c
-
-    def connects(self):
-        try:
-            self.connect("status").close()
-            return True
-        except OSError:
-            return False
-
     def read_events(self):
         for line in self.stream.makefile():
             event = json.loads(line)
@@ -184,10 +190,6 @@ class Daemon:
             else:
                 event["received_us"] = time.time_ns() // 1000
                 self.events.append(event)
-
-    def command(self, command):
-        with self.connect(command) as c:
-            return c.makefile().readline().strip()
 
     def log(self):
         with open(self.log_path) as f:

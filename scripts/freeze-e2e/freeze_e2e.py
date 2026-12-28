@@ -32,11 +32,13 @@ import os
 import re
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from e2e_daemon import CommandSocket, free_port, offline_env  # noqa: E402
 
 # Posts HID events and watches what gets past the daemon's tap.
 HELPER = r"""
@@ -116,7 +118,7 @@ def check(ok, what):
         failures.append(what)
 
 
-class Lab:
+class Lab(CommandSocket):
     def __init__(self, bolo, pill):
         # A short path: unix socket paths are limited to ~100 bytes on macOS.
         self.home = tempfile.mkdtemp(prefix="bfe-", dir="/tmp")
@@ -135,19 +137,11 @@ class Lab:
         self.work = os.path.join(self.home, "work")
         os.makedirs(self.work)
         self.env = dict(os.environ, HOME=self.home)
-        for key in ("GROQ_API_KEY", "TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "NO_PROXY",
-                    "no_proxy", "BOLO_NO_HOTKEYS"):
-            self.env.pop(key, None)
-        self.env["GROQ_API_KEY"] = "e2e-" + "placeholder"
-        for proxy_var in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy",
-                          "all_proxy"):
-            self.env[proxy_var] = "http://127.0.0.1:9"
+        offline_env(self.env)
+        self.env.pop("BOLO_NO_HOTKEYS", None)
         with open("config.toml") as f:
             cfg = f.read()
-        s = socket.socket()
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-        s.close()
+        port = free_port()
         cfg = cfg.replace('provider = "faster-whisper"', 'provider = "groq"')
         cfg = cfg.replace("notifications = true", "notifications = false")
         cfg = cfg.replace("sounds = true", "sounds = false")
@@ -187,23 +181,6 @@ class Lab:
                 self.daemon.kill()
                 self.daemon.wait()
         self.log.close()
-
-    def command(self, cmd):
-        c = socket.socket(socket.AF_UNIX)
-        c.settimeout(5)
-        c.connect(self.sock)
-        c.sendall((cmd + "\n").encode())
-        reply = b""
-        try:
-            while not reply.endswith(b"\n"):
-                chunk = c.recv(256)
-                if not chunk:
-                    break
-                reply += chunk
-        except OSError:
-            pass
-        c.close()
-        return reply.decode().strip()
 
     def daemon_log(self):
         with open(self.log_path) as f:
