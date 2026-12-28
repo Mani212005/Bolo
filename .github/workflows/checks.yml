@@ -20,6 +20,7 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       pill: ${{ steps.filter.outputs.pill }}
+      app: ${{ steps.filter.outputs.app }}
       desktop_safety: ${{ steps.filter.outputs.desktop_safety }}
       installer: ${{ steps.filter.outputs.installer }}
     steps:
@@ -34,11 +35,13 @@ jobs:
         run: |
           rust=false
           pill=false
+          app=false
           desktop_safety=false
           installer=false
           if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
             rust=true
             pill=true
+            app=true
             desktop_safety=true
             installer=true
           else
@@ -57,6 +60,10 @@ jobs:
                   pill=true ;;
               esac
               case "$f" in
+                src/ui/BoloApp.swift|.github/workflows/checks.yml)
+                  app=true ;;
+              esac
+              case "$f" in
                 scripts/*|src/ui/BoloPill.swift|.github/workflows/checks.yml)
                   desktop_safety=true ;;
               esac
@@ -68,6 +75,7 @@ jobs:
           fi
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
           echo "pill=$pill" >> "$GITHUB_OUTPUT"
+          echo "app=$app" >> "$GITHUB_OUTPUT"
           echo "desktop_safety=$desktop_safety" >> "$GITHUB_OUTPUT"
           echo "installer=$installer" >> "$GITHUB_OUTPUT"
 
@@ -139,7 +147,7 @@ jobs:
   test-macos:
     name: Tests (macos-15)
     needs: changes
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.pill == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.pill == 'true' || needs.changes.outputs.app == 'true'
     runs-on: macos-15
     timeout-minutes: 25
     steps:
@@ -210,3 +218,14 @@ jobs:
           diff -r "$scratch/one" "$scratch/two"
           # A runner never has the permission: the helper must say so and leave, not hang.
           if "$scratch/one/Bolo Live Words.app/Contents/MacOS/bolo-live" < /dev/null; then exit 1; fi
+      - name: Run the pill end-to-end script's own tests
+        if: needs.changes.outputs.pill == 'true'
+        run: python3 -m unittest discover -s scripts/pill-e2e
+      # Besides this step, only install.sh builds the app window, on the user's Mac: same command.
+      - name: Build the macOS app window
+        if: needs.changes.outputs.app == 'true'
+        shell: bash
+        run: |
+          scratch="$(mktemp -d /tmp/bolo-app-ci.XXXXXX)"
+          trap 'rm -rf "$scratch"' EXIT
+          xcrun swiftc -O src/ui/BoloApp.swift -o "$scratch/bolo-ui" -framework Cocoa -framework WebKit
