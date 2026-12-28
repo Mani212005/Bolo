@@ -893,9 +893,9 @@ pub(crate) mod tests {
             .position(|i| conf(i) >= 0.5 && i["label"] != "unfiled");
         if let Some(k) = first_band1 {
             assert!(
-                items[..k]
+                items[k..]
                     .iter()
-                    .all(|i| conf(i) < 0.5 || i["label"] == "unfiled"),
+                    .all(|i| conf(i) >= 0.5 && i["label"] != "unfiled"),
                 "band 0 comes before band 1"
             );
         }
