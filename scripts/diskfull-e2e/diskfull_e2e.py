@@ -36,6 +36,9 @@ import tempfile
 import time
 import wave
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from e2e_daemon import CommandSocket  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 STT_STUB = r"""#!/usr/bin/env python3
@@ -105,7 +108,7 @@ def speech_like_wav(path, seconds=30, sr=48000):
         w.writeframes(bytes(frames))
 
 
-class Rig:
+class Rig(CommandSocket):
     """A private desktop and a Bolo daemon whose data dir is the tiny disk."""
 
     def __init__(self, bolo, home):
@@ -221,23 +224,6 @@ class Rig:
         lines = self.lines()
         starts = [i for i, line in enumerate(lines) if line.startswith("----- daemon start")]
         return any(text in line for line in lines[starts[-1] if starts else 0:])
-
-    def command(self, cmd):
-        c = socket.socket(socket.AF_UNIX)
-        c.settimeout(5)
-        c.connect(self.sock)
-        c.sendall((cmd + "\n").encode())
-        reply = b""
-        try:
-            while not reply.endswith(b"\n"):
-                chunk = c.recv(256)
-                if not chunk:
-                    break
-                reply += chunk
-        except OSError:
-            pass
-        c.close()
-        return reply.decode().strip()
 
     def lines(self):
         with open(self.log_path, errors="replace") as f:
